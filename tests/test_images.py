@@ -49,7 +49,7 @@ def test_bmp_is_converted_to_png():
 
 def test_exif_rotation_is_applied():
     exif = Image.Exif()
-    exif[images.ORIENTATION] = 6  # Rotated 90° clockwise when shown.
+    exif[images.ORIENTATION] = 6
     data = encode(Image.new("RGB", (60, 20)), "JPEG", exif=exif)
     image = load_image(data)
     assert (image.width, image.height) == (20, 60) and image.data != data

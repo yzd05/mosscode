@@ -1,10 +1,11 @@
 # 复制到 .mosscode/config.yaml（项目）或 ~/.mosscode/config.yaml（用户），填写服务实际接受的 model 和环境变量名。
 # 项目的 .mosscode/config.yaml 第一次使用和内容变化后需要确认（-p 中用 --trust-project-config）。
 # 查找顺序：./.mosscode/config.yaml → ~/.mosscode/config.yaml，第一个存在的生效；--config 可直接指定。
-# 第一次使用可以运行 moss setup，按提示生成 ~/.mosscode/config.yaml。
+# 均不存在时若设置了 ANTHROPIC_API_KEY、OPENAI_API_KEY、DEEPSEEK_API_KEY 等标准环境变量，可直接零配置启动。
+# 首次持久化配置推荐运行 moss setup（或会话内 /connect）创建 ~/.mosscode/config.yaml。
 # 省略 base_url 时使用该协议官方 SDK 的默认地址。
-# 设置默认项后直接进入对话；删除或注释这一行，多配置启动时会显示选择列表。
-default_provider: claude
+# 不存在内置默认供应商；按需取消下方注释并填为你自己配置的 Provider 名称（留空时多配置启动会显示选择列表）。
+# default_provider: my-provider
 # 默认使用内置七模块提示。system_prompt 可完整替换稳定提示，不是补充指令。
 # system_prompt: |-
 #   你的完整系统提示
@@ -34,13 +35,6 @@ default_provider: claude
 # command_max_background: 8
 # 前台命令运行超过这么多秒就自动转入后台，模型不必干等（默认 30，最多 600）；0 表示一直在前台等它结束。
 # command_auto_background: 30
-# Agent 团队的成员在哪里运行：auto（默认；在 tmux 中用 tmux 窗格，在 Windows Terminal 中用分屏窗格，否则进程内）、
-# in-process、windows-terminal、tmux。显式指定的窗格后端不可用时报错，不改用其他后端。
-# teammate_mode: auto
-# 每个团队的成员上限（默认 4，最多 8）。
-# team_max_members: 4
-# 协调者模式：Lead 不直接改文件，把实施交给成员。还需要环境变量 MOSSCODE_COORDINATOR_MODE=1；只用于交互界面。
-# coordinator_mode: false
 # 网络搜索（web_search 工具）。未配置或环境变量为空时不提供搜索；读取网页（web_fetch）不需要配置。
 # 目前支持 tavily；api_key_env 填环境变量名称，api_key_keyring 填 moss key set 保存的名称，直接填密钥请改用 api_key。
 # web_search:

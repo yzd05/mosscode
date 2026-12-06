@@ -96,7 +96,7 @@ deny:
 
 ## 路径限制
 
-专用文件工具限制在启动时捕获的项目根目录内；解析符号链接和 Windows 目录 junction，再按路径组成部分检查包含关系。新文件父目录和搜索遍历同样检查，不能通过 `..`、相邻同前缀目录或链接访问项目外。模型不能通过专用写入/编辑工具改自己的权限文件，以及 MCP 配置、[Hook](hooks.md) 文件和项目的插件声明 `.mosscode/plugins.yaml`（返回 policy_protected）；同样不能写 `.git/hooks/` 下的文件和 `.git/config`，因为其中的程序（钩子、`core.fsmonitor` 等）会在你之后运行 git 时执行。`core.hooksPath` 指向的其他目录不在保护范围内。
+专用文件工具限制在启动时捕获的项目根目录内；解析符号链接和 Windows 目录 junction，再按路径组成部分检查包含关系。新文件父目录和搜索遍历同样检查，不能通过 `..`、相邻同前缀目录或链接访问项目外。模型不能通过专用写入/编辑工具改自己的权限文件，以及 MCP 配置和 [Hook](hooks.md) 文件（返回 policy_protected）；同样不能写 `.git/hooks/` 下的文件和 `.git/config`，因为其中的程序（钩子、`core.fsmonitor` 等）会在你之后运行 git 时执行。`core.hooksPath` 指向的其他目录不在保护范围内。
 
 读取项目外的路径需要审批，以下目录除外（计划模式中也一样）：`read_file` 读取当前会话的会话目录（存盘的大结果和压缩记录，见 [上下文管理](context.md#会话目录)）；`read_file` 和 `glob` 读取两个记忆笔记目录。`memory` 工具只写笔记目录、不接受路径参数，不需要审批，显式的 deny 规则仍然生效（见 [记忆笔记](memory.md)）。
 

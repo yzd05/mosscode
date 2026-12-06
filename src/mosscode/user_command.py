@@ -15,16 +15,16 @@ from .messages import SHELL, ContentBlock, Message
 from .tools.base import ToolFailure
 from .tools.process import run_process
 
-OUTPUT_HEAD = OUTPUT_TAIL = 16 * 1024  # Bytes kept at each end: failure summaries are usually at the end.
+OUTPUT_HEAD = OUTPUT_TAIL = 16 * 1024
 COMMAND = re.compile(r"<command>\n(.*?)\n</command>", re.DOTALL)
 
 
 @dataclass(frozen=True)
 class CommandRun:
     command: str
-    output: str  # stdout, then stderr under its own heading.
-    exit_code: int | None  # None when the command did not run.
-    problem: str = ""  # Why it did not run.
+    output: str
+    exit_code: int | None
+    problem: str = ""
     elapsed: float = 0.0
     truncated: bool = False
     shell: str = ""

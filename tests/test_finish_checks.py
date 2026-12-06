@@ -109,7 +109,7 @@ async def test_command_failures_block_completion(tmp_path, failure):
     outcome = await hooks.fire(HookEvent("pre_finish", fields={"iteration": "1", "attempt": "1"}))
     assert outcome.rejection and outcome.rejection[0] == "verify"
     assert hooks.recent[-1].outcome == ("timeout" if failure == "timeout" else "failed")
-    assert not hooks.take_notices()  # A blocked check must not be reported as ignored.
+    assert not hooks.take_notices()
 
 
 async def test_cancelled_check_does_not_send_a_repair_request(tmp_path):

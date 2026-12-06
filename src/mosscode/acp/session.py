@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import aclosing, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from acp import RequestError
 from acp.schema import (
     AudioContentBlock,
-    AvailableCommand,
-    AvailableCommandInput,
     AvailableCommandsUpdate,
     ConfigOptionUpdate,
     CurrentModeUpdate,
@@ -31,7 +28,6 @@ from acp.schema import (
     SetSessionModeResponse,
     TextContentBlock,
     ToolCallProgress,
-    UnstructuredCommandInput,
 )
 
 from ..builtin_commands import resolve_model_target
@@ -39,11 +35,9 @@ from ..command_env import use_command_env
 from ..commands import CommandRegistry
 from ..config import ConfigError, ProviderConfig, Settings, refreshed
 from ..conversation import Conversation, Resumed
-from ..coordinator import decide as decide_coordinator
 from ..credentials import redact
 from ..goal import GOAL
 from ..images import ProcessedImage
-from ..mcp_surface import register_mcp_prompts, register_mcp_prompts_from_manager
 from ..messages import NOTIFICATION, ProviderError, RunStopped, TasksNotified, ToolProgress
 from ..permissions import (
     MODES as PERMISSION_MODES,
@@ -55,7 +49,6 @@ from ..permissions import (
     QuestionRequest,
     normalize_mode,
 )
-from ..plugins import Installed
 from ..providers import create_provider
 from ..reasoning import DEFAULT as DEFAULT_THINKING
 from ..reasoning import LEVELS
@@ -63,7 +56,6 @@ from ..runtime_factory import (
     assemble_workspace_extensions,
     build_conversation,
     claude_notice,
-    resolve_plugins,
     with_model,
 )
 from ..sandbox import Sandbox, use_sandbox
@@ -93,6 +85,7 @@ from .blocks import (
     refused_resource_reason,
     unpack_prompt_blocks_parts,
 )
+from .cli import AcpLaunchOptions as AcpLaunchOptions
 from .commands import handle_local_command, handle_slash_command
 from .events import (
     AcpEventMapper,
@@ -107,9 +100,7 @@ from .events import (
     todos_to_plan_update,
 )
 from .formatting import (
-    escape_markdown_inline,
     format_notices_markdown,
-    summarize_command_description,
 )
 from .permissions import handle_approval_request, handle_question_request
 
@@ -117,43 +108,8 @@ if TYPE_CHECKING:
     from acp import Client
 
 
-@dataclass(frozen=True)
-class AcpLaunchOptions:
-    """Command-line options passed to `moss acp`."""
-
-    config: str | None = None
-    provider: str | None = None
-    permission_mode: str | None = None
-    no_hooks: bool = False
-    sandbox: bool | None = None
-    trust_project_config: bool = False
-    trust_project_mcp: bool = False
-    trust_project_hooks: bool = False
-    trust_project_plugins: bool = False
-    home: Path | None = None
-    settings: Settings | None = None
-    provider_factory: Callable[[ProviderConfig], Any] | None = None
-
-
-_ACP_UNTRUSTED_PLUGINS_HINT = (
-    "项目插件 {names} 未经确认，未加载；请在终端启动一次确认，或传入 --trust-project-plugins。"
-)
 _ACP_UNTRUSTED_MCP_HINT = "项目 MCP 服务器 {names} 未经确认，未启动；请在终端确认或传入 --trust-project-mcp。"
 _ACP_UNTRUSTED_HOOK_HINT = "项目 Hook 文件 {path} 未经确认，未启用；可在终端确认或传入 --trust-project-hooks。"
-
-
-def _load_plugins_headless(
-    cwd: Path,
-    *,
-    trust_project: bool = False,
-    home: Path | None = None,
-) -> Installed:
-    return resolve_plugins(
-        cwd,
-        trust_project=trust_project,
-        home=home,
-        untrusted_hint=_ACP_UNTRUSTED_PLUGINS_HINT,
-    )
 
 
 class AcpSession:
@@ -198,16 +154,11 @@ class AcpSession:
         self._pending_questions: dict[str, int] = {}
         self._bg_approval_tasks: dict[str, asyncio.Task[Any]] = {}
         self._deferred_approvals: list[ApprovalRequest] = []
-        self._team_notes: list[str] = []
-        self._due_loops: list[tuple[Any, str, int]] = []
-        self._loop_window_open = False
         self._bg_wakeup = asyncio.Event()
         self._update_tasks: set[asyncio.Task[Any]] = set()
         self._last_reported_mode: str = self.current_mode
         self._initial_commands_sent = False
         self._rename_task: asyncio.Task[None] | None = None
-        if self.conversation.mcp_manager is not None:
-            register_mcp_prompts_from_manager(self.commands, self.conversation.mcp_manager)
 
         if self.policy is not None:
             self.policy.interactive = True
@@ -224,14 +175,6 @@ class AcpSession:
         if subagents is not None:
             subagents.on_approval = self._on_background_approval
             subagents.on_approval_settled = self._withdraw_approval
-        teams = getattr(self.conversation, "teams", None)
-        if teams is not None:
-            teams.teammate_mode = "in-process"
-            teams.on_approval = self._on_background_approval
-            teams.on_withdraw = self._withdraw_approval
-            teams.on_note = self._on_team_note
-            teams.on_change = self._on_background_event
-            teams.on_update = self._on_background_event
         if self.conversation.registry is not None:
             prev_todos_hook = self.conversation.registry.todos.on_change
 
@@ -241,7 +184,6 @@ class AcpSession:
                 self._on_todos_changed(items, mark)
 
             self.conversation.registry.todos.on_change = _combined_todos_changed
-        self._ensure_loops()
 
     @contextmanager
     def _runtime_context(self):
@@ -291,11 +233,6 @@ class AcpSession:
         else:
             target_id = None
 
-        plugins = _load_plugins_headless(
-            resolved_cwd,
-            trust_project=options.trust_project_plugins,
-            home=options.home,
-        )
         claude = settings.claude_directories
         sandbox = Sandbox(settings.sandbox, enabled=options.sandbox, source=settings.source)
         command_env = (settings.command_env_keep, settings.command_env_drop)
@@ -320,15 +257,12 @@ class AcpSession:
                 ask=True,
                 no_hooks=options.no_hooks,
                 interactive_hooks=False,
-                trust_project_plugins=options.trust_project_plugins,
                 trust_project_mcp=options.trust_project_mcp,
                 trust_project_hooks=options.trust_project_hooks,
-                plugins=plugins,
                 extra_mcp_servers=client_servers,
                 extra_mcp_notices=client_mcp_notices,
                 catch_mcp_config_error=True,
                 merge_mcp_notices=True,
-                untrusted_plugins_hint=_ACP_UNTRUSTED_PLUGINS_HINT,
                 untrusted_mcp_hint=_ACP_UNTRUSTED_MCP_HINT,
                 untrusted_hook_hint=_ACP_UNTRUSTED_HOOK_HINT,
             )
@@ -338,9 +272,6 @@ class AcpSession:
             notices = (
                 tuple(config_notices) + components.notices + tuple(extra_notices) + tuple(sandbox.notices(resolved_cwd))
             )
-            coordinator, coord_notice = decide_coordinator(settings.coordinator_mode, os.environ, interactive=True)
-            if coord_notice:
-                notices += (coord_notice,)
 
             factory = options.provider_factory or create_provider
             try:
@@ -356,11 +287,8 @@ class AcpSession:
             initial_session = Session.new(resolved_cwd, home=options.home)
             final_id = target_id if target_id is not None else initial_session.id
 
-            acp_settings = (
-                settings if settings.teammate_mode == "in-process" else replace(settings, teammate_mode="in-process")
-            )
             conversation = build_conversation(
-                acp_settings,
+                settings,
                 provider_config,
                 root=resolved_cwd,
                 registry=components.registry,
@@ -373,8 +301,6 @@ class AcpSession:
                 notices=notices,
                 auto_memory=False,
                 enable_goal_provider=True,
-                teams=True,
-                coordinator=coordinator,
                 provider=provider,
                 goal_provider=goal_provider,
                 provider_factory=factory,
@@ -449,24 +375,7 @@ class AcpSession:
             raise RequestError(-32001, "当前会话已有正在运行的请求。", {"reason": "当前会话已有正在运行的请求。"})
 
     def _available_commands_update(self) -> AvailableCommandsUpdate:
-        base = build_available_commands(self.commands)
-        present = {item.name for item in base.available_commands}
-        commands = list(base.available_commands)
-        team_cmd = self.commands.get("team")
-        if team_cmd is not None and not team_cmd.hidden and "team" not in present:
-            cmd_input = (
-                AvailableCommandInput(root=UnstructuredCommandInput(hint=team_cmd.argument_hint))
-                if team_cmd.argument_hint
-                else None
-            )
-            desc = summarize_command_description(team_cmd.description)
-            team_item = AvailableCommand(name=team_cmd.name, description=desc, input=cmd_input)
-            swarm_idx = next((i for i, item in enumerate(commands) if item.name == "swarm"), None)
-            if swarm_idx is not None:
-                commands.insert(swarm_idx, team_item)
-            else:
-                commands.append(team_item)
-        return AvailableCommandsUpdate(available_commands=commands)
+        return build_available_commands(self.commands)
 
     @property
     def _in_prompt(self) -> bool:
@@ -475,19 +384,6 @@ class AcpSession:
     def _on_background_event(self, *_args: Any) -> None:
         if not self._closed:
             self._bg_wakeup.set()
-
-    def _on_team_note(self, text: str) -> None:
-        if self._closed or not text:
-            return
-        self._team_notes.append(text)
-        self._bg_wakeup.set()
-
-    async def _flush_team_notes(self) -> None:
-        if not self._team_notes or self._cancelled or self._closed:
-            return
-        notes, self._team_notes = self._team_notes[:], []
-        block = "\n".join(f"> {escape_markdown_inline(note)}" for note in notes)
-        await self._send_text(f"\n{block}\n")
 
     def _on_background_approval(self, request: ApprovalRequest) -> None:
         policy = self.policy
@@ -502,7 +398,6 @@ class AcpSession:
                 return
             self._start_background_approval(request)
             return
-        # Idle between prompt RPCs: queue without sending unsolicited JSON-RPC turn frames.
         if all(item.id != request.id for item in self._deferred_approvals):
             self._deferred_approvals.append(request)
 
@@ -557,118 +452,21 @@ class AcpSession:
             task.cancel()
         self._bg_wakeup.set()
 
-    def _ensure_loops(self):
-        loops = getattr(self.conversation, "loops", None)
-        if loops is not None:
-            return loops
-        attach = getattr(self.conversation, "attach_loops", None)
-        if callable(attach):
-            return attach(is_busy=self._is_loop_busy, trigger=self._on_loop_trigger)
-        return None
-
-    def _is_loop_busy(self) -> bool:
-        return bool(
-            self._closed
-            or self.conversation.busy
-            or self._pending_approvals
-            or self._pending_questions
-            or (self.conversation.goal is not None and self.conversation.goal.active)
-            or (self._in_prompt and not self._loop_window_open)
-            or (bool(self._due_loops) and not self._loop_window_open)
-        )
-
-    async def _on_loop_trigger(self, task: Any, prompt: str) -> None:
-        if self._closed:
-            return
-        runs = int(getattr(getattr(task, "loop", None), "runs", 1))
-        # Queue safely when idle between session/prompt RPCs; never emit unsolicited JSON-RPC turn frames.
-        self._due_loops = [item for item in self._due_loops if item[0].id != task.id]
-        self._due_loops.append((task, prompt, runs))
-        self._bg_wakeup.set()
-
-    async def _drain_due_loops(self) -> tuple[RunStopped | None, bool]:
-        last_stopped: RunStopped | None = None
-        while self._due_loops and not self._cancelled and not self._closed:
-            task, loop_prompt, runs = self._due_loops.pop(0)
-            if getattr(task, "stopped", False) or task.status == "cancelled":
-                continue
-            first_line = next((ln.strip() for ln in loop_prompt.splitlines() if ln.strip()), loop_prompt.strip())
-            await self._send_text(
-                f"\n> ⏰ 定时巡检 `{escape_markdown_inline(task.id)}`（第 {runs} 次）："
-                f"{escape_markdown_inline(first_line[:100])}\n"
-            )
-            if loop_prompt.lstrip().startswith("/"):
-                immediate, cmd_text, cmd_label, cmd_fork, cmd_images = await self._handle_slash_command(loop_prompt)
-                if self._cancelled:
-                    return last_stopped, True
-                if immediate is not None or (not cmd_text and not cmd_images):
-                    continue
-                last_stopped, was_cancelled = await self._consume_reply_stream(
-                    self.conversation.reply(
-                        cmd_text,
-                        command=cmd_label,
-                        fork=cmd_fork,
-                        images=cmd_images or None,
-                    )
-                )
-                if was_cancelled:
-                    return last_stopped, True
-                continue
-            try:
-                from ..loop_schedule import LOOP_SYNTHETIC, format_loop_prompt
-
-                rendered = format_loop_prompt(task)
-                synthetic = LOOP_SYNTHETIC
-            except ImportError:
-                rendered = f"[定时任务 {task.id} · 第 {runs} 次]\n{loop_prompt}"
-                synthetic = "loop"
-            last_stopped, was_cancelled = await self._consume_reply_stream(
-                self.conversation.reply(rendered, synthetic=synthetic)
-            )
-            if was_cancelled:
-                return last_stopped, True
-        return last_stopped, False
-
     def _has_active_background_turn_work(self) -> bool:
         if self._bg_approval_tasks:
             return True
-        if any(
-            task.command is None and getattr(task, "loop", None) is None for task in self.conversation.tasks.running()
-        ):
-            return True
-        teams = getattr(self.conversation, "teams", None)
-        if teams is not None and teams.current is not None:
-            if any(
-                runner.status == "running" or getattr(getattr(runner, "wakeup", None), "is_set", lambda: False)()
-                for runner in teams.runners.values()
-            ):
-                return True
-            if getattr(teams, "_revives", None):
-                return True
-            if getattr(teams, "_lead_wake", None) is not None and teams._lead_wake.is_set():
-                return True
-        return False
+        return any(task.command is None for task in self.conversation.tasks.running())
 
     def _on_todos_changed(self, items: tuple[TodoItem, ...], _version: int) -> None:
         self._spawn_update(todos_to_plan_update(items))
 
     def _on_mcp_update(self, status: Any) -> None:
-        if self._closed:
+        if self._closed or status.state == "ready":
             return
-        if status.state == "ready":
-            skipped: list[str] = []
-            added = register_mcp_prompts(self.commands, status, self.conversation.mcp_manager, skipped=skipped)
-            for note in skipped:
-                if note not in self._startup_notices:
-                    self._startup_notices.append(note)
-                    print(f"MossCode ACP: {redact(note)}", file=sys.stderr)
-            if added and self._initial_commands_sent:
-                self._spawn_update(self._available_commands_update())
-        else:
-            note = status.notice()
-            if note not in self._startup_notices:
-                self._startup_notices.append(note)
-                print(f"MossCode ACP: {redact(note)}", file=sys.stderr)
+        note = status.notice()
+        if note not in self._startup_notices:
+            self._startup_notices.append(note)
+            print(f"MossCode ACP: {redact(note)}", file=sys.stderr)
 
     async def ensure_started(self) -> None:
         if self._started:
@@ -680,22 +478,14 @@ class AcpSession:
                 notes = await self.conversation.start(wait_mcp=False, on_mcp=self._on_mcp_update)
                 if self.conversation.mcp_manager is not None and hasattr(self.conversation.mcp_manager, "wait"):
                     await self.conversation.mcp_manager.wait()
-            skipped: list[str] = []
-            added = register_mcp_prompts_from_manager(self.commands, self.conversation.mcp_manager, skipped=skipped)
             self._started = True
-            for note in (*notes, *skipped):
+            for note in notes:
                 if note not in self._startup_notices:
                     self._startup_notices.append(note)
                     print(f"MossCode ACP: {redact(note)}", file=sys.stderr)
-            if added and self._initial_commands_sent:
-                self._spawn_update(self._available_commands_update())
 
     async def send_initial_updates(self) -> None:
         """Send available slash commands after session creation and start background MCP discovery."""
-        if self.conversation.mcp_manager is not None:
-            register_mcp_prompts_from_manager(
-                self.commands, self.conversation.mcp_manager, skipped=self._startup_notices
-            )
         self._initial_commands_sent = True
         await self.client.session_update(
             session_id=self.session_id,
@@ -1054,11 +844,6 @@ class AcpSession:
                         return await self._finish_prompt(immediate)
                 merged_images: dict[str, Any] = {**images, **slash_images}
                 self._flush_deferred_approvals()
-                await self._flush_team_notes()
-                if self._due_loops:
-                    _, was_cancelled = await self._drain_due_loops()
-                    if was_cancelled:
-                        return await self._finish_prompt(PromptResponse(stop_reason="cancelled"))
 
                 while self.conversation.notifications:
                     pending_notes = self.conversation.take_notifications()
@@ -1091,10 +876,9 @@ class AcpSession:
                     if was_cancelled:
                         return await self._finish_prompt(PromptResponse(stop_reason="cancelled"))
 
-                    await self._flush_team_notes()
                     self._flush_deferred_approvals()
 
-                    while (
+                    if (
                         not self._cancelled
                         and not self.conversation.notifications
                         and stopped is not None
@@ -1106,7 +890,6 @@ class AcpSession:
                             and self._has_active_background_turn_work()
                         ):
                             self._bg_wakeup.clear()
-                            await self._flush_team_notes()
                             self._flush_deferred_approvals()
                             if self.conversation.notifications or not self._has_active_background_turn_work():
                                 break
@@ -1114,25 +897,12 @@ class AcpSession:
                                 await asyncio.wait_for(self._bg_wakeup.wait(), timeout=0.05)
                             except TimeoutError:
                                 pass
-                        if self._cancelled or self.conversation.notifications:
-                            break
-                        teams = getattr(self.conversation, "teams", None)
-                        if teams is None or teams.current is None:
-                            break
-                        await teams.settle()
-                        if not self.conversation.notifications:
-                            await asyncio.sleep(min(getattr(teams, "poll", 0.05), 0.05))
-                        await self._flush_team_notes()
-                        self._flush_deferred_approvals()
-                        if not self._has_active_background_turn_work():
-                            break
                     if self._cancelled:
                         return await self._finish_prompt(PromptResponse(stop_reason="cancelled"))
 
                     if self.conversation.notifications:
                         pending_notes = self.conversation.take_notifications()
                         if pending_notes:
-                            await self._flush_team_notes()
                             for update in self.mapper.map_event(TasksNotified(pending_notes)):
                                 await self.client.session_update(session_id=self.session_id, update=update)
                             next_prompt = "\n\n".join(pending_notes)
@@ -1155,30 +925,10 @@ class AcpSession:
                             continue
                     break
 
-                loops = getattr(self.conversation, "loops", None)
-                if (
-                    loops is not None
-                    and not self._cancelled
-                    and (self.conversation.goal is None or not self.conversation.goal.active)
-                ):
-                    self._loop_window_open = True
-                    try:
-                        loops.notify_idle()
-                        await asyncio.sleep(0)
-                    finally:
-                        self._loop_window_open = False
-                    if self._due_loops:
-                        loop_stopped, was_cancelled = await self._drain_due_loops()
-                        if was_cancelled:
-                            return await self._finish_prompt(PromptResponse(stop_reason="cancelled"))
-                        if loop_stopped is not None:
-                            stopped = loop_stopped
-
-                await self._flush_team_notes()
                 for update in self.mapper.flush_notices():
                     await self.client.session_update(session_id=self.session_id, update=update)
 
-                running = [t for t in self.conversation.tasks.running() if getattr(t, "loop", None) is None]
+                running = self.conversation.tasks.running()
                 if running:
                     await self._send_text(
                         f"\n> 当前仍有 {len(running)} 个后台任务在运行，输入框已恢复可用；"
@@ -1219,9 +969,6 @@ class AcpSession:
                     self._bg_approval_tasks.clear()
                 if self._active_task is current_task:
                     self._active_task = None
-                loops = getattr(self.conversation, "loops", None)
-                if loops is not None and not self._closed and not self._is_loop_busy():
-                    loops.notify_idle()
 
     async def cancel(self) -> None:
         """Cancel the active prompt turn and release any pending permission futures."""
@@ -1257,7 +1004,6 @@ class AcpSession:
         if self._closed:
             return
         self._closed = True
-        self._due_loops.clear()
         if self.policy is not None:
             self.policy.interactive = False
         await self.cancel()

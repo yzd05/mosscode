@@ -13,7 +13,6 @@ from mosscode.acp.permissions import (
 from mosscode.permissions import (
     COMMAND_CHOICES,
     EDIT_CHOICES,
-    MERGE_CHOICES,
     PLAN_CHOICES,
     RISKY_CHOICES,
     ApprovalRequest,
@@ -80,18 +79,6 @@ def test_build_approval_options_covers_all_choice_variants():
         ("deny", "reject_once"),
     ]
 
-    req_merge = ApprovalRequest(
-        "4",
-        "c4",
-        Operation("team_merge", "worker"),
-        "merge",
-        MERGE_CHOICES,
-    )
-    assert [(o.option_id, o.kind) for o in build_approval_options(req_merge)] == [
-        ("merge", "allow_once"),
-        ("deny", "reject_once"),
-    ]
-
     req_risk = ApprovalRequest(
         "5",
         "c5",
@@ -113,7 +100,6 @@ async def test_handle_approval_request_delivers_decision_and_fallbacks(tmp_path)
     assert decision == "accept_edits"
     assert fut.done() and fut.result() == "accept_edits"
 
-    # Cancelled / DeniedOutcome falls back to deny.
     req2 = ApprovalRequest("id-2", "call-2", Operation("execute_command", "ls"), "ask", COMMAND_CHOICES)
     fut2 = policy.hold(req2)
     client2 = _FakeClient([DeniedOutcome()])
@@ -121,7 +107,6 @@ async def test_handle_approval_request_delivers_decision_and_fallbacks(tmp_path)
     assert decision2 == "deny"
     assert fut2.result() == "deny"
 
-    # RPC RequestError falls back to deny safely.
     req3 = ApprovalRequest("id-3", "call-3", Operation("execute_command", "ls"), "ask", COMMAND_CHOICES)
     fut3 = policy.hold(req3)
     client3 = _FakeClient([RequestError.internal_error()])
@@ -135,11 +120,9 @@ async def test_handle_question_request_single_skip_and_multiselect(tmp_path):
     q1 = Question("Framework?", "fw", (("FastAPI", "Async"), ("Django", "Full")))
     q2 = Question("Database?", "db", (("Postgres", ""), ("SQLite", "")))
 
-    # Build options check
     q_opts = build_question_options(q1)
     assert [o.option_id for o in q_opts] == ["opt:0", "opt:1", "other"]
 
-    # Scenario 1: answer Q1 then choose "other" (skip) on Q2
     req = QuestionRequest("q-req-1", "c1", (q1, q2))
     loop = asyncio.get_running_loop()
     fut = loop.create_future()
@@ -158,7 +141,6 @@ async def test_handle_question_request_single_skip_and_multiselect(tmp_path):
     assert answers[1] is None
     assert fut.result() == answers
 
-    # Scenario 2: multi-select emits formatted fallback prompt and resolves cleanly with (None,)
     qm = Question("Pick features", "feat", (("Auth", ""), ("Metrics", "")), multi_select=True)
     req_multi = QuestionRequest("q-req-2", "c2", (qm,))
     fut_multi = loop.create_future()

@@ -11,15 +11,20 @@ from .agents import AgentCatalog
 from .builtin_commands import BUILTIN
 from .catalog import load_catalog, lookup
 from .commands import CommandRegistry
-from .config import OUTPUT_CAP, ConfigError, ProviderConfig, Settings, catalog_window, refreshed
+from .config import (
+    OUTPUT_CAP,
+    ConfigError,
+    ProviderConfig,
+    Settings,
+    catalog_window,
+    normalize_model_id,
+    refreshed,
+)
 from .conversation import Conversation
 from .hooks import HookEngine
 from .mcp_config import MCPConfigError, MCPSettings, ProjectMCP, ServerConfig, load_mcp_settings, project_mcp
-from .mcp_surface import register_mcp_resource_tools
 from .memory import MemoryStore
 from .permissions import PermissionPolicy
-from .plugins import Installed, project_plugins, with_project
-from .plugins import installed as installed_plugins
 from .providers import create_provider
 from .session import Session
 from .skills import SkillCatalog
@@ -29,9 +34,6 @@ from .tools.base import ToolRegistry
 if TYPE_CHECKING:
     from .mcp_client import MCPManager
 
-UNTRUSTED_PLUGINS_HINT = (
-    "项目插件 {names} 未经确认，未加载；请在交互界面中启动一次并确认，或使用 --trust-project-plugins。"
-)
 UNTRUSTED_MCP_HINT = (
     "项目 MCP 服务器 {names} 未经确认，未启动；请在交互界面中启动一次并确认，或使用 --trust-project-mcp。"
 )
@@ -44,7 +46,6 @@ UNTRUSTED_HOOK_HINT = (
 class WorkspaceComponents:
     """Assembled workspace extensions and tool runtime for one session."""
 
-    plugins: Installed
     skills: SkillCatalog
     commands: CommandRegistry
     skipped_commands: tuple[str, ...]
@@ -57,7 +58,7 @@ class WorkspaceComponents:
 
 def with_model(config: ProviderConfig, model: str, *, home: Path | None = None) -> ProviderConfig:
     """Clone a ProviderConfig with an overridden model name, re-enriching catalog metadata."""
-    cleaned = model.strip()
+    cleaned = normalize_model_id(model, preset=config.preset, base_url=config.base_url)
     if not cleaned:
         raise ConfigError("Provider 的 model 必须是非空字符串。")
     alias = config.catalog_model if cleaned == config.model else None
@@ -125,34 +126,9 @@ def claude_notice(root: Path) -> str | None:
     return f"发现 .claude 中的 {found}，在 config.yaml 中设置 claude_directories: true 即可使用。"
 
 
-def resolve_plugins(
-    root: Path,
-    *,
-    trust_project: bool = False,
-    home: Path | None = None,
-    confirm: Callable[[Any], tuple[bool, Sequence[str]]] | None = None,
-    untrusted_hint: str = UNTRUSTED_PLUGINS_HINT,
-) -> Installed:
-    """Load user plugins and, when trusted or interactively confirmed, project plugins."""
-    user = installed_plugins(home=home)
-    project = project_plugins(root, home=home)
-    notices = list(project.notices)
-    use = bool(project.plugins) and (trust_project or project.trusted(home))
-    if project.plugins and not use:
-        if confirm is not None:
-            use, extra = confirm(project)
-            notices.extend(extra)
-        else:
-            names = "、".join(plugin.name for plugin in project.plugins)
-            notices.append(untrusted_hint.format(names=names))
-    combined = with_project(user, project) if use else user
-    return Installed(combined.plugins, (*combined.notices, *notices))
-
-
 def load_skills_and_commands(
     root: Path,
     *,
-    plugins: Sequence[Any] = (),
     claude: bool = False,
     home: Path | None = None,
     builtin_commands: CommandRegistry = BUILTIN,
@@ -162,7 +138,6 @@ def load_skills_and_commands(
         root,
         home,
         reserved=builtin_commands.names(),
-        plugins=plugins,
         claude=claude,
     )
     commands, skipped = builtin_commands.with_skills(skills)
@@ -177,7 +152,6 @@ def build_hook_engine(
     no_hooks: bool = False,
     trust_project_hooks: bool = False,
     interactive: bool = False,
-    plugins: Sequence[Any] | None = None,
     untrusted_hint: str = UNTRUSTED_HOOK_HINT,
 ) -> tuple[HookEngine, tuple[str, ...]]:
     """Construct the HookEngine and gather configuration/untrusted hook notices."""
@@ -188,7 +162,6 @@ def build_hook_engine(
         shell=getattr(exec_tool, "shell", None),
         enabled=not no_hooks,
         trust_project=trust_project_hooks,
-        plugins=plugins,
     )
     notices = list(engine.problems)
     if not interactive:
@@ -200,7 +173,6 @@ def build_mcp_manager(
     root: Path,
     *,
     home: Path | None = None,
-    plugins: Sequence[Any] = (),
     trust_project_mcp: bool = False,
     project: ProjectMCP | None = None,
     confirm: Callable[[ProjectMCP], tuple[bool, Sequence[str]]] | None = None,
@@ -224,7 +196,6 @@ def build_mcp_manager(
             if proj_mcp.servers and not use_proj:
                 mcp_notices.append(untrusted_hint.format(names="、".join(proj_mcp.servers)))
         load_kwargs: dict[str, Any] = {
-            "plugins": plugins,
             "project": proj_mcp if use_proj else False,
         }
         if user_mcp_path is not None:
@@ -289,10 +260,8 @@ def assemble_workspace_extensions(
     ask: bool = True,
     no_hooks: bool = False,
     interactive_hooks: bool = False,
-    trust_project_plugins: bool = False,
     trust_project_mcp: bool = False,
     trust_project_hooks: bool = False,
-    plugins: Installed | None = None,
     skills_bundle: tuple[SkillCatalog, CommandRegistry, tuple[str, ...]] | None = None,
     extra_mcp_servers: Mapping[str, ServerConfig] | None = None,
     extra_mcp_notices: Sequence[str] = (),
@@ -301,21 +270,13 @@ def assemble_workspace_extensions(
     registry_factory: Callable[..., ToolRegistry] = create_default_registry,
     mcp_loader: Callable[..., MCPSettings] = load_mcp_settings,
     builtin_commands: CommandRegistry = BUILTIN,
-    untrusted_plugins_hint: str = UNTRUSTED_PLUGINS_HINT,
     untrusted_mcp_hint: str = UNTRUSTED_MCP_HINT,
     untrusted_hook_hint: str = UNTRUSTED_HOOK_HINT,
 ) -> WorkspaceComponents:
-    """Assemble plugins, skills, commands, agents, tool registry, MCP manager and hooks for a workspace."""
-    resolved_plugins = plugins or resolve_plugins(
-        root,
-        trust_project=trust_project_plugins,
-        home=home,
-        untrusted_hint=untrusted_plugins_hint,
-    )
+    """Assemble skills, commands, agents, tool registry, MCP manager and hooks for a workspace."""
     claude = settings.claude_directories
     skills, commands, skipped = skills_bundle or load_skills_and_commands(
         root,
-        plugins=resolved_plugins.plugins,
         claude=claude,
         home=home,
         builtin_commands=builtin_commands,
@@ -337,7 +298,6 @@ def assemble_workspace_extensions(
     mcp_manager, mcp_notices = build_mcp_manager(
         root,
         home=home,
-        plugins=resolved_plugins.plugins,
         trust_project_mcp=trust_project_mcp,
         extra_servers=extra_mcp_servers,
         extra_notices=extra_mcp_notices,
@@ -346,7 +306,6 @@ def assemble_workspace_extensions(
         merge_mcp_notices=merge_mcp_notices,
         untrusted_hint=untrusted_mcp_hint,
     )
-    register_mcp_resource_tools(registry, mcp_manager)
     hooks, hook_notices = build_hook_engine(
         root,
         registry,
@@ -354,13 +313,11 @@ def assemble_workspace_extensions(
         no_hooks=no_hooks,
         trust_project_hooks=trust_project_hooks,
         interactive=interactive_hooks,
-        plugins=resolved_plugins.plugins,
         untrusted_hint=untrusted_hook_hint,
     )
-    agents = AgentCatalog.load(root, home, plugins=resolved_plugins.plugins, claude=claude)
-    notices = resolved_plugins.notices + skills.problems + skipped + hook_notices + mcp_notices
+    agents = AgentCatalog.load(root, home, claude=claude)
+    notices = skills.problems + skipped + hook_notices + mcp_notices
     return WorkspaceComponents(
-        plugins=resolved_plugins,
         skills=skills,
         commands=commands,
         skipped_commands=skipped,
@@ -388,9 +345,6 @@ def build_conversation(
     auto_memory: bool = False,
     enable_goal_provider: bool = True,
     command_time_limit: float | None = None,
-    teams: bool = False,
-    team_launch: dict[str, Any] | None = None,
-    coordinator: bool = False,
     provider: Any | None = None,
     goal_provider: Any | None = None,
     provider_factory: Callable[[ProviderConfig], Any] = create_provider,
@@ -421,10 +375,7 @@ def build_conversation(
         extra_kwargs["sessions_home"] = home
     if command_time_limit is not None:
         extra_kwargs["command_time_limit"] = command_time_limit
-    if team_launch is not None:
-        extra_kwargs["team_launch"] = team_launch
 
-    register_mcp_resource_tools(registry, mcp_manager)
     return conversation_cls(
         active_provider,
         settings.system_prompt,
@@ -451,10 +402,6 @@ def build_conversation(
         command_auto_background=settings.command_auto_background,
         worktree_links=settings.worktree_links,
         worktree_stale_hours=settings.worktree_stale_hours,
-        teams=teams,
-        team_max_members=settings.team_max_members,
-        teammate_mode=settings.teammate_mode,
-        coordinator=coordinator,
         goal_max_turns=settings.goal_max_turns,
         goal_provider=resolved_goal_provider,
         **extra_kwargs,

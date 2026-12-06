@@ -76,7 +76,6 @@ def parse_stream(text, prices=None):
             if accounting.get(missing, 1):
                 usage[key] = None
     elif result and totals.get("requests") == len(requests):
-        # Old CLIs have no completeness flags. Their assistant events can prove the main-only case.
         usage["requests"] = len(requests)
         for key in COUNTERS[1:]:
             values = [item.get(key) if item else None for item in requests]
@@ -92,7 +91,7 @@ def parse_stream(text, prices=None):
         "cost_usd": cost,
         "catalog_cost_subtotal_usd": result.get("total_cost_usd"),
         "cost_source": "price_snapshot" if prices else "model_catalog_estimate",
-        "reported_model": None,  # The CLI's model field is the requested ID, not a backend response ID.
+        "reported_model": None,
         "seconds": result["duration_ms"] / 1000 if result.get("duration_ms") is not None else None,
         "diagnostics": {
             "tool_errors": sum(bool(e.get("is_error")) for e in events if e.get("type") == "tool_result"),
@@ -138,7 +137,6 @@ def normalize_trial(data, path, manifest):
             else "agent"
         )
     if before_execution and all(context.get(k) is None for k in ("cost_usd", "n_input_tokens", "n_output_tokens")):
-        # Setup-only failures and cancellations before model execution have no model spend.
         context = {"cost_usd": 0.0, "n_input_tokens": 0, "n_output_tokens": 0, "n_cache_tokens": 0}
     stop = info.get("stop")
     if not stop and not error and (data.get("agent_execution") or {}).get("finished_at"):
@@ -202,7 +200,6 @@ def summary(document, label):
     tasks = sorted({p["task"] for p in plan})
     finished = [r for r in rows if r["finished"]]
     successes = sum(r["passed"] for r in finished)
-    # Missing planned attempts remain in the denominator; retries never silently expand it.
     rates = [sum(r["passed"] for r in finished if r["task"] == t) / sum(p["task"] == t for p in plan) for t in tasks]
     costs = [r["cost_usd"] for r in rows]
     durations = sorted(r["seconds"] for r in finished if r["seconds"] is not None)

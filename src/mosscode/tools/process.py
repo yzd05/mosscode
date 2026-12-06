@@ -18,14 +18,11 @@ from .output_text import OutputDecoder, decode_output
 from .shell import Shell, resolve_shell
 
 OUTPUT_LIMIT = 32768
-# Command output keeps both ends: failure summaries are usually at the end.
-COMMAND_HEAD, COMMAND_TAIL = 1024 * 1024, 1024 * 1024  # Memory guard; layer 1 stores large output.
+COMMAND_HEAD, COMMAND_TAIL = 1024 * 1024, 1024 * 1024
 
 
 async def terminate_tree(process: asyncio.subprocess.Process) -> None:
     if os.name == "nt":
-        # A Job Object owns only this invocation and its descendants. Closing it
-        # terminates descendants even if the original shell has already exited.
         job = getattr(process, "_mosscode_job", None)
         if job is not None:
             job.close()
@@ -103,10 +100,6 @@ class Output:
     def __init__(self, limit: int = OUTPUT_LIMIT, tail: int = 0, *, log=None):
         self.windows = {"stdout": Window(limit, tail), "stderr": Window(limit, tail)}
         self.log = log
-        # Where commands may write in a code page (Windows), the log is written as UTF-8: the model reads it with
-        # read_file, which reads only UTF-8, and MossCode's own lines in it are UTF-8 anyway. Converting as output
-        # arrives keeps the file readable while the command runs; each stream has its own decoder so a character
-        # split between chunks is not mixed with the other stream. Elsewhere the bytes go in as they were written.
         self.decoders = {name: OutputDecoder() for name in self.windows} if output_text.console_encoding() else None
 
     def write(self, stream: str, chunk: bytes) -> None:
@@ -171,7 +164,6 @@ async def run_process(
 
     output, when given, receives the streams instead of windows of limit and tail.
     """
-    # Commands, hooks and skill tools never inherit the variables holding API keys.
     env = command_environment(env) if confined else child_environment(env)
     prepared = None
     gate_python = sys.executable
@@ -183,12 +175,10 @@ async def run_process(
         except SandboxFailure as exc:
             raise ToolFailure("sandbox_failed", f"{exc}{UNAVAILABLE_HINT}") from None
         args, env = prepared.argv, prepared.env
-        # The gate runs unsandboxed; a project's .venv python is something the last command could have replaced.
         gate_python = safe_python(prepared.policy.writable) or ""
         if not gate_python:
             raise ToolFailure("sandbox_failed", "找不到可写目录之外的 Python 解释器，无法启动沙箱。" + UNAVAILABLE_HINT)
     try:
-        # MXC cannot start its container inside a Job with UI limits; the container has its own.
         ui_limits = confined and (prepared is None or prepared.ui_limits)
         details = await _run(
             args,
@@ -217,9 +207,6 @@ async def run_process(
 async def _run(args, cwd, *, check, limit, tail, env, input, ui_limits, gate_python=None, output=None):
     output = output if output is not None else Output(limit, tail)
     options = {"creationflags": 0x08000000} if os.name == "nt" else {"start_new_session": True}
-    # Windows commands wait on a one-byte gate until Job assignment completes.
-    # This closes the race in which a fast shell could spawn before assignment.
-    # os.read takes exactly the gate byte, so the child inherits the rest of the pipe as its stdin.
     inherit = "" if input is not None else ",stdin=subprocess.DEVNULL"
     gate = f"import os,subprocess,sys; os.read(0,1); sys.exit(subprocess.call(sys.argv[1:]{inherit}))"
     command = [gate_python or sys.executable, "-I", "-S", "-c", gate, *args] if os.name == "nt" else args
@@ -275,7 +262,6 @@ async def _run(args, cwd, *, check, limit, tail, env, input, ui_limits, gate_pyt
     finally:
         await terminate_tree(process)
         await asyncio.gather(stdout_task, stderr_task, *(task for task in (feeder,) if task), return_exceptions=True)
-        # Also when the command was stopped: an unfinished last line still reaches the log, before MossCode's notes.
         output.end("stdout")
         output.end("stderr")
 
@@ -301,7 +287,6 @@ class SandboxCommandParams(CommandParams):
 
 
 class BackgroundCommandParams(CommandParams):
-    # In the background timeout is the command's time limit; None there means the session's default.
     timeout: float | None = Field(default=None, gt=0, le=TIMEOUT_LIMIT, allow_inf_nan=False)
     run_in_background: bool = False
     description: str | None = Field(default=None, max_length=60)
@@ -345,14 +330,13 @@ class ExecuteCommand(Tool):
         super().__init__(root)
         from ..sandbox import current, local_ports, reads_outside
 
-        self.shell = shell if isinstance(shell, Shell) else resolve_shell(shell or "auto")  # Hooks use it too.
+        self.shell = shell if isinstance(shell, Shell) else resolve_shell(shell or "auto")
         sandbox = current()
         self.sandboxed = sandbox.enabled
         self.command_shell = self.shell
         status = sandbox.status() if self.sandboxed else None
         windows_backend = sys.platform == "win32" and status is not None and status.backend in ("mxc", "token")
         if windows_backend and self.shell.kind != "powershell":
-            # MSYS2 programs, Git Bash included, cannot start inside an MXC container or under a restricted token.
             self.command_shell = resolve_shell("powershell")
         if self.sandboxed:
             self.params_model = SandboxCommandParams
@@ -428,7 +412,7 @@ class ExecuteCommand(Tool):
             if commands is None:
                 raise ToolFailure("background_unavailable", "这里不能在后台运行命令。")
             commands.check()
-        state = {"background": background}  # Read by the proxy: background commands ask nobody.
+        state = {"background": background}
         proxy = self._proxy(params.command, state) if inside and sandbox.network == "proxy" else None
         owner = getattr(registry, "task_id", "")
 
@@ -454,9 +438,7 @@ class ExecuteCommand(Tool):
             commands.launch(task, asyncio.create_task(self._spawn(params.command, cwd, inside, proxy, output)), finish)
             return started(task), {"task": task.id, "background": True, "log": str(task.command.log.path)}
         process = asyncio.create_task(self._spawn(params.command, cwd, inside, proxy, output))
-        # Only the main conversation's commands move with ctrl+b; a sub-agent's end with it anyway.
         detach = commands.foreground() if commands is not None and not owner else None
-        # Through the sandbox's proxy a new domain asks the user, which a background command cannot: those stay.
         auto = commands.auto_background if detach is not None and proxy is None else 0.0
         begun = monotonic()
         try:
@@ -464,10 +446,9 @@ class ExecuteCommand(Tool):
         finally:
             if detach is not None:
                 commands.release(detach)
-        if details is None:  # ctrl+b, or running longer than auto
+        if details is None:
             by_user = detach.is_set()
             state["background"] = True
-            # The model's own timeout still ends a command that moved by itself; ctrl+b lifts it.
             remaining = max(1.0, params.timeout - (monotonic() - begun)) if params.timeout else None
             try:
                 task = open_task(commands.time_limit if by_user else remaining)
@@ -493,7 +474,6 @@ class ExecuteCommand(Tool):
         if notes:
             text += ("\n" if text else "") + "沙箱：" + " ".join(notes)
         if details["exit_code"] != 0:
-            # The model sees only output, so the failing command's streams must be in it.
             raise ToolFailure(
                 "nonzero_exit",
                 f"命令退出码为 {details['exit_code']}。" + (f"\n{text}" if text else "") + hint,
@@ -524,7 +504,6 @@ class ExecuteCommand(Tool):
         shell = self.command_shell
         script = command
         if proxy is not None and shell.kind == "powershell":
-            # Windows PowerShell 5.1 ignores HTTPS_PROXY and would try the system proxy, which the sandbox blocks.
             script = POWERSHELL_PROXY + script
         try:
             return await run_process(
@@ -582,7 +561,6 @@ class ExecuteCommand(Tool):
         return NetworkProxy(approve, resolver=system_resolver, upstream=environment_proxy)
 
 
-# Set before the command so Invoke-WebRequest and WebClient in Windows PowerShell 5.1 use the sandbox proxy.
 POWERSHELL_PROXY = (
     "if ($env:HTTPS_PROXY) { [System.Net.WebRequest]::DefaultWebProxy = "
     "New-Object System.Net.WebProxy($env:HTTPS_PROXY) }\n"

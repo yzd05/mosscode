@@ -21,13 +21,9 @@ def call(name: str, **arguments) -> ToolCall:
     return ToolCall("call-repomap", name, json.dumps(arguments, ensure_ascii=False))
 
 
-# 1. Multi-language AST symbol & reference extraction --------------------------------------
-
-
 def test_parse_symbols_and_references_across_all_nine_languages(tmp_path: Path):
     repomap.clear_symbol_cache()
 
-    # 1) Python (.py) with multi-decorator class, decorated async method, type alias, and constant.
     py_file = tmp_path / "sample.py"
     py_file.write_text(
         "DEFAULT_RETRIES = 3\n"
@@ -64,7 +60,6 @@ def test_parse_symbols_and_references_across_all_nine_languages(tmp_path: Path):
     assert {"BaseService", "check_signature", "compute_hash"} <= py_refs
     assert not ({"def", "async", "class", "return", "cls", "self"} & py_refs)
 
-    # 2) JavaScript (.js)
     js_file = tmp_path / "client.js"
     js_file.write_text(
         "export const API_LIMIT = 50;\n"
@@ -86,7 +81,6 @@ def test_parse_symbols_and_references_across_all_nine_languages(tmp_path: Path):
     assert {"BaseClient", "requestJson", "trimText", "fetchProfile"} <= js_refs
     assert "function" not in js_refs and "export" not in js_refs
 
-    # 3) TypeScript (.ts) & TSX (.tsx)
     ts_file = tmp_path / "types.ts"
     ts_file.write_text(
         "export interface StoreConfig {\n"
@@ -126,7 +120,6 @@ def test_parse_symbols_and_references_across_all_nine_languages(tmp_path: Path):
     assert {"BadgeProps", "StatusBadge", "Pill"} <= {d.qualified_name for d in tsx_defs}
     assert "renderTitle" in tsx_refs and "BadgeProps" in tsx_refs
 
-    # 4) Go (.go)
     go_file = tmp_path / "server.go"
     go_file.write_text(
         "package server\n"
@@ -150,7 +143,6 @@ def test_parse_symbols_and_references_across_all_nine_languages(tmp_path: Path):
     assert {"DefaultPort", "Router", "Router.Dispatch", "HttpServer", "NewHttpServer", "HttpServer.Serve"} <= go_qnames
     assert "dialBackend" in go_refs and "func" not in go_refs
 
-    # 5) Rust (.rs)
     rs_file = tmp_path / "engine.rs"
     rs_file.write_text(
         "pub const MAX_WORKERS: usize = 8;\n"
@@ -186,7 +178,6 @@ def test_parse_symbols_and_references_across_all_nine_languages(tmp_path: Path):
     } <= rs_qnames
     assert "run_kernel" in rs_refs and "impl" not in rs_refs
 
-    # 6) Java (.java)
     java_file = tmp_path / "WorkerManager.java"
     java_file.write_text(
         "package app;\n"
@@ -217,7 +208,6 @@ def test_parse_symbols_and_references_across_all_nine_languages(tmp_path: Path):
     assert java_by_qname["WorkerManager.runTask"].signature == "public void runTask(String id)"
     assert "AuditLogger" in java_refs
 
-    # 7) C (.c / .h)
     c_file = tmp_path / "buffer.h"
     c_file.write_text(
         "#ifndef BUFFER_H\n"
@@ -236,11 +226,10 @@ def test_parse_symbols_and_references_across_all_nine_languages(tmp_path: Path):
     )
     c_defs, c_refs = repomap.parse_file_symbols(c_file)
     c_qnames = {d.qualified_name for d in c_defs}
-    assert "BUFFER_H" not in c_qnames  # Empty include-guard skipped.
+    assert "BUFFER_H" not in c_qnames
     assert {"RING_CAPACITY", "RingBuffer", "RingState", "ring_push", "ring_reset"} <= c_qnames
     assert "alloc_slot" in c_refs
 
-    # 8) C++ (.cpp)
     cpp_file = tmp_path / "pipeline.cpp"
     cpp_file.write_text(
         "namespace engine {\n"
@@ -270,7 +259,6 @@ def test_parse_symbols_and_references_across_all_nine_languages(tmp_path: Path):
     } <= cpp_qnames
     assert {"BaseStage", "dispatch_frame", "clear_queues"} <= cpp_refs
 
-    # 9) Bash (.sh)
     sh_file = tmp_path / "deploy.sh"
     sh_file.write_text(
         "#!/usr/bin/env bash\n"
@@ -308,14 +296,10 @@ def test_python_ast_fallback_and_lru_cache_invalidation(tmp_path: Path, monkeypa
     assert by_qname["Sample.run"].signature == "async def run(self, x: int) -> int:"
     assert "external_call" in refs
 
-    # Modify file size/mtime and verify cache invalidates immediately.
     target.write_text("def brand_new_symbol() -> None:\n    return other_dep()\n", encoding="utf-8")
     defs2, refs2 = repomap.parse_file_symbols(target)
     assert [d.qualified_name for d in defs2] == ["brand_new_symbol"]
     assert "other_dep" in refs2
-
-
-# 2. Personalized PageRank ranking, edge cases & token budget ------------------------------
 
 
 async def test_repo_map_pagerank_ranks_dependency_chain_above_disconnected_files_and_packs_budget(tmp_path: Path):
@@ -357,7 +341,6 @@ async def test_repo_map_pagerank_ranks_dependency_chain_above_disconnected_files
         "    return expected == actual\n",
         encoding="utf-8",
     )
-    # Disconnected large module with many symbols that would dominate naive line/symbol-count maps.
     unrelated_lines = [
         f"def unrelated_report_helper_{idx:02d}(value: int) -> int:\n    return value + {idx}\n" for idx in range(60)
     ]
@@ -365,7 +348,6 @@ async def test_repo_map_pagerank_ranks_dependency_chain_above_disconnected_files
 
     registry = create_default_registry(tmp_path, permission_mode="bypassPermissions", load_permissions=False)
 
-    # Focus on auth.py with tight budget: connected chain (auth -> token_store -> crypto) beats unrelated_big.py.
     focused = await registry.execute(call("repo_map", focus_files=["auth.py"], max_tokens=256))
     assert not focused.is_error, focused.output
     assert estimate_text(focused.output) <= 256
@@ -374,7 +356,6 @@ async def test_repo_map_pagerank_ranks_dependency_chain_above_disconnected_files
     assert "crypto.py:" in focused.output
     assert "unrelated_big.py:" not in focused.output
 
-    # Query-driven ranking without focus_files: query="verify_token" boosts token_store.py -> crypto.py & auth.py.
     queried = await registry.execute(call("repo_map", query="verify_token", max_tokens=256))
     assert not queried.is_error, queried.output
     assert estimate_text(queried.output) <= 256
@@ -382,8 +363,6 @@ async def test_repo_map_pagerank_ranks_dependency_chain_above_disconnected_files
     assert "crypto.py:" in queried.output
     assert "unrelated_big.py:" not in queried.output
 
-    # Even with a large budget that includes everything, connected files rank ahead of unrelated_big.py,
-    # and symbols within each file preserve ascending source line numbers.
     generous = await registry.execute(call("repo_map", focus_files=["auth.py"], max_tokens=4000))
     assert not generous.is_error
     assert estimate_text(generous.output) <= 4000
@@ -393,21 +372,17 @@ async def test_repo_map_pagerank_ranks_dependency_chain_above_disconnected_files
 
 
 def test_pagerank_edge_cases_conserve_probability_mass(tmp_path: Path):
-    # 0 files
     assert repomap.personalized_pagerank([], {}, {}) == {}
     empty_res = repomap.build_repo_map(tmp_path)
     assert empty_res.files_indexed == 0 and "未找到" in empty_res.text
 
-    # 1 file
     r1 = repomap.personalized_pagerank(["only.py"], {"only.py": {"only.py": 5.0}}, {"only.py": 1.0})
     assert r1 == {"only.py": pytest.approx(1.0)}
 
-    # 100% dangling nodes
     dangling = repomap.personalized_pagerank(["a.py", "b.py", "c.py"], {}, {"a.py": 3.0, "b.py": 1.0, "c.py": 0.0})
     assert sum(dangling.values()) == pytest.approx(1.0)
     assert dangling["a.py"] > dangling["b.py"] > dangling["c.py"]
 
-    # Cyclic imports + self-loops
     cyclic_edges = {
         "a.py": {"b.py": 2.0, "a.py": 99.0},
         "b.py": {"c.py": 4.0},
@@ -418,9 +393,6 @@ def test_pagerank_edge_cases_conserve_probability_mass(tmp_path: Path):
     )
     assert sum(cyclic.values()) == pytest.approx(1.0)
     assert all(0.0 < val < 1.0 for val in cyclic.values())
-
-
-# 3. .gitignore, worktrees, binary files & PermissionPolicy deny boundaries ----------------
 
 
 async def test_repo_map_excludes_gitignore_worktrees_binaries_and_denied_secret_files(tmp_path: Path):
@@ -441,10 +413,8 @@ async def test_repo_map_excludes_gitignore_worktrees_binaries_and_denied_secret_
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(f"def leaked_{Path(skipped).stem}() -> None:\n    pass\n", encoding="utf-8")
 
-    # Binary file masquerading with a .py extension.
     (tmp_path / "corrupt_bin.py").write_bytes(b"\x00\x01def binary_ghost(): pass\n")
 
-    # Secret files guarded by Read(secrets/**) and repo_map(private/**) deny rules.
     (tmp_path / "secrets").mkdir()
     (tmp_path / "secrets" / "keys.py").write_text(
         "def load_master_signing_key() -> str:\n    return 'top-secret'\n",
@@ -484,11 +454,9 @@ async def test_repo_map_excludes_gitignore_worktrees_binaries_and_denied_secret_
     ):
         assert forbidden not in res.output
 
-    # Direct repo_map call targeting a Read-denied path is rejected with permission_denied.
     denied_direct = await registry.execute(call("repo_map", path="secrets/keys.py"))
     assert denied_direct.is_error and denied_direct.code == "permission_denied"
 
-    # Targeting inside a worktree explicitly indexes that worktree cleanly.
     wt_res = await registry.execute(call("repo_map", path=".mosscode/worktrees/wt1"))
     assert not wt_res.is_error and "leaked_isolated_wt" in wt_res.output
 
@@ -501,7 +469,6 @@ def test_repo_map_registered_in_plan_mode_and_skills_and_launcher_stays_lazy(tmp
     plan_names = {d.name for d in registry.definitions(plan=True)}
     assert "repo_map" in plan_names
 
-    # Verify launcher.py never eagerly imports tree_sitter or mosscode.repomap.
     proc = subprocess.run(
         [
             sys.executable,
@@ -514,9 +481,6 @@ def test_repo_map_registered_in_plan_mode_and_skills_and_launcher_stays_lazy(tmp
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-
-
-# 4. read_file(outline=True) & read_file(symbol="...") + Read-Before-Edit invariant --------
 
 
 async def test_read_file_outline_preserves_not_read_while_symbol_unlocks_edit_file(tmp_path: Path):
@@ -539,20 +503,17 @@ async def test_read_file_outline_preserves_not_read_while_symbol_unlocks_edit_fi
 
     registry = create_default_registry(tmp_path, permission_mode="bypassPermissions", load_permissions=False)
 
-    # Reject specifying both outline=True and symbol, or whitespace-only symbol.
     both_err = await registry.execute(call("read_file", path="service.py", outline=True, symbol="Beta"))
     assert both_err.is_error and both_err.code == "invalid_arguments"
     blank_sym = await registry.execute(call("read_file", path="service.py", symbol="   "))
     assert blank_sym.is_error and blank_sym.code == "invalid_arguments"
 
-    # Unsupported extension outline returns line count hint and does NOT mark FileState read.
     md_outline = await registry.execute(call("read_file", path="readme.md", outline=True))
     assert not md_outline.is_error and "共 3 行" in md_outline.output and "普通 read_file" in md_outline.output
     assert (
         await registry.execute(call("edit_file", path="readme.md", old_text="# Title", new_text="# Updated"))
     ).code == "not_read"
 
-    # Python outline shows [Lstart-Lend] hierarchy + footer and does NOT unlock edit_file!
     outline = await registry.execute(call("read_file", path="service.py", outline=True))
     assert not outline.is_error, outline.output
     assert "[L1-L3] class Alpha:" in outline.output
@@ -566,7 +527,6 @@ async def test_read_file_outline_preserves_not_read_while_symbol_unlocks_edit_fi
     )
     assert blocked_edit.is_error and blocked_edit.code == "not_read"
 
-    # Ambiguous short symbol name (__init__) lists qualified candidates with [Lstart-Lend] and keeps not_read.
     ambig = await registry.execute(call("read_file", path="service.py", symbol="__init__"))
     assert ambig.is_error and ambig.code == "ambiguous_symbol"
     assert "Alpha.__init__ [L2-L3]" in ambig.output and "Beta.__init__ [L6-L7]" in ambig.output
@@ -574,7 +534,6 @@ async def test_read_file_outline_preserves_not_read_while_symbol_unlocks_edit_fi
         await registry.execute(call("edit_file", path="service.py", old_text="self.x = x", new_text="self.x = x + 1"))
     ).code == "not_read"
 
-    # Missing symbol suggests close matches via difflib and keeps not_read.
     missing = await registry.execute(call("read_file", path="service.py", symbol="Beta.comput"))
     assert missing.is_error and missing.code == "symbol_not_found"
     assert "Beta.compute" in missing.output
@@ -584,7 +543,6 @@ async def test_read_file_outline_preserves_not_read_while_symbol_unlocks_edit_fi
         )
     ).code == "not_read"
 
-    # Reading exact qualified symbol returns formatted line\tcode (including decorator!) AND unlocks edit_file!
     sym_read = await registry.execute(call("read_file", path="service.py", symbol="Beta.compute"))
     assert not sym_read.is_error, sym_read.output
     assert sym_read.output.splitlines() == [
@@ -620,7 +578,6 @@ async def test_read_file_symbol_paging_and_cpp_scope_resolution(tmp_path: Path):
     page2 = await registry.execute(call("read_file", path="giant.py", symbol="HugeEngine", offset=next_off, limit=5))
     assert not page2.is_error and f"{next_off:>6}\t" in page2.output
 
-    # C++ '::' scope separator resolves to 'Worker.execute' seamlessly.
     cpp_sym = await registry.execute(call("read_file", path="mod.cpp", symbol="Worker::execute"))
     assert not cpp_sym.is_error and "int execute(int v)" in cpp_sym.output
 
@@ -663,7 +620,6 @@ async def test_repomap_symlink_escape_excluded_and_read_symbol_credential_redact
         assert "EscapedSymlinkSecret" not in rm_res.output
         assert "leaked_outside_symbol" not in rm_res.output
 
-    # Verify read_file(..., symbol="...") applies credentials.redact before returning output!
     secret_value = "sk-test-do-not-show-123"
     credentials.remember(secret_value)
     (inside_dir / "client.py").write_text(

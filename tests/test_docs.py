@@ -28,7 +28,6 @@ DOCS = [
 
 
 def anchors(path: Path) -> set[str]:
-    # GitHub-style slugs: lower case, punctuation removed, spaces become hyphens.
     return {
         re.sub(r"[^\w\- ]", "", h.strip().lower()).replace(" ", "-")
         for h in re.findall(r"^#+ (.+)$", path.read_text(encoding="utf-8"), re.M)

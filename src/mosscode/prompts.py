@@ -23,6 +23,9 @@ from .messages import (
 from .messages import (
     as_prompt as as_prompt,
 )
+from .messages import (
+    split_global_and_project_prompt as split_global_and_project_prompt,
+)
 from .security import SecurityError, inside, resolve_path
 
 
@@ -105,23 +108,17 @@ def stable_prompt(override: str) -> str:
 
 
 def build_system_prompt(tools: Sequence[ToolDefinition] = (), *, override: str = "", instructions: str = "") -> str:
-    """Lists the enabled tools; their usage rules travel once, in the API tool descriptions."""
+    """Compose the stable system prompt; tool names, schemas and usage rules travel once in the API `tools` payload."""
     base = stable_prompt(override)
-    if base != DEFAULT_SYSTEM_PROMPT:
-        # Project instructions accompany a custom prompt too; they are user-authored context.
+    if base != DEFAULT_SYSTEM_PROMPT or tools:
         return "\n\n".join(part for part in (base, instructions) if part)
-    overview = "\n".join(
-        f"- `{tool.name}`：{tool.prompt_summary.strip() or tool.description.strip()}" for tool in tools
-    )
     tool_module = next(module for module in MODULES if module.name == "tools")
-    availability = (
-        f"当前可用工具：\n{overview}"
-        if tools
-        else "当前没有可调用的工具。依据已提供的信息回答；需要实际读写或执行时说明能力限制。"
-    )
-    text = f"{tool_module.text}\n\n{availability}"
+    no_tools = "当前没有可调用的工具。依据已提供的信息回答；需要实际读写或执行时说明能力限制。"
     selected = tuple(
-        PromptModule(module.name, module.title, text) if module.name == "tools" else module for module in MODULES
+        PromptModule(module.name, module.title, f"{tool_module.text}\n\n{no_tools}")
+        if module.name == "tools"
+        else module
+        for module in MODULES
     )
     return "\n\n".join(part for part in (compose_modules(selected), instructions) if part)
 
@@ -140,7 +137,7 @@ class InstructionFile:
     text: str
     truncated: bool = False
     includes: tuple[Path, ...] = ()
-    overflow: bool = False  # The expanded text exceeded EXPANDED_LIMIT and was cut.
+    overflow: bool = False
 
 
 class _Unreadable(Exception):
@@ -165,7 +162,7 @@ def instruction_candidates(root: Path, home: Path | None = None) -> list[Path]:
     main = top.parents[2] if top is not None else None
     for directory in reversed((root, *root.parents)):
         if top is not None and directory.is_relative_to(main) and not directory.is_relative_to(top):
-            continue  # The main project's files would come twice; directories above it still count.
+            continue
         found.extend(next(([directory / name] for name in INSTRUCTION_FILES if (directory / name).is_file()), []))
     found.append(root / ".mosscode" / "AGENTS.md")
     unique = {}
@@ -196,7 +193,6 @@ def _read_text(path: Path, *, strict: bool = False) -> tuple[str, bool]:
     try:
         return data.decode("utf-8"), truncated
     except UnicodeDecodeError as exc:
-        # Only a multibyte character cut by the size limit is acceptable.
         if not truncated or exc.start < len(data) - 3:
             raise _Unreadable("不是 UTF-8 文本") from None
         return data[: exc.start].decode("utf-8"), truncated
@@ -248,12 +244,11 @@ def expand_includes(
             continue
         found = _INCLUDE.fullmatch(stripped)
         raw = found and (found.group(1) or found.group(2))
-        # A bare "@dataclass" or "@someone" is text; a reference names a path or is quoted.
         if not found or not (found.group(1) or any(c in raw for c in "/\\.")):
             lines.append(line)
             continue
 
-        def skip(note: str, reason: str | None = None, raw: str = raw):  # Called at once; binds this line's raw.
+        def skip(note: str, reason: str | None = None, raw: str = raw):
             lines.append(f"（{note}：{raw}）")
             if reason:
                 problems.append((path, raw, reason))
@@ -380,7 +375,7 @@ def git_snapshot(root: Path, *, timeout: float = 3.0, max_lines: int = 30) -> di
     return {"is_repo": True, "branch": branch, "status": status or "（工作区干净）"}
 
 
-HOOK_TEXT_LIMIT = 8000  # Per supplement.
+HOOK_TEXT_LIMIT = 8000
 
 
 def _hook_text(notes: Sequence[tuple[str, str]]) -> str:

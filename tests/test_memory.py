@@ -59,7 +59,7 @@ class RoutingProvider:
     def __init__(self, main=(), extract=()):
         self.main, self.extract = list(main), list(extract)
         self.requests, self.extractions = [], []
-        self.gate: asyncio.Event | None = None  # When set, extraction waits for it.
+        self.gate: asyncio.Event | None = None
 
     async def stream(self, messages, system, tools=(), *, allow_tools=True):
         extracting = system == memory_extract.SYSTEM
@@ -179,7 +179,6 @@ def test_a_failed_write_leaves_the_original_note(tmp_path, monkeypatch):
     assert note.path.read_text(encoding="utf-8") == before
     assert not list(store.directory("user").glob("*.tmp")) and not list(store.directory("user").glob(".*.tmp"))
 
-    # On Windows, transient PermissionError from file watchers during os.replace is retried cleanly.
     attempts = 0
 
     def transient_lock(src, dst):
@@ -224,7 +223,7 @@ def test_invalid_notes_are_rejected_with_a_reason(tmp_path, scope, name, type_, 
 
 def test_limits_are_inclusive_and_project_type_fits_the_project_scope(tmp_path):
     store = store_for(tmp_path)
-    store.save("project", "x" * 60, "project", "长" * 150, "字" * 1365)  # 4,095 bytes.
+    store.save("project", "x" * 60, "project", "长" * 150, "字" * 1365)
     assert len(store.load("project")) == 1
 
 
@@ -266,7 +265,7 @@ async def test_section_follows_instructions_is_frozen_and_reloads_after_clear(tm
     assert str(store.directory("user")) in first and str(store.directory("project")) in first
     await say(conv, "记住这个")
     assert (store.directory("user") / "new-note.md").exists()
-    assert system_text(provider.requests[1]) == first and system_text(provider.requests[2]) == first  # Frozen.
+    assert system_text(provider.requests[1]) == first and system_text(provider.requests[2]) == first
     await conv.clear()
     await say(conv, "新会话")
     assert "[new-note](new-note.md) — 新写的笔记" in system_text(provider.requests[3])
@@ -290,7 +289,7 @@ def test_index_size_limits(tmp_path):
 
     assert estimate_text(memory_section(section)) <= memory_module.INDEX_TOKENS
     assert "较旧的笔记未列出，可用 glob 查看目录" in section
-    assert "note-299" in section and "note-000" not in section  # The oldest go first.
+    assert "note-299" in section and "note-000" not in section
     short = store_for(tmp_path / "short")
     for i in range(250):
         short.save("user", f"n{i:03d}", "user", "d", "b", today=f"2026-{1 + i // 28:02d}-{1 + i % 28:02d}")
@@ -310,7 +309,7 @@ async def test_reading_notes_needs_no_approval(tmp_path, mode):
     elsewhere = tmp_path / "elsewhere.txt"
     elsewhere.write_text("x", encoding="utf-8")
     outside = await registry.execute(call("read_file", "o", path=str(elsewhere)))
-    assert outside.is_error and outside.code == "approval_required"  # Other paths still ask.
+    assert outside.is_error and outside.code == "approval_required"
     await conv.close()
 
 
@@ -347,7 +346,6 @@ async def test_tool_saves_and_deletes_without_approval(tmp_path, mode):
     assert bad.is_error and bad.code == "scope_mismatch"
     deleted = await registry.execute(memory_call("d", action="delete", scope="project", name="arch"))
     assert not deleted.is_error and not (store.directory("project") / "arch.md").exists()
-    # Writing in the project keeps its rules: blocked in plan mode, approval in default mode.
     write = await registry.execute(call("write_file", "w", path="a.txt", content="x"))
     assert write.is_error and write.code == ("plan_blocked" if mode == "plan" else "approval_required")
     await conv.close()
@@ -480,14 +478,14 @@ async def test_completed_task_extracts_in_the_background(tmp_path):
     provider = RoutingProvider(main=[response("好的"), response("第二次")], extract=[ops_reply([SAVE]), ops_reply([])])
     provider.gate = asyncio.Event()
     conv, store = make(tmp_path, provider)
-    assert await say(conv, "记住我用 pnpm") == "好的"  # Returns while extraction waits.
+    assert await say(conv, "记住我用 pnpm") == "好的"
     assert conv.extractor.running
-    while not provider.extractions:  # The first extraction is now waiting on its request.
+    while not provider.extractions:
         await asyncio.sleep(0)
-    assert await say(conv, "下一个问题") == "第二次"  # The next input is not blocked.
+    assert await say(conv, "下一个问题") == "第二次"
     provider.gate.set()
     await settle(conv)
-    assert len(provider.extractions) == 2  # The follow-up run carries the second task.
+    assert len(provider.extractions) == 2
     assert "下一个问题" in extraction_text(provider, 1) and "记住我用 pnpm" not in extraction_text(provider, 1)
     assert [n.name for n in store.load()] == ["prefer-pnpm"]
     provider.main.append(response("第三次"))
@@ -544,7 +542,7 @@ async def test_failures_keep_the_backlog_and_pause_after_three(tmp_path):
     for i in range(3):
         extractor.schedule([user(f"消息{i}")])
         await settle(extractor)
-        assert len(extractor.backlog) == i + 1  # Nothing consumed: the next run retries it.
+        assert len(extractor.backlog) == i + 1
     assert "消息0" in extraction_text(provider, 2)
     assert extractor.paused and notices == ["自动笔记已暂停：<operations> 不是 JSON 数组"]
     extractor.schedule([user("之后")])
@@ -563,7 +561,6 @@ async def test_compaction_hands_over_messages_and_moves_the_cursor(tmp_path):
     handed = extraction_text(provider, 0)
     kept = [m.text.split(" ")[0] for m in conv.history[1:]]
     removed = [m.text.split(" ")[0] for m in chat(10)][: -len(kept)]
-    # Only the part being summarized away (its newest messages, within the input limit).
     assert f"\n{removed[-1]} " in handed and not any(f"\n{label} " in handed for label in kept)
     assert conv._cursor == 1 and conv.history[0].synthetic == "compact"
     await say(conv, "继续")
@@ -678,7 +675,6 @@ async def test_extraction_usage_counts_but_not_the_context(tmp_path):
     await settle(conv)
     assert conv.total_usage.input_tokens == before_usage.input_tokens + 500
     assert conv.total_usage.requests == before_usage.requests + 1
-    # A one-off request: it costs, but it is not the conversation's cache.
     assert conv.total_usage.side_requests == 1 and conv.total_usage.side_input_tokens == 500
     assert conv.context_estimate() == before_context
     await conv.close()
@@ -776,7 +772,6 @@ async def test_extractor_refuses_blind_overwrite_of_older_notes_omitted_from_ful
     sent_prompt = provider.extractions[0][0][0].text
     assert "<\\/conversation>" in sent_prompt
     assert "禁止用相同的 scope 和 name 覆盖这些未附全文的笔记" in sent_prompt
-    # The omitted old note stays intact on disk, while the new note is saved normally.
     kept = next(n for n in store.load() if n.name == "old-rule")
     assert kept.body == original_body
     assert any(n.name == "fresh-pref" for n in store.load())
@@ -799,7 +794,6 @@ async def test_plan_mode_requires_approval_for_global_user_scope_memory_writes(t
     )
     assert blocked.is_error and blocked.code == "approval_required"
     assert not (store.directory("user") / "global-inject.md").exists()
-    # Project-scoped notes stay usable directly in plan mode.
     allowed = await registry.execute(
         memory_call(
             "p",

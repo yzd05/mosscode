@@ -9,7 +9,6 @@ from .messages import ContentBlock, Message, ToolCall, ToolResult
 
 ROLES = {"user", "assistant", "tool"}
 KINDS = {"text", "thinking", "image"}
-# A transcript names a file in the images directory: nothing that could point elsewhere.
 IMAGE_NAME = re.compile(r"[0-9a-f]{32}\.(png|jpg|gif|webp)")
 
 

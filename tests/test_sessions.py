@@ -47,7 +47,7 @@ from test_agent import SequenceProvider, call, response
 from test_context import NO_SUMMARY, chat, summary_reply
 from waiting import until
 
-SMALL = ContextBudget.for_provider(60_000, 4_096)  # Auto threshold 27,000.
+SMALL = ContextBudget.for_provider(60_000, 4_096)
 INFO = ("main", "anthropic-messages", "model-a")
 
 
@@ -228,7 +228,6 @@ async def test_pasted_images_follow_their_placeholders_and_are_stored_only_when_
     assert first.text == "比较 [图片 #1] 和 [图片 #2]，[图片 #1] 再提一次，[图片 #9] 不存在"
     queued = provider.requests[1][0][-1]
     assert kinds(queued) == [("text", "再看 [图片 #3]"), ("image", "[图片 #3]")]
-    # Only images still named in the text were stored: #4 and #5 were dropped from their drafts.
     stored = {p.name for p in (conv.session.directory / "images").iterdir()}
     assert stored == {png(c).name for c in ("red", "blue", "green")}
     restored = load_session(conv.session.transcript_path)
@@ -290,7 +289,7 @@ async def test_records_follow_history_commits_and_batches_are_final(tmp_path):
     assert [m.role for m in saved] == ["user", "assistant", "tool", "assistant", "tool", "assistant"]
     assert [r.call_id for r in saved[2].tool_results] == ["r1", "g1"] and not saved[2].tool_results[0].is_error
     raw = path.read_text(encoding="utf-8")
-    assert raw.endswith("\n") and "\\u" not in raw.splitlines()[1]  # ensure_ascii=False
+    assert raw.endswith("\n") and "\\u" not in raw.splitlines()[1]
     await conv.close()
 
 
@@ -454,7 +453,6 @@ def test_a_reminder_left_without_a_reply_does_not_hide_the_unanswered_messages(t
     restored = load_session(_raw_session(tmp_path, [message_record(m) for m in lines]))
     assert restored.unanswered == ("排队一",)
     assert [m.role for m in restored.history] == ["user", "assistant", "tool"]
-    # A reminder that has its reply stays.
     lines = [user("做"), reminder, assistant("好")]
     restored = load_session(_raw_session(tmp_path, [message_record(m) for m in lines]))
     assert restored.unanswered == () and [m.synthetic for m in restored.history] == [None, REMINDER, None]
@@ -498,7 +496,7 @@ def test_lists_twenty_newest_with_titles_counts_and_locks(tmp_path, monkeypatch)
     assert [s.id for s in listed] == [s.id for s in reversed(sessions)][:20]
     assert listed[0].locked and not any(s.locked for s in listed[1:])
     assert listed[0].title == (long + "21")[:40] and listed[0].messages == 2
-    assert len(parsed) <= 2 * len(listed)  # Titles only: message counts never parse JSON.
+    assert len(parsed) <= 2 * len(listed)
     assert all(not s.path.with_suffix("").exists() for s in listed)
 
 
@@ -558,7 +556,6 @@ async def test_gap_reminder_once_and_kept_in_the_history(tmp_path, hours, remind
     told = _reminders(first)
     assert len(told) == reminded and all("距上次对话已过去约 7 小时" in t for t in told)
     assert [m.text for m in first[0]] == ["一", "二", "继续", *told]
-    # The second request repeats the first and its reply, and tells nothing new.
     assert second[0][: len(first[0])] == first[0] and _reminders(second) == told
     assert ("距上次对话" in saved.transcript_path.read_text(encoding="utf-8")) is reminded
     await conv.close()
@@ -804,7 +801,6 @@ async def test_cleared_results_are_restored_as_notes(tmp_path):
         "已清理" in restored.history[2].tool_results[0].output
         and restored.history[2].tool_results[0].details["cleared"]
     )
-    # A record that cannot be applied is skipped and the results stay whole.
     broken = [message_record(m) for m in history] + [{"type": "clear", "results": {"c0": {"output": 3}}}]
     whole = load_session(_raw_session(tmp_path / "other", broken))
     assert whole.skipped == 1 and whole.history == history
@@ -817,7 +813,6 @@ def test_title_records_override_first_message_even_past_head_limit(tmp_path):
     saved = write_session(tmp_path, [user("原始首行标题"), assistant(padding)])
     assert read_title(saved.transcript_path) == "原始首行标题"
     write_title(saved, "第一次重命名")
-    # Append more data after the title record so it sits neither in the first 64 KiB nor at the very end.
     transcript = Transcript(saved, tmp_path / "project")
     transcript.open_existing()
     assert transcript.append(message_record(user("后续提问"))) is None
@@ -829,7 +824,6 @@ def test_title_records_override_first_message_even_past_head_limit(tmp_path):
     assert listed[0].title == "最终会话标题 忽略换行"
     restored = load_session(saved.transcript_path)
     assert restored.title == "最终会话标题 忽略换行" and restored.skipped == 0
-    # Malformed title records are skipped without clobbering the previous valid title.
     malformed = _raw_session(
         tmp_path / "bad",
         [

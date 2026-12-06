@@ -11,7 +11,7 @@ from .messages import Message, ResponseBoundary, ToolProgress, ToolResult
 from .tool_budget import bound_message
 from .tool_core import ExecutionCancelled, ToolRegistry
 
-PARALLEL_AGENTS = "agent"  # Adjacent agent calls run together like adjacent reads.
+PARALLEL_AGENTS = "agent"
 
 
 def _group(call, registry: ToolRegistry) -> str | None:
@@ -103,7 +103,6 @@ async def execute_batch(
         for task in jobs.values():
             if not task.done():
                 task.cancel()
-        # Await individually to preserve ExecutionCancelled.result.
         for index, task in jobs.items():
             try:
                 results[index] = await task

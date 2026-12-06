@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **标准环境变量零配置启动与提示缓存优化**：无 `config.yaml` 时自动按优先级识别 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`GEMINI_API_KEY`、`OPENROUTER_API_KEY` 等标准环境变量直接启动（支持 `MOSSCODE_MODEL` 指定默认模型，`moss config`、`moss doctor`、`moss acp` 同步生效）；OpenAI Responses 与 OpenRouter / OpenAI Chat Completions 自动传递稳定的会话级 `prompt_cache_key` 以提升多轮缓存命中率。见 [模型提供商](docs/reference/providers.md#协议与兼容服务)、[命令行](docs/reference/cli.md#配置查找)。
+
+### 变更
+
+- **聚焦核心编码引擎与架构精简（不兼容变更）**：围绕 Agent Loop、工具精准度、上下文压缩、记忆与原生系统沙箱收束外围模块——移除重型多 Agent 团队与定时巡检（`teams`、`/team`、`/swarm`、`/loop`、协调者模式，保留定义式/Fork 子 Agent 与 `/worktree` 隔离）；移除插件包管理器（`moss plugin`、`/plugins`、`--trust-project-plugins`）与 MCP 资源/提示词次级表面（`list_mcp_resources`、`read_mcp_resource`、`@server:uri`、`/mcp__…`，保留核心 MCP 工具与传输）；移除本地 Web 配置面板（`moss config --web`、`/config`）、CLI 订阅子进程代理（`cli-claude`、`cli-codex`、`cli-gemini`）与浏览器 OAuth 登录（`moss login`、Copilot 设备码、OpenRouter PKCE，保留三大标准 API 协议、`follow: claude-code|codex`、本机免密钥、`moss config` 只读概要与终端 `/connect`、`/model`）；系统提示不再重复罗列已在 API `tools` 载荷中发送的工具清单，确保 `plan` / `normal` 模式切换不破坏前缀缓存；将 `agent-client-protocol` 移入可选扩展 `mosscode[acp]`（未安装时运行 `moss acp` 给出明确安装指引）。旧配置文件中的已下线预设、协议或认证字段均返回中文迁移提示。
+
+### 修复
+
+- 修复终端缩放或设置外部 `COLUMNS` 环境变量时历史滚动区重排宽度失真，以及工具与思考混合轮次历史转录偶发漏渲染的问题。
+- 修复 Linux `bubblewrap` 与 macOS `Seatbelt` 沙箱在嵌套 `deny_read` 与符号链接路径下的遮蔽顺序问题，以及凭据管理器后端运行期异常时的前置健康检测。
+
 ## [0.3.2] - 2026-11-20
 
 ### 新增
@@ -28,9 +41,9 @@
 ### 新增
 
 - **代码结构地图与符号级读取**：新增只读工具 `repo_map`（支持 Python、JS/TS/TSX、Go、Rust、Java、C/C++、Bash 代码结构概览，遵守 `.gitignore` 与分层权限规则）；`read_file` 新增 `outline`（查看类与函数大纲及行号区间）与 `symbol`（按符号名精准读取定义代码段）。见 [工具与 Agent Loop](docs/reference/tools.md#代码结构地图与符号读取)。
-- **会话级定时巡检（`/loop`）**：新增 `/loop [间隔] <提示词> | list | stop <id|all>` 斜杠命令，支持在会话空闲时按周期触发提示词或斜杠命令，统一接入 `/tasks` 与状态栏管理。见 [命令](docs/reference/commands.md#定时巡检loop)。
-- **多 Agent 团队升级与 `/swarm` 命令**：新增 `/swarm [status|on|off|<任务>]` 动态协调模式，支持团队共享黑板（`post_board`、`read_board`）、成员间 `@` 点对点交接、只读审查角色（`verifier`）、成员异常退出任务回收与停滞巡检（默认活跃成员上限提升至 6），并在 ACP 编辑器服务中开放团队与 `/swarm` 支持；后台子 Agent 与 `Fork` 支持向 TUI 和 ACP 主界面冒泡权限审批并在停止时自动撤卡。见 [Agent 团队](docs/reference/teams.md#黑板与点对点接力)、[子 Agent](docs/reference/subagents.md#权限)。
-- **完整 MCP 资源、提示词与分帧兼容**：新增 `list_mcp_resources`、`read_mcp_resource` 工具与 `@server:uri` 内联资源引用（支持文本与图片资源）；MCP 提示词自动注册为 `/mcp__<server>__<prompt>` 斜杠命令并在 TUI、`-p` 与 ACP 同步可用；stdio 传输自动兼容换行 JSON 与 `Content-Length` 分帧。见 [MCP 外部工具](docs/reference/mcp.md#资源与提示词)。
+- **会话级定时巡检（`/loop`）**：新增 `/loop [间隔] <提示词> | list | stop <id|all>` 斜杠命令，支持在会话空闲时按周期触发提示词或斜杠命令，统一接入 `/tasks` 与状态栏管理。见 [命令](docs/reference/commands.md)。
+- **多 Agent 团队升级与 `/swarm` 命令**：新增 `/swarm [status|on|off|<任务>]` 动态协调模式，支持团队共享黑板（`post_board`、`read_board`）、成员间 `@` 点对点交接、只读审查角色（`verifier`）、成员异常退出任务回收与停滞巡检（默认活跃成员上限提升至 6），并在 ACP 编辑器服务中开放团队与 `/swarm` 支持；后台子 Agent 与 `Fork` 支持向 TUI 和 ACP 主界面冒泡权限审批并在停止时自动撤卡。见 [子 Agent](docs/reference/subagents.md#权限)。
+- **完整 MCP 资源、提示词与分帧兼容**：新增 `list_mcp_resources`、`read_mcp_resource` 工具与 `@server:uri` 内联资源引用（支持文本与图片资源）；MCP 提示词自动注册为 `/mcp__<server>__<prompt>` 斜杠命令并在 TUI、`-p` 与 ACP 同步可用；stdio 传输自动兼容换行 JSON 与 `Content-Length` 分帧。见 [MCP 外部工具](docs/reference/mcp.md)。
 - **记忆检索、Skill 管理与上下文体验增强**：`memory` 工具新增 `search`、`read`、`list` 动作与 `pinned: true` 常驻标记，支持 Git 多工作树共享仓库项目记忆；已激活 Skill 总预算提升至 64 KiB，支持自动淘汰、按需卸载（`/skills unload`）及随 `/rewind` 同步恢复；`/status` 新增上下文数字来源说明，并增强 Chat Completions 对严格推理服务端模板的兼容性。见 [记忆笔记](docs/reference/memory.md)、[Skill](docs/reference/skills.md#调用方式)、[上下文管理](docs/reference/context.md#来源标注)。
 
 ## [0.3.0] - 2026-11-17

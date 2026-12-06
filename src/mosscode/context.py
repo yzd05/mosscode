@@ -8,8 +8,8 @@ from typing import Literal
 from .messages import Message, Usage
 
 DEFAULT_CONTEXT_WINDOW = 128_000
-SUMMARY_RESERVE = 20_000  # Room for a structured summary; normal replies use max_output_tokens.
-AUTO_MARGIN = 13_000  # Absorbs one round of growth plus estimation error between checks.
+SUMMARY_RESERVE = 20_000
+AUTO_MARGIN = 13_000
 MANUAL_MARGIN = 3_000
 MIN_THRESHOLD = 16_000
 MESSAGE_OVERHEAD = 4
@@ -54,7 +54,6 @@ class ContextBudget:
 
     @property
     def effective(self) -> int:
-        # Services usually require input + max output to fit the window.
         return self.window - max(self.max_output_tokens, SUMMARY_RESERVE)
 
     @property
@@ -129,7 +128,6 @@ class ContextMeter:
             tokens = max(0, self.anchor + delta)
             source: ContextSource = "reported" if len(history) == self.anchor_length and delta_extra == 0 else "mixed"
             return ContextSnapshot(tokens=tokens, source=source, anchored_tokens=self.anchor, delta_tokens=delta)
-        # No usable anchor: count the whole request, including system prompt and tool definitions.
         tokens = estimate_text(fixed()) + estimate_messages(history) + current_extra
         return ContextSnapshot(tokens=tokens, source="estimated")
 

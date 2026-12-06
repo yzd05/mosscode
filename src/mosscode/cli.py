@@ -1,7 +1,6 @@
 import argparse
 import asyncio
 import json
-import os
 import sys
 from contextlib import aclosing
 from dataclasses import asdict
@@ -24,18 +23,12 @@ from .config import (
     project_confirmed,
     project_notice,
     project_summary,
+    settings_from_env,
 )
 from .conversation import Conversation, Notice, Resumed
-from .coordinator import decide as decide_coordinator
 from .credentials import plaintext_notice, protect
 from .launcher import is_terminal, parse_arguments
 from .mcp_config import MCPConfigError, ProjectMCP, load_mcp_settings, project_mcp
-from .mcp_surface import (
-    PromptArgumentError,
-    expand_mcp_prompt,
-    is_mcp_prompt_command,
-    register_mcp_prompts_from_manager,
-)
 from .messages import (
     STOPPED_EARLY,
     AutoContinue,
@@ -57,7 +50,6 @@ from .messages import (
     UsageUpdate,
 )
 from .permissions import PermissionConfigError
-from .plugins import Installed
 from .providers import create_provider
 from .runtime_factory import (
     build_conversation,
@@ -66,7 +58,6 @@ from .runtime_factory import (
     build_memory_options,
     claude_notice,
     load_skills_and_commands,
-    resolve_plugins,
 )
 from .sandbox import configure as configure_sandbox
 from .sandbox import first_start_hint
@@ -77,12 +68,9 @@ from .tools.background import HEADLESS_TIME_LIMIT
 from .tools.shell import ShellNotFound
 from .usage import request_usage_text
 
-# Lazy-loaded TUI classes so headless `-p` and `--list-providers` skip importing Textual.
-# Kept as module attributes (None until needed or patched by tests) for monkeypatch compatibility.
 ConfigTrustApp = None
 MCPTrustApp = None
 MossCodeApp = None
-PluginTrustApp = None
 ProviderSelectApp = None
 
 
@@ -97,25 +85,18 @@ def _tui_attr(name: str):
     return loaded
 
 
-_MCP_DEFERRED = "__mcp_deferred__"
-
-
 def _headless_input(
     text: str,
     commands: CommandRegistry = BUILTIN,
     notices: tuple[str, ...] = (),
-    *,
-    allow_deferred_mcp: bool = False,
 ) -> tuple[str, str | None, str | None]:
     """-p sends messages, prompt commands and skills; returns (prompt, command, skill) or exits with 2.
 
     For a skill the prompt is its argument: the request is rendered once the tools are known.
     """
     parsed = parse_input(text, commands)
-    if parsed.kind in {"empty", "message", "shell"}:  # -p speaks to the model; ! runs nothing here.
+    if parsed.kind in {"empty", "message", "shell"}:
         return (parsed.text if parsed.kind == "message" else text), None, None
-    if parsed.kind == "unknown" and allow_deferred_mcp and parsed.word.lower().startswith("/mcp__"):
-        return text, _MCP_DEFERRED, None
     if parsed.kind == "unknown":
         problem = unknown_note(parsed, commands)
     elif parsed.command.kind == "local":
@@ -123,52 +104,12 @@ def _headless_input(
     else:
         problem = argument_problem(parsed.command, parsed.argument)
     if problem:
-        for notice in notices:  # Say why a skill is missing before the run ends here.
+        for notice in notices:
             print(notice, file=sys.stderr)
         print(problem, file=sys.stderr)
         raise SystemExit(2)
     if parsed.command.kind == "skill":
         return parsed.argument, typed(parsed.command, parsed.argument), parsed.command.skill
-    if is_mcp_prompt_command(parsed.command):
-        return text, _MCP_DEFERRED, None
-    return parsed.command.expand(parsed.argument), typed(parsed.command, parsed.argument), None
-
-
-async def _resolve_headless_mcp_prompt(
-    conversation: Conversation,
-    commands: CommandRegistry,
-    prompt: str,
-    command: str | None,
-    skill: str | None,
-) -> tuple[str, str | None, dict | None]:
-    """Resolve a deferred `/mcp__...` slash command once MCP discovery has settled."""
-    needs_mcp = command == _MCP_DEFERRED or (
-        command is None
-        and skill is None
-        and conversation.mcp_manager is not None
-        and prompt.lstrip().lower().startswith("/mcp__")
-    )
-    if not needs_mcp:
-        return prompt, command, None
-    parsed = parse_input(prompt, commands)
-    if parsed.kind == "unknown":
-        print(unknown_note(parsed, commands), file=sys.stderr)
-        raise SystemExit(2)
-    if parsed.kind != "command" or parsed.command is None:
-        return prompt, None, None
-    if parsed.command.kind == "local":
-        print(f"/{parsed.command.name} 只能在交互界面中使用。", file=sys.stderr)
-        raise SystemExit(2)
-    if problem := argument_problem(parsed.command, parsed.argument):
-        print(problem, file=sys.stderr)
-        raise SystemExit(2)
-    if is_mcp_prompt_command(parsed.command):
-        try:
-            expanded, label, images = await expand_mcp_prompt(conversation, parsed.command, parsed.argument)
-        except PromptArgumentError as exc:
-            print(str(exc), file=sys.stderr)
-            raise SystemExit(2) from None
-        return expanded, label, images or None
     return parsed.command.expand(parsed.argument), typed(parsed.command, parsed.argument), None
 
 
@@ -262,7 +203,6 @@ async def _resume(conversation: Conversation, session_id: str | None, report) ->
                 for notice in event.notices:
                     report("notice", notice)
                 for text in restored.unanswered:
-                    # Never resent automatically; shown so the user can decide.
                     report("unanswered", text)
             elif isinstance(event, Notice):
                 report("notice", event.text)
@@ -298,7 +238,7 @@ async def _turns(conversation: Conversation, prompt: str, *, command: str | None
         await tasks.finished.wait()
 
 
-def _hook_engine(args, registry, *, interactive: bool, plugins=None):
+def _hook_engine(args, registry, *, interactive: bool):
     """--no-hooks loads nothing; -p skips untrusted project files unless --trust-project-hooks."""
     return build_hook_engine(
         Path.cwd(),
@@ -306,7 +246,6 @@ def _hook_engine(args, registry, *, interactive: bool, plugins=None):
         no_hooks=args.no_hooks,
         trust_project_hooks=args.trust_project_hooks,
         interactive=interactive,
-        plugins=plugins,
     )
 
 
@@ -363,17 +302,11 @@ async def _prompt(
                 )
             await _resume(conversation, resume, report)
             notices = await conversation.start()
-            active_commands = commands if commands is not None else BUILTIN.with_skills(conversation.skills)[0]
-            skipped_mcp: list[str] = []
-            register_mcp_prompts_from_manager(active_commands, conversation.mcp_manager, skipped=skipped_mcp)
-            for notice in (*notices, *skipped_mcp):
+            for notice in notices:
                 if stream_json:
                     _emit({"type": "notice", "text": notice})
                 else:
                     print(notice, file=sys.stderr, flush=True)
-            prompt, command, prompt_images = await _resolve_headless_mcp_prompt(
-                conversation, active_commands, prompt, command, skill
-            )
             prompt, fork = _skill_prompt(conversation, skill, prompt, report)
             registry = conversation.registry
             if stream_json:
@@ -388,9 +321,7 @@ async def _prompt(
                     }
                 )
             usage = None
-            async with aclosing(
-                _turns(conversation, prompt, command=command, fork=fork, images=prompt_images)
-            ) as stream:
+            async with aclosing(_turns(conversation, prompt, command=command, fork=fork)) as stream:
                 async for event in stream:
                     if isinstance(event, UsageUpdate):
                         usage = event.usage
@@ -417,7 +348,6 @@ async def _prompt(
                             "output": result.output,
                         }
                         if result.images:
-                            # Metadata only: the bytes stay in the session directory.
                             item["images"] = [
                                 {"name": i.name, "media_type": i.media_type, "width": i.width, "height": i.height}
                                 for i in result.images
@@ -471,7 +401,6 @@ async def _prompt(
                 "cache_write_tokens": total.cache_write_tokens,
                 "requests": total.requests,
             },
-            # Base prices from the model catalog; null when no request had a price.
             "total_cost_usd": round(total.cost_usd, 6) if total.missing_cost < total.requests else None,
             "accounting": asdict(total),
             "compactions": conversation.compactions,
@@ -511,16 +440,10 @@ async def _text_prompt(
     try:
         await _resume(conversation, resume, report)
         started_notices = await conversation.start()
-        active_commands = commands if commands is not None else BUILTIN.with_skills(conversation.skills)[0]
-        skipped_mcp: list[str] = []
-        register_mcp_prompts_from_manager(active_commands, conversation.mcp_manager, skipped=skipped_mcp)
-        for notice in (*started_notices, *skipped_mcp):
+        for notice in started_notices:
             print(notice, file=sys.stderr, flush=True)
-        prompt, command, prompt_images = await _resolve_headless_mcp_prompt(
-            conversation, active_commands, prompt, command, skill
-        )
         prompt, fork = _skill_prompt(conversation, skill, prompt, report)
-        async with aclosing(_turns(conversation, prompt, command=command, fork=fork, images=prompt_images)) as stream:
+        async with aclosing(_turns(conversation, prompt, command=command, fork=fork)) as stream:
             async for event in stream:
                 if isinstance(event, Delta) and event.kind == "text":
                     print(event.text, end="", flush=True)
@@ -548,7 +471,6 @@ async def _text_prompt(
                         f"{event.reason}，重新请求（{event.attempt}/{event.max_attempts}）", file=sys.stderr, flush=True
                     )
                 elif isinstance(event, AutoContinue):
-                    # stdout stays one continuous answer; the note goes to stderr.
                     print("\n" + event.text, file=sys.stderr, flush=True)
                 elif isinstance(event, UsageUpdate) and show_usage:
                     print(request_usage_text(event.usage, event.iteration), file=sys.stderr, flush=True)
@@ -569,31 +491,6 @@ async def _text_prompt(
 def _memory_options(settings, *, interactive: bool) -> dict:
     """Notes and the memory tool everywhere; background extraction only in the TUI."""
     return build_memory_options(settings, Path.cwd(), auto_memory=interactive, provider_factory=create_provider)
-
-
-def load_plugins(args, root: Path) -> Installed:
-    """The user's plugins and, once trusted, the project's: the interface asks before anything loads, -p loads
-    them only with --trust-project-plugins or an earlier confirmation."""
-
-    def _confirm(project) -> tuple[bool, tuple[str, ...]]:
-        from .plugin_command import trust_text
-
-        names = [plugin.name for plugin in project.plugins]
-        print(trust_text(project))
-        use = bool(_tui_attr("PluginTrustApp")(names).run(inline=True, mouse=False))
-        if not use:
-            return False, ("本次未启用项目插件；下次启动时会再次询问。",)
-        try:
-            project.trust()
-        except OSError as exc:
-            return True, (f"无法写入项目插件的确认记录（{exc.strerror or exc}），只在本次启用。",)
-        return True, ()
-
-    return resolve_plugins(
-        root,
-        trust_project=args.trust_project_plugins,
-        confirm=_confirm if args.prompt is None else None,
-    )
 
 
 def confirm_project_mcp(args, root: Path, project: ProjectMCP | None = None) -> tuple[bool, tuple[str, ...]]:
@@ -620,12 +517,14 @@ def confirm_project_mcp(args, root: Path, project: ProjectMCP | None = None) -> 
 
 
 def _config_path(args) -> Path | None:
-    """No configuration in an interactive terminal starts the setup; None when it was left."""
+    """No configuration in an interactive terminal starts the setup unless env API keys are set."""
     if args.config is not None:
         return Path(args.config)
     try:
         return find_config()
     except ConfigError:
+        if settings_from_env() is not None:
+            return None
         if args.prompt is not None or args.list_providers or not (is_terminal(sys.stdin) and is_terminal(sys.stdout)):
             raise
     from .setup import run_setup
@@ -667,24 +566,21 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def run(args: argparse.Namespace) -> None:
-    if args.team_dir is not None:
-        from .teams.process import run_member
-
-        raise SystemExit(
-            run_member(
-                args.team_dir,
-                args.team_member,
-                args.config,
-                args.provider,
-                sandbox=args.sandbox,
-                config_digest=args.team_config_digest,
-            )
-        )
     try:
+        env_notices: tuple[str, ...] = ()
         path = _config_path(args)
-        if path is None:
-            return
-        settings = load_settings(path)
+        if path is not None:
+            settings = load_settings(path)
+        else:
+            settings = settings_from_env()
+            if settings is None:
+                return
+            if args.prompt is None and not args.list_providers:
+                primary = settings.select(args.provider)
+                env_notices = (
+                    f"未找到 config.yaml，正在使用环境变量 {primary.api_key_env}（{primary.name} / {primary.model}）；"
+                    "输入 /connect 或运行 moss setup 可保存持久配置。",
+                )
         if args.list_providers:
             for item in settings.providers:
                 print(f"{item.name}: {item.protocol} / {item.model}")
@@ -692,14 +588,11 @@ def run(args: argparse.Namespace) -> None:
         settings, config_notices = confirm_config(args, settings)
         if settings is None:
             return
-        # Plugins are read once; skills come before the provider so that -p "/<name>" parses.
         cwd = Path.cwd()
         interactive = args.prompt is None
-        plugins = load_plugins(args, cwd)
         claude = settings.claude_directories
         skills, commands, skipped = load_skills_and_commands(
             cwd,
-            plugins=plugins.plugins,
             claude=claude,
             builtin_commands=BUILTIN,
         )
@@ -707,14 +600,12 @@ def run(args: argparse.Namespace) -> None:
             _headless_input(
                 args.prompt,
                 commands,
-                plugins.notices + skills.problems + skipped,
-                allow_deferred_mcp=True,
+                skills.problems + skipped,
             )
             if not interactive
             else (None, None, None)
         )
         protect(settings)
-        # Before the tools are built: the command tool's shell and parameters depend on it.
         sandbox = configure_sandbox(settings.sandbox, override=args.sandbox, source=settings.source)
         config = settings.select(args.provider)
         if interactive and args.provider is None and settings.default_provider is None and len(settings.providers) > 1:
@@ -726,31 +617,22 @@ def run(args: argparse.Namespace) -> None:
             shell=settings.shell,
             web_search=settings.web_search,
             todo=settings.todo_tool,
-            ask=interactive,  # -p has nobody to answer.
+            ask=interactive,
         )
         manager, mcp_notices = build_mcp_manager(
             cwd,
-            plugins=plugins.plugins,
             confirm=lambda proj: confirm_project_mcp(args, cwd, proj),
             mcp_loader=load_mcp_settings,
         )
-        if not interactive and command == _MCP_DEFERRED and manager is None:
-            _headless_input(
-                args.prompt,
-                commands,
-                plugins.notices + skills.problems + skipped + mcp_notices,
-                allow_deferred_mcp=False,
-            )
         prune_all()
-        hooks, hook_notices = _hook_engine(args, registry, interactive=interactive, plugins=plugins.plugins)
-        notices = config_notices + plugins.notices + skills.problems + skipped + hook_notices + mcp_notices
+        if interactive:
+            from .catalog import maybe_refresh_catalog_in_background
+
+            maybe_refresh_catalog_in_background()
+        hooks, hook_notices = _hook_engine(args, registry, interactive=interactive)
+        notices = env_notices + config_notices + skills.problems + skipped + hook_notices + mcp_notices
         if interactive and not claude and (found := claude_notice(cwd)):
             notices += (found,)
-        coordinator, coordinator_notice = decide_coordinator(
-            settings.coordinator_mode, os.environ, interactive=interactive
-        )
-        if coordinator_notice:
-            notices += (coordinator_notice,)
         notices += tuple(filter(None, (project_notice(settings),))) + tuple(sandbox.notices())
         if interactive and (hint := first_start_hint(sandbox, args.sandbox)):
             notices += (hint,)
@@ -761,19 +643,14 @@ def run(args: argparse.Namespace) -> None:
             root=cwd,
             registry=registry,
             skills=skills,
-            agents=AgentCatalog.load(cwd, plugins=plugins.plugins, claude=claude),
+            agents=AgentCatalog.load(cwd, claude=claude),
             mcp_manager=manager,
             hooks=hooks,
             session=Session.new(cwd),
             notices=notices,
             auto_memory=interactive,
-            # -p has no /goal; a provider of its own only where it can be used.
             enable_goal_provider=interactive,
-            # -p must end: background commands without their own timeout get a limit there.
             command_time_limit=None if interactive else HEADLESS_TIME_LIMIT,
-            teams=interactive,
-            team_launch={"config": settings.source, "provider": config.name, "digest": settings.project_digest},
-            coordinator=coordinator,
             provider_factory=create_provider,
             conversation_cls=Conversation,
         )
@@ -782,7 +659,6 @@ def run(args: argparse.Namespace) -> None:
             resume = conversation.resolve_session(resume or None)
         if args.prompt is not None:
             if args.output_format != "text" and hasattr(sys.stdout, "reconfigure"):
-                # Machine-readable output is always UTF-8, whatever the console code page.
                 sys.stdout.reconfigure(encoding="utf-8")
             result = asyncio.run(
                 _prompt(

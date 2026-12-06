@@ -30,7 +30,6 @@ from .goal import (
 )
 from .images import ImageRef, ProcessedImage, image_ref, with_alt
 from .limits import RunBudget
-from .mcp_surface import register_mcp_resource_tools
 from .memory import INDEX_TOKENS, MemoryStore
 from .memory_extract import MemoryExtractor
 from .mentions import attach
@@ -103,9 +102,9 @@ class RewindPoint:
 
 @dataclass(frozen=True)
 class Rewound:
-    restoration: Restoration | None  # None when the files were left alone.
-    kept: int | None  # Messages left in the history; None when the conversation was left alone.
-    message: Message | None  # The message rewound past, for the prompt.
+    restoration: Restoration | None
+    kept: int | None
+    message: Message | None
 
 
 @dataclass(frozen=True)
@@ -153,39 +152,29 @@ class Conversation(_ConversationSkillsMixin):
         command_auto_background: float = 0.0,
         worktree_links=(),
         worktree_stale_hours: float = 24.0,
-        teams: bool = False,
-        team_max_members: int | None = 6,
-        teammate_mode: str = "in-process",
-        team_launch: dict | None = None,
-        coordinator: bool = False,
         goal_max_turns: int = DEFAULT_MAX_TURNS,
         goal_provider: Provider | None = None,
     ):
         self.provider, self.system, self.registry = provider, system, registry
-        # The worktree manager is built on first use; it needs a git repository.
         self.worktree_links, self.worktree_stale_hours = tuple(worktree_links), worktree_stale_hours
         self._worktrees = None
         self._worktree_cleanup: asyncio.Task | None = None
-        # The HookEngine; None runs no hooks at all.
         self.hooks = hooks
         self._session_started = False
         self.mcp_manager = mcp_manager
-        register_mcp_resource_tools(self.registry, self.mcp_manager)
-        self.skills = skills if skills is not None else SkillCatalog()  # Empty without a scan.
-        self._skill_tools: dict[str, tuple[str, ...]] = {}  # Skill name -> its tools registered here.
+        self.skills = skills if skills is not None else SkillCatalog()
+        self._skill_tools: dict[str, tuple[str, ...]] = {}
         self._inline_skill_dirs: set[Path] = set()
         self._skill_marks: dict[str, tuple[tuple[str, str], ...]] = {}
         self._inline_tool_marks: dict[str, tuple[str, ...]] = {}
-        # A fork skill's model names one of these; the factory builds it (create_provider by default).
         self.provider_configs, self.provider_factory = tuple(provider_configs), provider_factory
-        # Project files and git are product-level context; None keeps the core hermetic.
         self.context_root, self.instructions_home = context_root, instructions_home
         self._context_loaded = False
         self.instruction_files: tuple[str, ...] = ()
         self._mcp_background = False
         self._start_lock = asyncio.Lock()
-        self._notices = list(notices)  # Reported once, by the first start().
-        self._raised: list[str] = []  # Notices raised while running, delivered as Notice events.
+        self._notices = list(notices)
+        self._raised: list[str] = []
         self._agent = AgentLoop(
             provider,
             system,
@@ -200,10 +189,8 @@ class Conversation(_ConversationSkillsMixin):
             self._agent.budget = budget
         self._agent.auto_compact = auto_compact
         self._agent.context_collapse = context_collapse
-        # (name, protocol, model) of the current provider: written to the transcript on a switch.
         self.provider_info = provider_info
-        self.thinking: str | None = None  # The /thinking level for this process; None follows the configuration.
-        # Transcripts need a session from Session.new; persist=False keeps only stored results.
+        self.thinking: str | None = None
         self.persist = persist and session is not None and session.transcript_path is not None
         self.sessions_home = sessions_home
         self._transcript: Transcript | None = None
@@ -214,18 +201,16 @@ class Conversation(_ConversationSkillsMixin):
             if registry is not None:
                 registry.hooks = hooks
         self._use_session(session)
-        # /goal: one per session; the evaluator uses goal_provider, else memory_provider, else the current one.
         self.goal: Goal | None = None
-        self.last_goal: tuple[str, str, str] | None = None  # (condition, event, reason) of the latest ended goal.
+        self.last_goal: tuple[str, str, str] | None = None
         self.goal_max_turns, self.goal_provider = goal_max_turns, goal_provider
-        self._goal_turn: tuple[str, bool] | None = None  # (how the latest turn ended, whether it called tools).
-        # Notes are injected only when context is loaded (context_root); None turns memory off.
+        self._goal_turn: tuple[str, bool] | None = None
         self.memory = memory
         self.memory_provider = memory_provider
-        self.on_memory = None  # Set by the TUI: receives MemoryUpdated and Notice from the background.
+        self.on_memory = None
         self.extractor: MemoryExtractor | None = None
-        self._cursor = 0  # History index up to which messages went to the extractor.
-        self._cut: int | None = None  # Cut of the compaction in progress, once its messages were handed over.
+        self._cursor = 0
+        self._cut: int | None = None
         if memory is not None:
             if registry is not None:
                 if registry.get("memory") is None:
@@ -242,21 +227,17 @@ class Conversation(_ConversationSkillsMixin):
                 )
                 self._agent.on_compact = self._handover
         self._notices.extend(self._offer_skills())
-        # Sub-agents. The agent tools are offered only with a catalog (None keeps the core hermetic);
-        # the runtime itself always exists, Skill fork runs on it.
-        self.project_instructions = ""  # The project files only, for team members and sub-agents.
-        self.memory_instructions = ""  # The frozen memory index, shared with definition sub-agents.
-        self.on_tasks = None  # Set by the UI: background results wait while the main agent is idle.
+        self.project_instructions = ""
+        self.memory_instructions = ""
+        self.on_tasks = None
         self.subagents = SubAgents(
             self, agents, auto_background=agent_auto_background, max_background=agent_max_background
         )
-        self.loops = None
-        self._agent.finish_deferred = lambda: any(getattr(t, "loop", None) is None for t in self.tasks.running())
+        self._agent.finish_deferred = lambda: bool(self.tasks.running())
         self.agents_enabled = agents is not None
         if hooks is not None:
             hooks.agent_runner = self.subagents.hook_agent
         self._notices.extend(self._offer_agents())
-        # Background commands share the task list; command_max_background 0 runs every command in the foreground.
         self.commands = None
         tool = registry.get("execute_command") if registry is not None else None
         if command_max_background > 0 and hasattr(tool, "allow_background"):
@@ -276,42 +257,11 @@ class Conversation(_ConversationSkillsMixin):
             for task_tool in (TaskOutput(root, self.subagents), TaskStop(root, self.subagents)):
                 if registry.get(task_tool.name) is None:
                     registry.register(task_tool)
-        # The lead's team tools from the start, in the interactive UI with tools and agents.
-        self.teams = None
-        self._team_context_due = False  # After /clear or /resume, once before the next message.
-        if teams and self.registry is not None and self.agents_enabled:
-            from .teams.runtime import MAX_MEMBERS, TeamRuntime
-            from .tools.team import lead_tools
-
-            resolved_max_members = MAX_MEMBERS if team_max_members is None else team_max_members
-            self.teams = TeamRuntime(
-                self,
-                home=sessions_home,
-                max_members=resolved_max_members,
-                teammate_mode=teammate_mode,
-                launch=team_launch,
-            )
-            for tool in lead_tools(self.registry.permissions.root, self.teams):
-                if self.registry.get(tool.name) is None:
-                    self.registry.register(tool)
-            self._agent.team_guide = self.teams.guide()
-        # Decided at startup from config + env, and toggleable dynamically via /swarm.
-        self.coordinator = False
-        self._coordinator_configured = False
-        if coordinator:
-            from .coordinator import NO_AGENTS
-
-            if self.teams is None:
-                self._notices.append(NO_AGENTS)
-            else:
-                self._coordinator_configured = True
-                self.set_coordinator_mode(True)
 
     def _use_session(self, session) -> None:
         if self._transcript is not None:
             self._transcript.close()
         self.session = session
-        # Stored tool results and compaction records; without it large results are only cut to a preview.
         self._agent.session = session
         if self.hooks is not None:
             self.hooks.use_session(session)
@@ -331,7 +281,7 @@ class Conversation(_ConversationSkillsMixin):
                 self.registry.permissions.root,
                 session,
                 record=lambda s: self._record(_checkpoint_payload(s)),
-                on_notice=lambda text: self._raised.append(text),  # From a tool thread: joins the next events.
+                on_notice=lambda text: self._raised.append(text),
                 skills=lambda: self._agent.active_skills.snapshot(),
             )
         self._agent.checkpoints = self.checkpoints
@@ -369,8 +319,6 @@ class Conversation(_ConversationSkillsMixin):
         if self.on_memory is not None:
             self.on_memory(event)
 
-    # Hooks --------------------------------------------------------------------------------
-
     def _hook_notice(self, text: str) -> None:
         """Background failures go out at once; without a listener they join the next events."""
         if self.on_memory is not None:
@@ -398,15 +346,13 @@ class Conversation(_ConversationSkillsMixin):
 
     async def _turn_end(self, reason: str, notice: str) -> None:
         if reason == "error":
-            await self._fire("error", {"error": notice})  # Before turn_end; hook failures never fire it.
+            await self._fire("error", {"error": notice})
         await self._fire("turn_end", {"reason": reason})
 
     def _turn_end_later(self, reason: str) -> None:
         """A cancelled turn cannot wait: its end hooks run in the background."""
         if self.hooks is not None and self.hooks.wants("turn_end"):
             self.hooks.spawn(self._fire("turn_end", {"reason": reason}))
-
-    # Background extraction ---------------------------------------------------------
 
     def _extract(self) -> None:
         """After a completed task: everything since the cursor goes to the extractor."""
@@ -442,7 +388,7 @@ class Conversation(_ConversationSkillsMixin):
         ):
             self._memory_changed((event.result.details["name"],))
         if isinstance(event, CompactFinished) and self._cut is not None:
-            self._cursor, self._cut = 1 + self._cursor - self._cut, None  # Points past the boundary.
+            self._cursor, self._cut = 1 + self._cursor - self._cut, None
         elif isinstance(event, CompactFailed):
             self._cut = None
         elif isinstance(event, RunStopped) and event.reason == "completed":
@@ -550,7 +496,7 @@ class Conversation(_ConversationSkillsMixin):
         if code:
             if self.checkpoints is None:
                 raise ProviderError("当前会话没有文件检查点。")
-            running = [t for t in self.tasks.background() if getattr(t, "loop", None) is None]
+            running = self.tasks.background()
             if running:
                 raise ProviderError(
                     f"有 {len(running)} 个后台任务正在运行，恢复代码前请等待它们结束，或用 /tasks 停止。"
@@ -570,7 +516,7 @@ class Conversation(_ConversationSkillsMixin):
             kept = index
         elif restoration is not None:
             if self.registry is not None:
-                self.registry.forget_reads()  # What the model read may no longer be on disk.
+                self.registry.forget_reads()
             if restoration.paths:
                 self._agent.remind(rewind_reminder(restoration.paths))
         return Rewound(restoration, kept, message)
@@ -609,33 +555,12 @@ class Conversation(_ConversationSkillsMixin):
         root = self.context_root or Path.cwd()
         self._use_session(Session.new(root, home=self.sessions_home))
 
-    def attach_loops(self, *, is_busy, trigger, **kwargs):
-        """Attach a session-scoped LoopScheduler when loop_schedule is available."""
-        try:
-            from .loop_schedule import LoopScheduler
-        except ImportError:
-            self.loops = None
-            return None
-        self.loops = LoopScheduler(self.tasks, is_busy=is_busy, trigger=trigger, **kwargs)
-        return self.loops
-
-    async def _reset_loops(self) -> None:
-        if self.loops is not None and callable(getattr(self.loops, "stop", None)):
-            res = self.loops.stop("all")
-            if hasattr(res, "__await__"):
-                await res
-
-    async def _close_loops(self) -> None:
-        if self.loops is not None:
-            await self.loops.close()
-
     async def clear(self, *, keep_session: bool = False) -> tuple[str, ...]:
         """New session: empty model context and usage; permissions and MCP stay."""
         if self._busy:
             raise ProviderError("当前任务正在运行，不能清空会话。")
-        await self._reset_loops()
-        await self.tasks.reset()  # Tasks belong to the session.
-        self.clear_goal()  # Recorded in the session being left.
+        await self.tasks.reset()
+        self.clear_goal()
         self.last_goal = None
         await self._session_end("clear")
         if (
@@ -647,20 +572,19 @@ class Conversation(_ConversationSkillsMixin):
             self._agent.truncate(0, "")
             if self.registry is not None and self.registry.todos.items:
                 self._record(todo_record((), 0))
-        self._agent.clear()  # Active skills too.
+        self._agent.clear()
         self._drop_skills()
         if not keep_session:
             self._next_session()
         self._rewind()
         if self.hooks is not None:
-            self.hooks.new_session(self.session)  # Once resets before the new session_start.
+            self.hooks.new_session(self.session)
         notices = []
         if self.context_root is not None:
             async with self._start_lock:
                 self._context_loaded = True
                 notices = await self._load_context()
         await self._session_start("clear")
-        self._team_context_due = self.teams is not None  # The team keeps running.
         return tuple(notices)
 
     async def set_provider(
@@ -711,53 +635,6 @@ class Conversation(_ConversationSkillsMixin):
         if self.registry is None:
             raise ProviderError("当前会话未启用工具。")
         self.registry.permissions.set_mode(mode)
-
-    @property
-    def coordinator_mode(self) -> bool:
-        return self.coordinator
-
-    def set_coordinator_mode(self, enabled: bool) -> bool:
-        """Toggle session-level coordinator mode dynamically; returns True when state changed."""
-        if self._busy:
-            raise ProviderError("当前任务正在运行，不能切换协调者模式。")
-        target = bool(enabled)
-        if target and self.teams is None:
-            from .coordinator import SWARM_UNAVAILABLE
-
-            raise ProviderError(SWARM_UNAVAILABLE)
-        if target == self.coordinator:
-            return False
-        from .coordinator import SECTION, WITHHELD, withheld
-
-        self.coordinator = target
-        if not target:
-            self._coordinator_configured = False
-        if self.registry is not None:
-            self.registry.withheld = withheld if target else None
-            self.registry.withheld_message = WITHHELD
-        if self.teams is not None:
-            base = self.teams.guide()
-            self._agent.team_guide = base + "\n\n" + SECTION if target else base
-        self._agent.meter.invalidate()
-        self._agent._reset_anchor_meta()
-        return True
-
-    async def run_swarm_turn(
-        self,
-        prompt: str,
-        *,
-        images: Mapping[str, ProcessedImage] | None = None,
-    ):
-        """Enable coordinator mode for this session and run a /swarm task turn."""
-        cleaned = prompt.strip()
-        if not cleaned:
-            raise ProviderError("/swarm 需要任务说明，或使用 /swarm [status|on|off]。")
-        self.set_coordinator_mode(True)
-        async with aclosing(self.reply(cleaned, command=f"/swarm {cleaned}", images=images)) as stream:
-            async for event in stream:
-                yield event
-
-    # Sub-agents --------------------------------------------------------------------------
 
     @property
     def agents(self) -> AgentCatalog:
@@ -811,11 +688,8 @@ class Conversation(_ConversationSkillsMixin):
         from .agents.tasks import CANCEL_WAIT
 
         count = await self.tasks.cancel_all(CANCEL_WAIT if wait is None else wait)
-        await self._reset_loops()
         self._agent.notifications = []
         return count
-
-    # Resuming -------------------------------------------------------------------------------
 
     def _sessions_root(self) -> Path:
         return self.context_root or Path.cwd()
@@ -861,7 +735,7 @@ class Conversation(_ConversationSkillsMixin):
         session = Session.from_transcript(path)
         transcript = Transcript(session, self._sessions_root().resolve())
         try:
-            transcript.open_existing()  # Lock the new one before letting go of the current one.
+            transcript.open_existing()
         except SessionLocked as exc:
             raise ProviderError(str(exc)) from None
         except OSError as exc:
@@ -872,8 +746,7 @@ class Conversation(_ConversationSkillsMixin):
         except OSError as exc:
             transcript.close()
             raise ProviderError(f"无法读取会话存档：{exc.strerror or exc}") from None
-        await self._reset_loops()
-        await self.tasks.reset()  # Their end records go to the session being left.
+        await self.tasks.reset()
         await self._session_end("resume")
         if self._transcript is not None:
             self._transcript.close()
@@ -882,7 +755,6 @@ class Conversation(_ConversationSkillsMixin):
             self.hooks.new_session(session)
         if self.registry is not None:
             self.registry.use_session(session)
-            # Approvals belong to the run that granted them, never to a restored transcript.
             self.registry.permissions.session.clear()
         self._transcript = transcript
         skill_marks, effective_skills = await asyncio.to_thread(_replay_skill_state, path)
@@ -895,7 +767,6 @@ class Conversation(_ConversationSkillsMixin):
             self.registry.todos.restore(restored.todos)
         self.goal, self.last_goal, self._goal_turn = None, None, None
         if restored.goal is not None:
-            # Counted afresh and never started on its own: the user's next message or /goal resumes it.
             self.goal = Goal(restored.goal, self.goal_max_turns, self._goal_tokens(), paused="恢复的会话")
         self._sync_goal()
         self._drop_skills()
@@ -917,7 +788,6 @@ class Conversation(_ConversationSkillsMixin):
         if restored.unanswered:
             notices.append(f"最后 {len(restored.unanswered)} 条消息没有得到回复，已放回输入框，可以修改后重新发送。")
         await self._session_start("resume")
-        self._team_context_due = self.teams is not None
         notices.extend(self._raised)
         self._raised = []
         yield Resumed(restored, sum(1 for m in restored.history if m.role != "tool"), tuple(notices))
@@ -927,8 +797,6 @@ class Conversation(_ConversationSkillsMixin):
                 yield event
                 for notice in self._drain():
                     yield notice
-
-    # Context ----------------------------------------------------------------------------------
 
     async def _load_context(self) -> list[str]:
         root = self.context_root.resolve()
@@ -944,7 +812,6 @@ class Conversation(_ConversationSkillsMixin):
             notes += ["已截断"] if item.truncated or item.overflow else []
             return display_path(root, item.path) + "".join(f"（{note}）" for note in notes)
 
-        # Listed by /memory rather than announced at startup; only problems are announced.
         self.instruction_files = tuple(shown(f) for f in files)
         cut = [display_path(root, f.path) for f in files if f.truncated or f.overflow]
         return problems + ([f"项目指令过长，已截断：{'、'.join(cut)}；可用 /memory 查看已加载的文件。"] if cut else [])
@@ -954,8 +821,7 @@ class Conversation(_ConversationSkillsMixin):
         try:
             self.memory.refresh()
         except OSError:
-            pass  # A read-only home still gets the notes it can read.
-        # The limit bounds the whole injected section, the fixed explanation included.
+            pass
         limit = INDEX_TOKENS - estimate_text(memory_section("-"))
         return memory_section(self.memory.index_section(limit))
 
@@ -978,7 +844,7 @@ class Conversation(_ConversationSkillsMixin):
                 notices.extend(await self.mcp_manager.start(self.registry, problems_only=True))
             elif not self._mcp_background:
                 self._mcp_background = True
-                notices.extend(self.mcp_manager.notices)  # Configuration problems are known now.
+                notices.extend(self.mcp_manager.notices)
                 self.mcp_manager.begin(self.registry, on_mcp)
         return tuple(notices)
 
@@ -1015,13 +881,9 @@ class Conversation(_ConversationSkillsMixin):
             if self._worktree_cleanup is not None:
                 self._worktree_cleanup.cancel()
                 await asyncio.gather(self._worktree_cleanup, return_exceptions=True)
-            if self.teams is not None:
-                await self.teams.close()
-            await self._close_loops()
             await self.tasks.cancel_all()
             if self.hooks is not None:
                 try:
-                    # session_end's synchronous hooks get 10 seconds, background ones 3 more.
                     await asyncio.wait_for(self._session_end("exit"), 10)
                 except TimeoutError:
                     pass
@@ -1054,19 +916,8 @@ class Conversation(_ConversationSkillsMixin):
                 async for event in stream:
                     yield event
         finally:
-            if self._agent.notifications:  # Arrived after the last iteration boundary.
+            if self._agent.notifications:
                 self._tasks_ready()
-
-    async def _team_context(self, prompt: str, command: str | None) -> tuple[str, str | None]:
-        """The lead's next message after /clear or /resume carries the team it still leads; shown as typed."""
-        self._team_context_due = False
-        try:
-            context = await asyncio.to_thread(self.teams.context)
-        except Exception:  # A broken team record must not block the message.
-            return prompt, command
-        if not context:
-            return prompt, command
-        return f"{context}\n\n{prompt}", command or prompt
 
     async def _reply(
         self,
@@ -1079,22 +930,19 @@ class Conversation(_ConversationSkillsMixin):
         await self.start()
         self._goal_turn = None
         if synthetic is None:
-            self.resume_goal()  # The user's own message: automatic turns run again afterwards.
+            self.resume_goal()
         command = command or (f"/{fork.skill.name}" if fork else None)
         if self.hooks is not None:
             if self._busy:
                 raise ProviderError("已有请求正在运行，请等待或取消。")
             self.hooks.begin_turn()
-            # With every request of this turn; a fork's sub-agent never sees it.
             self._agent.turn_notes = await self._fire("turn_start", {"prompt": command or prompt})
             for notice in self._drain():
                 yield notice
-        if self._team_context_due and not fork and synthetic is None:
-            prompt, command = await self._team_context(prompt, command)
         refs = await asyncio.to_thread(self._image_refs, images, prompt) if images else None
         attached = None
         if not fork and synthetic is None and self.registry is not None and "@" in prompt:
-            attached = await attach(prompt, self.registry, mcp_manager=self.mcp_manager)
+            attached = await attach(prompt, self.registry)
             if attached is not None:
                 yield FilesAttached(attached.entries)
         run = (
@@ -1125,7 +973,7 @@ class Conversation(_ConversationSkillsMixin):
             self._agent.turn_notes = ()
             await self._turn_end("error", str(exc))
             raise
-        except BaseException:  # Cancelled, or closed by the consumer.
+        except BaseException:
             self._goal_turn = ("cancelled", tools)
             self._agent.turn_notes = ()
             self._turn_end_later("cancelled")
@@ -1136,8 +984,6 @@ class Conversation(_ConversationSkillsMixin):
             await self._turn_end(stopped.reason if stopped else "completed", stopped.notice if stopped else "")
             for notice in self._drain():
                 yield notice
-
-    # Goal -------------------------------------------------------------------------------------
 
     def _goal_tokens(self) -> int:
         usage = self._agent.total_usage
@@ -1206,14 +1052,13 @@ class Conversation(_ConversationSkillsMixin):
         if reason != "completed":
             return self.pause_goal(stops.get(reason, "本轮没有正常结束"))
         if any(getattr(t, "loop", None) is None for t in self.tasks.running()):
-            # Their notification starts a turn of its own; the goal is judged after that one.
             return GoalStep("deferred")
         provider = self.goal_provider or self.memory_provider or self.provider
         try:
             verdict = await evaluate(
                 provider, goal.condition, self._agent.history, self._agent.side_usage, self._agent.run_budget
             )
-        except Exception as exc:  # A failed or unreadable evaluation counts as not met.
+        except Exception as exc:
             if isinstance(exc, ProviderError) and exc.code == "budget_exhausted":
                 return self.pause_goal(str(exc))
             if self.goal is not goal:
@@ -1224,7 +1069,7 @@ class Conversation(_ConversationSkillsMixin):
             verdict = Verdict("not_met", "")
         else:
             goal.failures = 0
-        if self.goal is not goal:  # Cleared or replaced while the evaluation ran.
+        if self.goal is not goal:
             return GoalStep("none")
         if verdict.verdict == "met":
             self.clear_goal("achieved", verdict.reason)
@@ -1248,7 +1093,7 @@ class Conversation(_ConversationSkillsMixin):
                 if isinstance(event, Completed):
                     if event.stop_reason != "max_tokens":
                         return event.answer
-                    answer = event.answer  # Cut off: continued automatically, or the turn stops next.
+                    answer = event.answer
                 if isinstance(event, RunStopped) and event.reason in STOPPED_EARLY:
                     return answer or event.notice
         raise ProviderError("没有完整回复。")

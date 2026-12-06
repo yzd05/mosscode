@@ -72,7 +72,6 @@ class MossCodeAgent(BaseInstalledAgent):
                 await asyncio.sleep(2 * (attempt + 1))
         await self.exec_as_root(environment, f"mkdir -p {ROOT}")
         await environment.upload_file(self.wheel, f"{ROOT}/{self.wheel.name}")
-        # A managed interpreter and venv leave the task's Python and dependencies alone.
         await self.exec_as_root(
             environment,
             f"curl --retry 2 -fsSL -o /tmp/uv-install.sh https://astral.sh/uv/{UV_VERSION}/install.sh && "
@@ -138,7 +137,6 @@ class MossCodeAgent(BaseInstalledAgent):
 
     async def run(self, instruction, environment, context):
         local = self.logs_dir / "instruction.txt"
-        # Leading "/" is escaped as "//" so benchmark instructions never trigger -p slash-command parsing.
         prompt = "/" + instruction.lstrip() if instruction.lstrip().startswith("/") else instruction
         local.write_text(prompt, encoding="utf-8")
         await environment.upload_file(local, f"{ROOT}/instruction.txt")

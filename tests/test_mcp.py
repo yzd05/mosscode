@@ -176,7 +176,6 @@ async def test_stdio_real_handshake_pagination_reuse_errors_and_correlation(tmp_
 
 
 async def test_stdio_fixture_round_trips_chinese_text_under_the_locale_code_page(tmp_path):
-    # PYTHONUTF8=0 keeps the locale code page (GBK on Chinese Windows) for the server's pipes.
     config = ServerConfig("zh", "stdio", sys.executable, (str(FIXTURE), str(tmp_path / "zh.log")), {"PYTHONUTF8": "0"})
     reg = create_default_registry(tmp_path, permission_mode="bypassPermissions", load_permissions=False)
     manager = MCPManager(tmp_path, MCPSettings((config,)), startup_timeout=5)
@@ -312,7 +311,7 @@ async def test_mcp_permissions_plan_default_and_tool_level_persistent_grant(tmp_
     try:
         await manager.start(reg)
         name = "mcp__notes__echo"
-        assert not reg.get(name).read_only  # Ignore readOnlyHint=true.
+        assert not reg.get(name).read_only
         assert name not in [d.name for d in reg.definitions(read_only=True)]
         blocked = await reg.execute(call(name, text="../outside"), read_only=True)
         assert blocked.code == "plan_blocked"
@@ -327,7 +326,6 @@ async def test_mcp_permissions_plan_default_and_tool_level_persistent_grant(tmp_
         reg.permissions.respond(request.id, "permanent")
         assert (await job).output == "A"
         reg.permissions.interactive = False
-        # The grant covers this tool with any arguments (Claude Code semantics), saved as a bare name.
         assert (await reg.execute(call(name, text="a"))).output == "a"
         assert yaml.safe_load((tmp_path / ".mosscode/permissions.local.yaml").read_text(encoding="utf-8"))["allow"] == [
             name
@@ -335,12 +333,11 @@ async def test_mcp_permissions_plan_default_and_tool_level_persistent_grant(tmp_
         fresh = create_default_registry(tmp_path)
         fresh.register(reg.get(name))
         assert (await fresh.execute(call(name, text="different"))).output == "different"
-        # Hand-written exact rules still pin the arguments.
         exact = create_default_registry(tmp_path, load_permissions=False)
         exact.register(reg.get(name))
         exact.permissions.layers[2] = (parse_rule({"rule": name + '({"text":"A"})', "exact": True}, "allow"),)
         assert (await exact.execute(call(name, text="A"))).output == "A"
-        assert (await exact.execute(call(name, text="a"))).code == "approval_required"  # JSON is case-sensitive.
+        assert (await exact.execute(call(name, text="a"))).code == "approval_required"
         reg.permissions.layers[2] = (parse_rule(name + "(*)", "deny"),)
         reg.permissions.mode = "bypassPermissions"
         assert (await reg.execute(call(name, text="A"))).code == "permission_denied"
@@ -492,9 +489,9 @@ async def test_tui_startup_discovery_and_keyboard_approval(tmp_path):
     async with app.run_test(size=(100, 32)) as pilot:
         await asyncio.wait_for(app._startup_task, 5)
         assert not app.query_one("#prompt", PromptArea).disabled
-        await asyncio.wait_for(manager.wait(), 5)  # Discovery runs in the background.
+        await asyncio.wait_for(manager.wait(), 5)
         await pilot.pause()
-        assert not any("已连接" in str(n.render()) for n in app.query(".local-note"))  # /mcp lists it
+        assert not any("已连接" in str(n.render()) for n in app.query(".local-note"))
         await send(app, pilot, "调用外部工具")
         await wait_approval(app, pilot)
         assert "mcp__notes__echo" in str(app.query_one("#approval-detail", Static).render())
@@ -529,6 +526,6 @@ async def test_tui_exit_while_connecting_cleans_startup_task(tmp_path):
     app = MossCodeApp(Conversation(SequenceProvider(), registry=reg, mcp_manager=manager), "Demo")
     async with app.run_test():
         await until((tmp_path / "hang.pid").exists)
-        assert not app.query_one("#prompt", PromptArea).disabled  # Never blocked by MCP.
+        assert not app.query_one("#prompt", PromptArea).disabled
     assert app._startup_task.done() and manager.connections[0].task.done()
     assert not reg.permissions.pending

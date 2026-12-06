@@ -282,14 +282,14 @@ def _pid_alive(pid: int) -> bool:
         import ctypes
 
         kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        handle = kernel32.OpenProcess(0x1000, False, pid)
         if not handle:
             return False
         try:
             code = ctypes.c_ulong()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return False
-            return code.value == 259  # STILL_ACTIVE
+            return code.value == 259
         finally:
             kernel32.CloseHandle(handle)
     try:
@@ -378,7 +378,6 @@ async def test_auto_switches_outgoing_writes_to_content_length_when_server_repli
         "tools/list",
         "tools/call",
     ]
-    # Initial probe is JSONL; once server replies with Content-Length, all subsequent writes use Content-Length.
     assert recvs[0]["framing"] == "jsonl"
     assert [e["framing"] for e in recvs[1:]] == ["content-length", "content-length", "content-length"]
 
@@ -450,7 +449,6 @@ async def test_multibyte_utf8_chinese_and_emoji_counts_bytes_not_characters_even
     tmp_path: Path, toy_script: Path
 ) -> None:
     log_path = tmp_path / "utf8.log"
-    # PYTHONUTF8=0 exercises pipe handling when Windows locale code page is non-UTF-8.
     params = _server_params(toy_script, "chunked_utf8_cl", log_path, env={"PYTHONUTF8": "0"})
     text = "你好 MossCode 🌿"
 
@@ -463,7 +461,6 @@ async def test_multibyte_utf8_chinese_and_emoji_counts_bytes_not_characters_even
 
     call_recv = [e for e in _read_events(log_path) if e.get("method") == "tools/call"][0]
     assert call_recv["framing"] == "content-length"
-    # "你好" (+4 UTF-8 bytes over chars) + "🌿" (+3 UTF-8 bytes over chars) => byte_len == char_len + 7.
     assert call_recv["byte_len"] == call_recv["char_len"] + 7
 
 
@@ -478,7 +475,6 @@ async def test_oversized_content_length_rejected_cleanly_without_large_allocatio
         before_current, _ = tracemalloc.get_traced_memory()
         tracemalloc.reset_peak()
 
-        # 1. Direct stream check: surfaces StdioFramingError immediately without allocating 1 GB.
         with open(os.devnull, "w", encoding="utf-8") as errlog:
             async with adaptive_stdio_client(params, errlog=errlog) as (read_stream, write_stream):
                 init_req = types.JSONRPCMessage(
@@ -506,7 +502,6 @@ async def test_oversized_content_length_rejected_cleanly_without_large_allocatio
         _, peak = tracemalloc.get_traced_memory()
         assert peak - before_current < 8 * 1024 * 1024
 
-        # 2. ClientSession check: closes session cleanly with CONNECTION_CLOSED instead of hanging.
         with open(os.devnull, "w", encoding="utf-8") as errlog:
             async with AsyncExitStack() as stack:
                 with pytest.raises(McpError) as exc_info:
@@ -537,28 +532,22 @@ def test_frame_parser_unit_edge_cases_and_limits() -> None:
     assert json.loads(second.payload.decode("utf-8"))["id"] == 2
     assert _next_frame(buf) is None
 
-    # Negative Content-Length rejected.
     with pytest.raises(StdioFramingError, match="负数"):
         _next_frame(bytearray(b"Content-Length: -5\r\n\r\n{}"))
 
-    # Non-digit Content-Length rejected.
     with pytest.raises(StdioFramingError, match="无效"):
         _next_frame(bytearray(b"Content-Length: 12_3\r\n\r\n{}"))
 
-    # Conflicting duplicate Content-Length rejected.
     with pytest.raises(StdioFramingError, match="不一致"):
         _next_frame(bytearray(b"Content-Length: 2\r\nContent-Length: 4\r\n\r\n{}"))
 
-    # Missing Content-Length in Content-Type header block rejected.
     with pytest.raises(StdioFramingError, match="缺少 Content-Length"):
         _next_frame(bytearray(b"Content-Type: application/vscode-jsonrpc\r\n\r\n{}"))
 
-    # Exact 16 MiB boundary waits for payload rather than raising; 16 MiB + 1 raises immediately.
     assert _next_frame(bytearray(f"Content-Length: {MAX_FRAME_BYTES}\r\n\r\n".encode("ascii"))) is None
     with pytest.raises(StdioFramingError, match="16 MB"):
         _next_frame(bytearray(f"Content-Length: {MAX_FRAME_BYTES + 1}\r\n\r\n".encode("ascii")))
 
-    # Oversized header block (> 8 KiB) rejected before newline/blank line.
     with pytest.raises(StdioFramingError, match="消息头过大"):
         _next_frame(bytearray(b"Content-Type: " + b"x" * (MAX_HEADER_BYTES + 10)))
 

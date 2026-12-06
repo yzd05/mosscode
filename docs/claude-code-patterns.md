@@ -20,7 +20,7 @@ Claude Code 一侧依据它的公开文档和实际使用中可观察到的行�
 | 12 | [任务清单与向用户提问](#12-任务清单与向用户提问) | 模型自己记进度；需要用户决定时用工具提问 |
 | 13 | [前台工具与后台任务](#13-前台工具与后台任务) | 长命令和子 Agent 放到后台，结束时通知 |
 | 14 | [子 Agent](#14-子-agent) | 独立上下文完成一段工作，只把结论交回 |
-| 15 | [扩展：MCP、Skill、Hook、插件](#15-扩展mcpskillhook插件) | 不改代码地增加工具、规程和自动化 |
+| 15 | [扩展：MCP、Skill、Hook](#15-扩展mcpskillhook) | 不改代码地增加工具、规程和自动化 |
 | 16 | [会话、检查点与回退](#16-会话检查点与回退) | 追加式记录，可恢复，可把文件和对话退回去 |
 | 17 | [无界面模式](#17-无界面模式) | 同一个循环，输出改成文本或 JSON 事件 |
 | 18 | [终端界面](#18-终端界面) | 内联显示，完成的内容进入终端原生滚动历史 |
@@ -49,7 +49,7 @@ Claude Code 一侧依据它的公开文档和实际使用中可观察到的行�
 
 **Claude Code**：读、写、改、命令、glob、grep 几个通用工具覆盖大部分工作，搜索类专用工具优先于在命令里调用 `grep` 或 `cat`。工具说明本身就是提示词：什么时候用、不要怎么用，都写在工具定义里。
 
-**MossCode**：本地工具是 `read_file`、`write_file`、`edit_file`、`execute_command`、`glob`、`grep`，加上 `todo_write`、`ask_user`、`memory`、`web_fetch`、`web_search`，以及子 Agent、后台任务、团队相关的工具。每个工具有参数模式和校验，用法规则只放在工具定义里，不在系统提示中重复。相邻的只读调用最多 4 个并发执行；写入和命令串行。
+**MossCode**：本地工具是 `read_file`、`write_file`、`edit_file`、`execute_command`、`glob`、`grep`、`repo_map`，加上 `todo_write`、`ask_user`、`memory`、`web_fetch`、`web_search`，以及子 Agent 和后台任务相关的工具。每个工具有参数模式和校验，用法规则只放在工具定义里，不在系统提示中重复。相邻的只读调用最多 4 个并发执行；写入和命令串行。
 
 **取舍**：搜索优先用 PATH 中的 `rg`，没有时用内置实现。Windows 上命令优先在 Git Bash 中运行，找不到时用 PowerShell，并按行识别 UTF-8 和 GBK 输出。
 
@@ -168,7 +168,7 @@ Claude Code 一侧依据它的公开文档和实际使用中可观察到的行�
 - `ask_user` 一次问 1–4 个选择题，面板出现在输入框的位置。回答作为工具结果返回，本轮直接继续。
 - `/goal` 在每轮结束后用另一次模型调用判断目标是否达成，没达成就自动继续。
 
-**取舍**：`ask_user` 只在交互界面的主对话中提供。`-p`、子 Agent 和团队成员没有这个工具，因为没有人能回答。
+**取舍**：`ask_user` 只在交互界面的主对话中提供。`-p` 和子 Agent 没有这个工具，因为没有人能回答。
 
 见 [任务清单](reference/tools.md#任务清单)、[向用户提问](reference/tools.md#向用户提问)、[目标](reference/commands.md#目标)。
 
@@ -191,26 +191,25 @@ Claude Code 一侧依据它的公开文档和实际使用中可观察到的行�
 - **定义式**：从空白对话开始，按定义的角色、工具范围和权限档位工作；
 - **Fork**：继承主对话到目前为止的全部内容，在后台完成附带的任务。
 
-子 Agent 可以在独立的 git 工作树中运行。更大的任务可以组建 Agent 团队：成员长期存在，通过共享任务和邮箱协作，在 Windows Terminal 或 tmux 的分屏窗格中运行，最后经你确认逐个合并。
+子 Agent 可以在独立的 git 工作树中运行，改动完成后由主对话审查与合并。
 
-**取舍**：子 Agent 的授权从空开始，它得到的授权不会带回主对话。主对话在计划模式时，子 Agent 也一律只读。
+**取舍**：子 Agent 的授权从空开始，它得到的授权不会带回主对话（后台子 Agent 的审批可以冒泡到主界面）。主对话在计划模式时，子 Agent 也一律只读。
 
-见 [子 Agent](reference/subagents.md)、[Git 工作树](reference/worktree.md)、[Agent 团队](reference/teams.md)。
+见 [子 Agent](reference/subagents.md)、[Git 工作树](reference/worktree.md)。
 
-## 15. 扩展：MCP、Skill、Hook、插件
+## 15. 扩展：MCP、Skill、Hook
 
 **Claude Code**：
 
 - MCP 接入外部工具；
 - Skill 是带说明的可复用规程；
-- Hook 在生命周期事件上执行命令或拦截工具调用；
-- 插件把这些打包分发。
+- Hook 在生命周期事件上执行命令或拦截工具调用。
 
-**MossCode**：四种扩展都有，插件兼容 Claude Code 的格式。设置 `claude_directories: true` 后，也能读取 `.claude/skills/` 和 `.claude/agents/`。
+**MossCode**：三种扩展都有。设置 `claude_directories: true` 后，也能读取 `.claude/skills/` 和 `.claude/agents/`；共享目录 `.agents/skills/` 默认读取。
 
-**取舍**：项目里带来的 Hook、插件需要你确认后才启用，`.mcp.json` 默认不读取，因为它们都会以你的权限启动程序。
+**取舍**：项目里带来的 Hook 和 MCP 配置需要你确认后才启用，`.mcp.json` 默认不读取，因为它们都会以你的权限启动程序。
 
-见 [MCP](reference/mcp.md)、[Skill](reference/skills.md)、[Hook](reference/hooks.md)、[插件](reference/plugins.md)。
+见 [MCP](reference/mcp.md)、[Skill](reference/skills.md)、[Hook](reference/hooks.md)。
 
 ## 16. 会话、检查点与回退
 
@@ -228,7 +227,7 @@ Claude Code 一侧依据它的公开文档和实际使用中可观察到的行�
 
 **MossCode**：`-p` 和交互界面共用 `Conversation`。需要审批的调用直接返回 `approval_required`，由模型调整做法；`--output-format` 可选 `text`、`json`、`stream-json`。后台子 Agent 照常运行，全部结束后才退出。
 
-**取舍**：未经确认的项目级 Hook 和插件在 `-p` 中不加载，必须显式加参数才信任。
+**取舍**：未经确认的项目级 Hook 和 MCP 在 `-p` 中不加载，必须显式加参数才信任。
 
 见 [命令行](reference/cli.md)、[无界面模式与输出格式](reference/providers.md#无界面模式与输出格式)。
 

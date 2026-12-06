@@ -11,7 +11,7 @@ class PlanParams(Params):
 
 class ExitPlanMode(Tool):
     name = "exit_plan_mode"
-    plan_only = True  # Not read-only: runs alone, after any reads in the same response.
+    plan_only = True
     description = (
         "计划模式下调查完成后调用，提交 Markdown 格式的实施计划请用户审阅。用户批准后立即退出计划模式，"
         "可以继续使用写入、编辑和命令工具执行计划；用户选择继续规划时仍处于计划模式。"

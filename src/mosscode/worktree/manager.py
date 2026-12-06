@@ -40,14 +40,14 @@ class Created:
     meta: WorktreeMeta
     warnings: tuple[str, ...] = ()
     resumed: bool = False
-    dirty: bool = False  # The main directory had uncommitted changes.
+    dirty: bool = False
 
 
 @dataclass(frozen=True)
 class Finished:
     kept: bool
     changes: Changes
-    error: str = ""  # No changes, but deleting failed.
+    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -87,14 +87,12 @@ class WorktreeManager:
         self.project = (project or top).resolve()
         self.links = tuple(links)
         self.stale_hours = stale_hours
-        self._lock = asyncio.Lock()  # Creating and deleting run one at a time.
+        self._lock = asyncio.Lock()
 
     @classmethod
     def discover(cls, project: Path, **options) -> WorktreeManager:
         top, common = git.find_repo(project)
         return cls(top, common, project, **options)
-
-    # Paths ---------------------------------------------------------------------------------
 
     @property
     def base(self) -> Path:
@@ -135,8 +133,6 @@ class WorktreeManager:
         found = [(path, load_meta(path)) for path in files]
         return [(path, meta) for path, meta in found if meta is not None]
 
-    # Creating ------------------------------------------------------------------------------
-
     async def create(self, name: str, *, manual: bool = True, task: str = "") -> Created:
         async with self._lock:
             return await asyncio.to_thread(self._create, name, manual, task)
@@ -160,7 +156,7 @@ class WorktreeManager:
         if path.exists():
             return self._resume(flat, path, meta_path)
         leftover = load_meta(meta_path)
-        if leftover is not None:  # The directory is gone: finish what the record says.
+        if leftover is not None:
             self._forget(leftover, meta_path)
         git.ensure_excluded(self.common)
         base = git.git_text(["rev-parse", "HEAD"], self.top)
@@ -215,7 +211,7 @@ class WorktreeManager:
         for step in steps:
             try:
                 step()
-            except Exception as exc:  # Best effort: a failed step never fails the worktree.
+            except Exception as exc:
                 warnings.append(f"初始化未完成一步：{exc}")
         if (self.top / ".gitmodules").is_file():
             warnings.append("仓库有子模块，工作树中的子模块未初始化。")
@@ -244,13 +240,10 @@ class WorktreeManager:
             warnings.extend(self._setup(meta, meta_path))
         return Created(meta, tuple(warnings), True, False)
 
-    # Changes and deleting ------------------------------------------------------------------
-
     def changes(self, meta: WorktreeMeta) -> Changes:
         path = Path(meta.path)
         if path.is_dir():
             return count_changes(path, meta.branch, (*meta.links, *meta.copied))
-        # The directory is gone: only the branch can still hold work.
         if git.run_git(["rev-parse", "--verify", "--quiet", f"refs/heads/{meta.branch}"], self.top).returncode != 0:
             return Changes()
         done = git.run_git(
@@ -311,14 +304,14 @@ class WorktreeManager:
                 f"记录中的路径 {path} 不在 {self.display(self.base)} 中，拒绝删除。", "worktree_invalid"
             )
         meta.removing, meta.in_use = True, None
-        save_meta(meta, meta_path)  # An interrupted deletion is retried, never re-checked into "changed".
+        save_meta(meta, meta_path)
         for relative in meta.links:
             link = path / relative
             if is_link(link):
                 try:
                     unlink(link)
                 except OSError:
-                    pass  # rmtree below does not follow links either.
+                    pass
         if path.exists():
             if is_link(path):
                 raise WorktreeError(f"{self.display(path)} 是一个链接，拒绝删除。", "worktree_invalid")
@@ -333,8 +326,6 @@ class WorktreeManager:
         git.run_git(["worktree", "prune"], self.top)
         git.run_git(["branch", "-D", meta.branch], self.top)
         meta_path.unlink(missing_ok=True)
-
-    # Sub-agents ----------------------------------------------------------------------------
 
     async def finish(self, meta: WorktreeMeta) -> Finished:
         """No changes -> delete; changes -> keep. Always clears in_use."""
@@ -378,8 +369,6 @@ class WorktreeManager:
             f"分支 {meta.branch}，基于 {meta.base[:7]}；{finished.changes.describe()}。\n"
             f"合并：git merge {meta.branch}；查看：git -C {where} status；删除：/worktree remove {meta.name}"
         )
-
-    # Listing and cleaning ------------------------------------------------------------------
 
     async def entries(self) -> list[Entry]:
         return await asyncio.to_thread(self._entries)
@@ -455,7 +444,7 @@ class WorktreeManager:
         while True:
             try:
                 report = await self.clean()
-            except Exception:  # A broken repository must not take the session down.
+            except Exception:
                 report = None
             if report is not None and report.removed:
                 on_report(report)

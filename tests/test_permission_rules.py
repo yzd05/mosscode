@@ -28,8 +28,6 @@ from test_permissions import approve, registry
 from test_plan_commands import plan_registry, simulate
 from test_tui import send
 
-# Read-only commands -------------------------------------------------------------------------
-
 
 @pytest.mark.parametrize(
     "command",
@@ -122,9 +120,6 @@ async def test_plan_mode_runs_read_only_commands_only(tmp_path):
     assert [e["command"] for e in executed] == ["git log -3"]
 
 
-# Prefix rules -------------------------------------------------------------------------------
-
-
 def test_prefix_rule_matching():
     allow = parse_rule("Bash(pytest:*)", "allow")
     matches = lambda rule, command: rule.matches(Operation("execute_command", command, "."))
@@ -135,9 +130,6 @@ def test_prefix_rule_matching():
     assert matches(deny, "echo $(git push)") and not matches(deny, "git pushx") and not matches(deny, "git pull")
     multi = parse_rule("Bash(python -m pytest:*)", "allow")
     assert matches(multi, "python -m pytest tests") and not matches(multi, "python -m pip install x")
-
-
-# Prefix derivation and the prefix choice ----------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -196,9 +188,6 @@ async def test_risky_and_underivable_commands_offer_no_prefix(tmp_path):
     await task
 
 
-# Accept edits from an approval, Shift+Tab ---------------------------------------------------
-
-
 async def test_accept_edits_choice_switches_mode_for_later_edits_only(tmp_path):
     reg = registry(tmp_path)
     executed = simulate(reg)
@@ -236,9 +225,6 @@ async def test_shift_tab_cycles_modes_and_waits_while_running(tmp_path):
         assert policy.mode == "default" and "运行中不能切换" in str(app.query_one("#status", Static).render())
         release.set()
         await asyncio.wait_for(app._reply_task, 3)
-
-
-# Diff previews ------------------------------------------------------------------------------
 
 
 async def test_edit_and_overwrite_previews_are_diffs(tmp_path):
@@ -282,7 +268,6 @@ async def test_prompt_rules_take_the_color_of_the_permission_mode(tmp_path, monk
 
         await pilot.pause()
         assert rules() == {RULE_COLOR}
-        # The mode is visible where the eyes are while typing, not only in the status bar.
         for mode, color in (("acceptEdits", TOOL_SUCCESS_COLOR), ("plan", OPERATION_COLOR), ("default", RULE_COLOR)):
             await pilot.press("shift+tab")
             await pilot.pause()
@@ -296,7 +281,7 @@ async def test_prompt_rules_take_the_color_of_the_permission_mode(tmp_path, monk
 def test_diff_lines_are_colored():
     text = preview_text("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n context")
     styles = {span.style for span in text.spans}
-    assert len(styles) == 3  # removed, added, headers
+    assert len(styles) == 3
     plain = preview_text("原文：\n-not a diff")
     assert not plain.spans
 
@@ -322,9 +307,6 @@ async def test_tui_approval_shows_colored_diff_and_five_choices(tmp_path):
         await pilot.press("down", "down", "enter")
         await asyncio.wait_for(app._reply_task, 3)
         assert (tmp_path / "a.py").read_text() == "new\n" and policy.mode == "acceptEdits"
-
-
-# Removed modes, single mode state -----------------------------------------------------------
 
 
 @pytest.mark.parametrize("removed,replacement", [("strict", "default"), ("permissive", "bypassPermissions")])

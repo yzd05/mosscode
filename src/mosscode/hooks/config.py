@@ -14,7 +14,6 @@ import yaml
 
 from ..mcp_config import MCPConfigError, substitute_env
 from ..paths import mosscode_home, project_dir
-from ..plugins import Plugin, PluginError, PluginRef, resolve
 from .conditions import ConditionGroup, HookConfigError, check_field, parse_condition
 from .events import EVENTS
 
@@ -33,11 +32,11 @@ METHODS = ("POST", "GET", "PUT", "PATCH", "DELETE")
 ARGV_PLACEHOLDERS = ("FILE_PATH", "PROJECT_ROOT", "PYTHON", "TOOL_NAME", "EVENT")
 ARGV_PLACEHOLDER = re.compile(r"\$\{([^}]*)\}")
 AGENT_TYPE = re.compile(r"[a-z][a-z0-9-]{0,63}")
-AGENT_TIMEOUT = 300  # A sub-agent needs longer than a command.
+AGENT_TIMEOUT = 300
 TEMPLATE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}")
 REJECT_TYPE = "reject 需为拒绝原因；动态拒绝请让命令以退出码 2 结束。"
-SOURCES = ("user", "plugin", "project", "local")
-SOURCE_LABELS = {"user": "用户级", "plugin": "插件", "project": "项目级", "local": "本地"}
+SOURCES = ("user", "project", "local")
+SOURCE_LABELS = {"user": "用户级", "project": "项目级", "local": "本地"}
 
 
 @dataclass(frozen=True)
@@ -48,10 +47,10 @@ class Action:
     url: str = ""
     method: str = "POST"
     headers: tuple[tuple[str, str], ...] = ()
-    json_body: Any = None  # The json field; None also when absent (has_json tells them apart).
+    json_body: Any = None
     has_json: bool = False
-    prompt: str = ""  # agent
-    agent_type: str = "general"  # agent: the definition to run.
+    prompt: str = ""
+    agent_type: str = "general"
     timeout: float = 30.0
     feedback: bool = False
 
@@ -69,16 +68,15 @@ class Action:
 class Hook:
     id: str
     event: str
-    source: Literal["user", "plugin", "project", "local"]
+    source: Literal["user", "project", "local"]
     path: Path
     condition: ConditionGroup | None
-    action: Action | None  # None only for a static rejection.
+    action: Action | None
     reject: str | None = None
     on_error: Literal["ignore", "block"] = "ignore"
     once: bool = False
-    background: bool = False  # async, or an event that always runs in the background
-    raw: dict = field(default_factory=dict, compare=False)  # For /hooks <id>.
-    plugin: PluginRef | None = None
+    background: bool = False
+    raw: dict = field(default_factory=dict, compare=False)
 
     def summary(self) -> str:
         if self.action is None:
@@ -102,7 +100,7 @@ class Hook:
 class HookFile:
     source: str
     path: Path
-    digest: str | None  # None when the file does not exist or could not be read.
+    digest: str | None
     hooks: tuple[Hook, ...] = ()
     trusted: bool = True
     error: str | None = None
@@ -127,22 +125,18 @@ class HookConfig:
         return tuple(file for file in self.files if file.needs_trust)
 
 
-def hook_paths(
-    root: Path, home: Path | None = None, plugins: tuple[Plugin, ...] = ()
-) -> tuple[tuple[str, Path, PluginRef | None], ...]:
-    """Load order: user, each plugin's hooks.yaml, project, local."""
+def hook_paths(root: Path, home: Path | None = None) -> tuple[tuple[str, Path], ...]:
+    """Load order: user, project, local."""
     root = Path(root).resolve()
     return (
-        ("user", mosscode_home(home) / "hooks.yaml", None),
-        *(("plugin", plugin.hooks_yaml, plugin.ref) for plugin in plugins if plugin.hooks_yaml is not None),
-        ("project", root / ".mosscode" / "hooks.yaml", None),
-        ("local", root / ".mosscode" / "hooks.local.yaml", None),
+        ("user", mosscode_home(home) / "hooks.yaml"),
+        ("project", root / ".mosscode" / "hooks.yaml"),
+        ("local", root / ".mosscode" / "hooks.local.yaml"),
     )
 
 
 class TrustStore:
-    """SHA-256 of each project hook file's content when the user trusted it; project plugins keep theirs in a
-    file of their own."""
+    """SHA-256 of each project file's content when the user trusted it."""
 
     def __init__(self, root: Path, home: Path | None = None, name: str = "hooks-trust.json"):
         self.path = project_dir(root, home) / name
@@ -230,7 +224,6 @@ def _action(raw, event: str) -> Action:
     if kind == "command":
         command = raw.get("command")
         if isinstance(command, list):
-            # YAML reads bare `-3` or `8080` as numbers; argv wants their text.
             command = [
                 str(part) if isinstance(part, (int, float)) and not isinstance(part, bool) else part for part in command
             ]
@@ -326,7 +319,7 @@ def parse_hook(raw, source: str, path: Path) -> Hook:
     if "action" in raw:
         action = _action(raw["action"], event)
     elif reject is not None:
-        action = None  # A static rejection needs no action.
+        action = None
     else:
         raise HookConfigError("缺少 action（只有写了 reject 的 Hook 可以省略）。")
     if reject is not None and action is not None and action.type == "prompt":
@@ -343,7 +336,6 @@ def parse_hook(raw, source: str, path: Path) -> Hook:
         raise HookConfigError(f"{event} 上的 {action.type} 动作总在后台执行，不能写 async: false。")
     agent = action is not None and action.type == "agent"
     if agent and ("async" in raw and not asynchronous or reject is not None or raw.get("on_error") == "block"):
-        # The sub-agent always runs in the background; it can neither reject nor block a call.
         raise HookConfigError("agent 动作总在后台执行，不能写 async: false、reject 或 on_error: block。")
     background = asynchronous or agent or (spec.background and action is not None and action.type != "prompt")
     return Hook(
@@ -351,11 +343,8 @@ def parse_hook(raw, source: str, path: Path) -> Hook:
     )
 
 
-def read_file(
-    source: str, path: Path, plugin: PluginRef | None = None, project: Path | None = None
-) -> tuple[HookFile, list[str]]:
-    """A file-level error skips the file; a hook-level error skips that hook. A plugin's hooks have its
-    ${CLAUDE_PLUGIN_ROOT} and friends replaced before they are checked."""
+def read_file(source: str, path: Path) -> tuple[HookFile, list[str]]:
+    """A file-level error skips the file; a hook-level error skips that hook."""
     try:
         if not path.is_file():
             return HookFile(source, path, None), []
@@ -377,18 +366,12 @@ def read_file(
         if not isinstance(entries, list):
             raise HookConfigError("hooks 需为列表")
     except (UnicodeError, yaml.YAMLError, HookConfigError) as exc:
-        # Never echo file contents: they may contain tokens.
         detail = str(exc) if isinstance(exc, HookConfigError) else "不是有效的 UTF-8 YAML"
         return HookFile(source, path, digest, error=detail), [f"Hook 文件 {path}：{detail}，已跳过。"]
     hooks, problems = [], []
     for index, entry in enumerate(entries, 1):
         try:
-            if plugin is not None:
-                try:
-                    entry = plugin.substitute_all(entry, project)
-                except PluginError as exc:
-                    raise HookConfigError(str(exc)) from None
-            hooks.append(replace(parse_hook(entry, source, path), plugin=plugin))
+            hooks.append(parse_hook(entry, source, path))
         except HookConfigError as exc:
             label = (
                 entry.get("id") if isinstance(entry, dict) and isinstance(entry.get("id"), str) else f"第 {index} 项"
@@ -403,12 +386,10 @@ def load_hooks(
     *,
     store: TrustStore | None = None,
     trust_project: bool = False,
-    plugins: tuple[Plugin, ...] | None = None,
 ) -> HookConfig:
-    """plugins: None reads the installed ones; installing a plugin was the user's confirmation of its hooks."""
     files, problems, seen = [], [], set()
-    for source, path, plugin in hook_paths(root, home, resolve(plugins, home, root)):
-        file, issues = read_file(source, path, plugin, Path(root).resolve())
+    for source, path in hook_paths(root, home):
+        file, issues = read_file(source, path)
         problems.extend(issues)
         unique = []
         for hook in file.hooks:
@@ -418,7 +399,7 @@ def load_hooks(
             seen.add(hook.id)
             unique.append(hook)
         trusted = (
-            source in ("user", "plugin")
+            source == "user"
             or trust_project
             or file.digest is None
             or (store is not None and store.trusted(path.name, file.digest))

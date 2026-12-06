@@ -9,5 +9,5 @@ from importlib.metadata import version as _installed_version
 def version() -> str:
     try:
         return _installed_version("mosscode")
-    except PackageNotFoundError:  # Run from a source tree that was never installed.
+    except PackageNotFoundError:
         return "0+unknown"

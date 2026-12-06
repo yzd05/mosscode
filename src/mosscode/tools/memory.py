@@ -22,8 +22,8 @@ class MemoryParams(Params):
 
 class Memory(Tool):
     name = "memory"
-    permission_kind = "memory"  # Touches only the two note directories.
-    plan_allowed = True  # Offered in plan mode too; not read-only because save/delete mutate notes.
+    permission_kind = "memory"
+    plan_allowed = True
     description = (
         "读取、检索、列出、保存或删除跨会话的记忆笔记。"
         "read 按名称读取笔记全文（含 frontmatter）；search 用 BM25 混合检索中英文与标识符笔记；"

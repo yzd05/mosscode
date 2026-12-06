@@ -121,35 +121,15 @@ def _credential(provider) -> tuple[str, str, str]:
         from .follow import SOURCES
 
         return OK, f"跟随 {SOURCES[provider.follow]} 的设置（已读取）", ""
-    if getattr(provider, "auth_type", None) == "cli" or getattr(provider, "protocol", None) in {
-        "cli-claude",
-        "cli-codex",
-        "cli-gemini",
-    }:
-        from .cli_providers import CLI_BINARIES, CLI_INSTALL_HINTS, CLI_LABELS, resolve_cli_executable
-
-        binary = CLI_BINARIES[provider.protocol]
-        found = resolve_cli_executable(binary)
-        if found:
-            return OK, f"复用本机 {CLI_LABELS[provider.protocol]}（{found}）", ""
-        return WARN, f"PATH 绝对目录中未找到 {binary}", CLI_INSTALL_HINTS[provider.protocol]
     if getattr(provider, "auth_type", None) == "none":
         return OK, "免密钥（本机回环地址）", ""
-    is_copilot = getattr(provider, "auth_type", None) == "github-copilot"
     if provider.api_key_env:
         if os.environ.get(provider.api_key_env):
-            label = (
-                f"GitHub Copilot 令牌（环境变量 {provider.api_key_env} 已设置）"
-                if is_copilot
-                else f"环境变量 {provider.api_key_env} 已设置"
-            )
-            return OK, label, ""
+            return OK, f"环境变量 {provider.api_key_env} 已设置", ""
         return (
             WARN,
             f"环境变量 {provider.api_key_env} 未设置",
-            f"设置环境变量 {provider.api_key_env} 后打开新的终端；或运行 moss login copilot --default 新建替代配置并设为默认"
-            if is_copilot
-            else f"设置环境变量 {provider.api_key_env} 后打开新的终端",
+            f"设置环境变量 {provider.api_key_env} 后打开新的终端",
         )
     if provider.api_key_keyring:
         from .credentials import KeyringError, keyring_get
@@ -160,27 +140,18 @@ def _credential(provider) -> tuple[str, str, str]:
         except KeyringError as exc:
             return WARN, f"系统凭据管理器 {name} 无法读取", str(exc)
         if found:
-            label = (
-                f"GitHub Copilot 令牌（系统凭据管理器 {name} 已设置）"
-                if is_copilot
-                else f"系统凭据管理器 {name} 已设置"
-            )
-            return OK, label, ""
+            return OK, f"系统凭据管理器 {name} 已设置", ""
         return (
             WARN,
             f"系统凭据管理器 {name} 未找到",
-            f"运行 moss key set {name} 补齐原条目；或运行 moss login copilot --default 新建替代配置并设为默认"
-            if is_copilot
-            else f"运行 moss key set {name}",
+            f"运行 moss key set {name}",
         )
     if provider.api_key:
         return OK, "已设置（配置文件中的 api_key）", ""
     return (
         WARN,
         "未配置",
-        "在配置中填写 api_key_env 或 api_key_keyring；或运行 moss login copilot --default 新建替代配置并设为默认"
-        if is_copilot
-        else "在配置中填写 api_key_env 或 api_key_keyring",
+        "在配置中填写 api_key_env 或 api_key_keyring",
     )
 
 
@@ -202,59 +173,69 @@ def _catalog_match(provider) -> str:
 
 def check_config(config: str | None = None, cwd: Path | None = None, home: Path | None = None) -> list[Item]:
     from .catalog import load_catalog
-    from .config import ConfigError, find_config, load_settings, project_confirmed, project_notice
+    from .config import (
+        ConfigError,
+        find_config,
+        load_settings,
+        project_confirmed,
+        project_notice,
+        settings_from_env,
+    )
     from .setup import OFFICIAL
 
     cwd = Path.cwd() if cwd is None else cwd
     items = []
+    settings = None
     try:
         path = Path(config) if config is not None else find_config(cwd, home)
     except ConfigError as exc:
-        items.append(Item(ERROR, str(exc).split("。")[0], "运行 moss setup 创建配置，或用 --config 指定"))
+        if config is None:
+            settings = settings_from_env(home=home)
+        if settings is None:
+            items.append(Item(ERROR, str(exc).split("。")[0], "运行 moss setup 创建配置，或设置 *_API_KEY 环境变量"))
         path = None
     if path is not None:
         try:
             settings = load_settings(path, home)
         except ConfigError as exc:
             items.append(Item(ERROR, f"配置 {path}：{exc}", "对照 config.example.yaml 修改"))
+            settings = None
         else:
             items.append(Item(OK, f"配置 {path}"))
-            if note := project_notice(settings):
-                items.append(Item(WARN, note, "需要时把它们写进用户配置"))
-            if not project_confirmed(settings, home):
-                fix = "启动 moss 并在确认面板中选“信任并使用”，或加 --trust-project-config"
-                items.append(Item(WARN, "这份项目配置尚未确认（第一次使用，或内容有变化），-p 不会使用它", fix))
-            catalog = load_catalog()
-            where = catalog.path or "随程序发布"
-            items.append(
-                Item(WARN, catalog.problem, "")
-                if catalog.problem
-                else Item(OK, f"模型目录 {len(catalog.models)} 个模型，数据日期 {catalog.fetched}（{where}）")
+    elif settings is not None:
+        items.append(Item(OK, "配置：未创建 config.yaml（正在使用环境变量零配置模式）"))
+    if settings is not None:
+        if note := project_notice(settings):
+            items.append(Item(WARN, note, "需要时把它们写进用户配置"))
+        if not project_confirmed(settings, home):
+            fix = "启动 moss 并在确认面板中选“信任并使用”，或加 --trust-project-config"
+            items.append(Item(WARN, "这份项目配置尚未确认（第一次使用，或内容有变化），-p 不会使用它", fix))
+        catalog = load_catalog()
+        where = catalog.path or "随程序发布"
+        items.append(
+            Item(WARN, catalog.problem, "")
+            if catalog.problem
+            else Item(OK, f"模型目录 {len(catalog.models)} 个模型，数据日期 {catalog.fetched}（{where}）")
+        )
+        for provider in settings.providers:
+            level, credential, fix = _credential(provider)
+            host = (
+                urlsplit(provider.base_url).hostname
+                if provider.base_url
+                else f"{urlsplit(OFFICIAL[provider.protocol]).hostname}（官方地址）"
             )
-            for provider in settings.providers:
-                level, credential, fix = _credential(provider)
-                if provider.protocol in {"cli-claude", "cli-codex", "cli-gemini"}:
-                    from .cli_providers import CLI_BINARIES
-
-                    host = f"本机 CLI（{CLI_BINARIES[provider.protocol]}）"
-                else:
-                    host = (
-                        urlsplit(provider.base_url).hostname
-                        if provider.base_url
-                        else f"{urlsplit(OFFICIAL[provider.protocol]).hostname}（官方地址）"
-                    )
-                default = "（默认）" if provider.name == settings.default_provider else ""
-                items.append(
-                    Item(
-                        level,
-                        f"Provider {provider.name}{default}：{provider.protocol} · {provider.model}"
-                        f" · {host} · 凭据：{credential} · {_catalog_match(provider)}",
-                        fix,
-                    )
+            default = "（默认）" if provider.name == settings.default_provider else ""
+            items.append(
+                Item(
+                    level,
+                    f"Provider {provider.name}{default}：{provider.protocol} · {provider.model}"
+                    f" · {host} · 凭据：{credential} · {_catalog_match(provider)}",
+                    fix,
                 )
-                if note := provider.window_note():
-                    items.append(Item(WARN, note, ""))
-            items.append(_web_search(settings.web_search))
+            )
+            if note := provider.window_note():
+                items.append(Item(WARN, note, ""))
+        items.append(_web_search(settings.web_search))
     legacy = cwd / "config.yaml"
     if config is None and legacy.is_file():
         items.append(
@@ -295,7 +276,7 @@ def check_tools(which=shutil.which, windows: bool | None = None) -> list[Item]:
         )
     )
     git = which("git")
-    items.append(Item(OK, f"git：{git}") if git else Item(WARN, "找不到 git：工作树、团队合并和差异不可用", git_hint))
+    items.append(Item(OK, f"git：{git}") if git else Item(WARN, "找不到 git：工作树和差异不可用", git_hint))
     if windows:
         from .tools.shell import git_bash
 
@@ -308,12 +289,6 @@ def check_tools(which=shutil.which, windows: bool | None = None) -> list[Item]:
                 "找不到 Git Bash：命令改用 PowerShell 执行",
                 "安装 Git for Windows，或在配置中设 shell: powershell",
             )
-        )
-        wt = which("wt")
-        items.append(
-            Item(OK, f"Windows Terminal：{wt}")
-            if wt
-            else Item(WARN, "找不到 wt.exe：团队成员无法在分屏窗格中运行，改为进程内运行", "安装 Windows Terminal")
         )
     return items
 
@@ -339,11 +314,11 @@ def check_project(cwd: Path | None = None, config: str | None = None, home: Path
     folder = cwd / ".mosscode"
     if not folder.is_dir() or os.path.normcase(os.path.abspath(folder)) == os.path.normcase(
         os.path.abspath(mosscode_home(home))
-    ):  # In the home folder it is the user folder, not a project's.
+    ):
         return []
     items = []
     project_config = folder / "config.yaml"
-    if config is not None and project_config.is_file():  # Without --config it is the one checked above.
+    if config is not None and project_config.is_file():
         from .config import ConfigError, load_settings
 
         try:
@@ -361,7 +336,7 @@ def check_project(cwd: Path | None = None, config: str | None = None, home: Path
 
     user_mcp = None if home is None else home / ".mosscode" / "mcp.yaml"
     try:
-        mcp = load_mcp_settings(cwd, user_path=user_mcp, plugins=())
+        mcp = load_mcp_settings(cwd, user_path=user_mcp)
         project = project_mcp(cwd, user_path=user_mcp)
     except MCPConfigError as exc:
         items.append(Item(ERROR, f"MCP 配置：{exc}", "修改 .mosscode/mcp.yaml"))
@@ -373,69 +348,11 @@ def check_project(cwd: Path | None = None, config: str | None = None, home: Path
             items.append(Item(WARN, f"项目 MCP 服务器 {names} 尚未确认，确认前不会启动", fix))
     from .hooks.config import hook_paths, read_file
 
-    for source, path, _ in hook_paths(cwd, home):
+    for source, path in hook_paths(cwd, home):
         if source != "user":
             items.extend(Item(WARN, issue) for issue in read_file(source, path)[1])
     if not items:
         items.append(Item(OK, f"项目配置 {folder} 可以解析"))
-    return items
-
-
-def check_plugins(home: Path | None = None, cwd: Path | None = None, which=shutil.which) -> list[Item]:
-    """Installed plugins and the project's: git when one needs it, each one on disk, and the problems of its
-    components."""
-    from .plugins import components, installed, load_records, project_plugins, read_plugin
-
-    cwd = Path.cwd() if cwd is None else cwd
-    records, problems = load_records(home)
-    project = project_plugins(cwd, home)
-    if not records and not problems and not project.records and not project.problems:
-        return []
-    items = [Item(WARN, problem, "修改 ~/.mosscode/plugins.yaml") for problem in problems]
-    if any(record.kind == "git" for record in (*records, *project.records)) and which("git") is None:
-        items.append(Item(ERROR, "有 git 来源的插件，但找不到 git：无法安装和更新", "安装 git 并加入 PATH"))
-    enabled = {plugin.name: plugin for plugin in installed(home).plugins}
-    for record in records:
-        if not record.enabled:
-            items.append(Item(OK, f"插件 {record.name}：已停用"))
-            continue
-        plugin = enabled.get(record.name)
-        if plugin is None:
-            if not record.root(home).is_dir():
-                items.append(
-                    Item(
-                        ERROR,
-                        f"插件 {record.name} 不在磁盘上（{record.root(home)}）",
-                        f"moss plugin update {record.name}",
-                    )
-                )
-            else:
-                try:
-                    read_plugin(record.root(home), record.name, home, record)
-                except ValueError as exc:
-                    items.append(Item(ERROR, f"插件 {record.name}：{exc}", f"moss plugin update {record.name}"))
-            continue
-        parts = components(replace(plugin, create_data=False), cwd)
-        if parts.problems:
-            items.extend(Item(WARN, f"插件 {record.name}：{problem}") for problem in parts.problems)
-        else:
-            items.append(Item(OK, f"插件 {record.name}：{parts.count()}"))
-    return items + _project_plugin_items(project, home, cwd)
-
-
-def _project_plugin_items(project, home: Path | None, cwd: Path) -> list[Item]:
-    from .plugins import components
-
-    items = [Item(WARN, problem, "修改项目的 .mosscode/plugins.yaml") for problem in project.problems]
-    items += [Item(WARN, f"项目插件 {record.name} 尚未安装", "moss plugin install") for record in project.missing]
-    if project.plugins and not project.trusted(home):
-        items.append(Item(WARN, "项目插件尚未确认，不会加载", "启动 moss 并在确认面板中选“信任并启用”"))
-    for plugin in project.plugins:
-        parts = components(replace(plugin, create_data=False), cwd)
-        if parts.problems:
-            items.extend(Item(WARN, f"项目插件 {plugin.name}：{problem}") for problem in parts.problems)
-        else:
-            items.append(Item(OK, f"项目插件 {plugin.name}：{parts.count()}"))
     return items
 
 
@@ -448,7 +365,7 @@ def check_sandbox(config: str | None = None, *, probe=None) -> list[Item]:
         settings = load_settings(Path(config) if config is not None else find_config())
         sandbox = settings.sandbox
     except ConfigError:
-        sandbox = SandboxConfig()  # check_config reports the problem.
+        sandbox = SandboxConfig()
     on = sandbox.mode == "on"
     items = [
         Item(
@@ -457,7 +374,6 @@ def check_sandbox(config: str | None = None, *, probe=None) -> list[Item]:
     ]
     system = "linux" if sys.platform.startswith("linux") else sys.platform
     choices = "、".join(BACKEND_NAMES[name] for name in PLATFORM_BACKENDS.get(system, ())) or "无"
-    # Detection runs each backend's self-test whether or not the sandbox is on: doctor says what turning it on gives.
     probe = probe or Sandbox(sandbox, enabled=True)
     status = probe.status()
     name = BACKEND_NAMES.get(status.backend, status.backend) or "沙箱后端"
@@ -505,7 +421,7 @@ async def ping_provider(
     skip_on_config_error: bool = False,
 ) -> list[Item]:
     """Send one minimal non-tool probe to the default or named provider."""
-    from .config import ConfigError, find_config, load_settings, project_confirmed
+    from .config import ConfigError, find_config, load_settings, project_confirmed, settings_from_env
     from .credentials import protect, redact
     from .messages import Completed, ContentBlock, Message, ProviderError
     from .providers import _safe_error
@@ -515,7 +431,9 @@ async def ping_provider(
         path = Path(config) if config is not None else find_config(cwd, home)
         settings = load_settings(path, home)
     except ConfigError as exc:
-        return [] if skip_on_config_error else [Item(ERROR, f"模型连通性：{exc}", "修复配置文件后重试")]
+        settings = settings_from_env(home=home) if config is None else None
+        if settings is None:
+            return [] if skip_on_config_error else [Item(ERROR, f"模型连通性：{exc}", "修复配置文件后重试")]
     if not project_confirmed(settings, home):
         return [
             Item(
@@ -600,7 +518,7 @@ def check_ping(
     def worker() -> None:
         try:
             result.extend(asyncio.run(coro))
-        except BaseException as exc:  # pragma: no cover
+        except BaseException as exc:
             error.append(exc)
 
     thread = threading.Thread(target=worker)
@@ -621,7 +539,6 @@ def run(config: str | None = None, *, ping: bool = False, provider: str | None =
         *check_tools(),
         *check_sandbox(config),
         *check_project(config=config),
-        *check_plugins(),
     ]
 
 
@@ -652,6 +569,6 @@ def main(argv: list[str] | None = None) -> int:
     text = report(items)
     try:
         print(text)
-    except UnicodeEncodeError:  # A console that cannot show ✓ and ✗.
+    except UnicodeEncodeError:
         print(text.encode(sys.stdout.encoding or "ascii", "replace").decode(sys.stdout.encoding or "ascii"))
     return 1 if any(item.level == ERROR for item in items) else 0

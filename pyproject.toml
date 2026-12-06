@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mosscode"
 version = "0.3.2"
-description = "A terminal coding agent: tools, permissions, MCP, skills, hooks, sub-agents and agent teams."
+description = "A terminal coding agent: tools, permissions, MCP, skills, hooks, sub-agents and OS sandboxes."
 readme = {file = "docs/pypi.md", content-type = "text/markdown"}
 license = "MIT"
 license-files = ["LICENSE"]
@@ -50,11 +50,11 @@ dependencies = [
     "tree-sitter-cpp>=0.23,<0.26",
     "Pillow>=12,<14",
     "keyring>=25,<26",
-    "agent-client-protocol>=1.0.0,<2",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=1", "httpx2>=2,<3", "ruff==0.17.3"]
+acp = ["agent-client-protocol>=1.0.0,<2"]
+dev = ["agent-client-protocol>=1.0.0,<2", "pytest>=8", "pytest-asyncio>=1", "httpx2>=2,<3", "ruff==0.17.3"]
 
 [project.urls]
 Homepage = "https://github.com/yzd05/mosscode"

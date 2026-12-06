@@ -42,22 +42,15 @@ def compaction_events(events):
     return [type(e) for e in events if isinstance(e, (CompactStarted, ContextCollapsed, CompactFinished))]
 
 
-# Choosing the range
-
-
 def test_a_collapse_takes_the_fewest_whole_turns_and_never_reaches_the_kept_tail():
     history = turns("", 8)
-    # 32,000 - freed + 2,000 (the assumed summary) is under 16,200 only after five exchanges of 4,013 tokens.
     assert collapse_end(history, [], 11, 32_000, 16_200) == 10
-    assert collapse_end(history, [], 9, 32_000, 16_200) is None  # Enough only past the kept tail.
+    assert collapse_end(history, [], 9, 32_000, 16_200) is None
     assert collapse_end(history, [], 11, 20_000, 16_200) == 4
-    # A later collapse starts where the last one ended; cut counts the summary in its place.
     assert collapse_end(history, [summary(4)], 8, 20_000, 16_200) == 8
-    assert collapse_end(history, [summary(2), summary(4)], 13, 40_000, 1) is None  # Two summaries at most.
+    assert collapse_end(history, [summary(2), summary(4)], 13, 40_000, 1) is None
     one_turn = [history[0]] + [m for m in history if m.role == "assistant"]
-    assert collapse_end(one_turn, [], 8, 40_000, 1) is None  # No turn boundary to end on.
-    # The user's words go into the summary verbatim, so long ones make a range count for less.
-    # Two exchanges would do without them (30,000 - 16,026 + 2,000); with about 4,070 tokens of quotes it takes three.
+    assert collapse_end(one_turn, [], 8, 40_000, 1) is None
     wordy = [text(m.role, m.text + " " + BLOCK * 2) if m.role == "user" else m for m in history]
     assert collapse_end(wordy, [], 11, 30_000, 16_200) == 6
 
@@ -82,11 +75,8 @@ def test_files_read_only_inside_the_range_must_be_read_again():
     assert released_reads(history, 0, 2) == ("a.py",)
 
 
-# In the agent loop
-
-
 async def test_due_compaction_collapses_the_oldest_turns_and_keeps_the_history(tmp_path):
-    history = turns("", 8)  # About 32K tokens against an auto threshold of 27,000.
+    history = turns("", 8)
     provider = SequenceProvider(summary_reply("1. 主要请求和意图：较早的部分"), response("好"))
     conv = seeded(provider, history, session=Session.create(tmp_path))
     events = [e async for e in conv.reply("继续")]
@@ -96,7 +86,6 @@ async def test_due_compaction_collapses_the_oldest_turns_and_keeps_the_history(t
     end = agent.collapses[0].end
     assert collapsed.messages == end and end % 2 == 0 and 0 < end < 16 and collapsed.before > collapsed.after
     assert collapsed.after <= SMALL.auto_threshold * COLLAPSE_TARGET
-    # Every message is still in the history; only the requests change.
     assert agent.history[:16] == history and len(agent.history) == 18 and conv.compactions == 0
     asked = provider.requests[0][0][0].text
     assert provider.requests[0][3] is False and "assistant0 " in asked and f"assistant{end // 2} " not in asked
@@ -118,14 +107,12 @@ async def test_a_second_collapse_keeps_the_first_summary_and_a_third_time_summar
     events = [e async for e in conv.reply("乙")]
     assert compaction_events(events) == [CompactStarted, ContextCollapsed] and agent.collapses[0] is first
     sent = provider.requests[-1][0]
-    # The first summary and what came before it are sent as they were: the cached prefix still matches.
     assert sent[0] == first.summary and "第二段" in sent[1].text and sent[2] == agent.history[agent.collapses[1].end]
     agent.history += turns("c", 4)
     provider.responses += [summary_reply("全部"), response("三")]
     events = [e async for e in conv.reply("丙")]
     assert compaction_events(events) == [CompactStarted, CompactFinished] and agent.collapses == []
     asked = provider.requests[-2][0][0].text
-    # The full summary reads the collapse summaries in place of what they stand for.
     assert "第一段" in asked and "第二段" in asked and "aassistant0 " not in asked
     assert "全部" in agent.history[0].text and conv.compactions == 1
 
@@ -163,9 +150,6 @@ def test_rewinding_into_a_collapsed_range_undoes_that_collapse():
     assert agent.collapses == []
 
 
-# Sessions
-
-
 def test_collapses_are_saved_and_rebuilt_on_resume(tmp_path):
     history = turns("", 6)
     path = tmp_path / "session.jsonl"
@@ -187,12 +171,9 @@ def test_collapses_are_saved_and_rebuilt_on_resume(tmp_path):
     assert load(compact_record(text("user", "摘要"), 2, None)).collapses == ()
     later = load(collapse_record(summary(8, "二")))
     assert [c.end for c in later.collapses] == [4, 8]
-    for broken in (summary(4), summary(99)):  # Not after the last one, or past the history.
+    for broken in (summary(4), summary(99)):
         restored = load(collapse_record(broken))
         assert [c.end for c in restored.collapses] == [4] and restored.skipped == 1
-
-
-# What the user sees
 
 
 async def test_headless_output_reports_a_collapse(capsys):

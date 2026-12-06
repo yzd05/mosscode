@@ -15,7 +15,7 @@ from pathlib import Path
 from pathspec import GitIgnoreSpec
 
 SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
-FOLD = os.name == "nt"  # Git for Windows matches ignore patterns case-insensitively.
+FOLD = os.name == "nt"
 
 
 def expand_braces(pattern):
@@ -40,7 +40,7 @@ def expand_braces(pattern):
                 elif inner == "," and level == 0:
                     alternatives.append(body[last:position])
                     last = position + 1
-            if not alternatives:  # `{x}` has no alternatives: keep it, but expand inside and after it.
+            if not alternatives:
                 return [
                     pattern[:start] + "{" + inner + "}" + tail
                     for inner in expand_braces(body)
@@ -54,13 +54,12 @@ def expand_braces(pattern):
                     for expanded in expand_braces(pattern[:start] + alternative + rest)
                 )
             )
-    if depth:  # The first '{' never closed: literal, but later braces may still pair up.
+    if depth:
         return [pattern[: start + 1] + tail for tail in expand_braces(pattern[start + 1 :])]
     return [pattern]
 
 
 def matches(path, pattern):
-    # Glob '*' matches a single path segment; '**' spans zero or more.
     parts = path.replace("\\", "/").split("/")
     patterns = pattern.replace("\\", "/").split("/")
 
@@ -191,7 +190,6 @@ def main():
     flags = re.IGNORECASE if arguments.get("ignore_case") else 0
     expression = re.compile(arguments["pattern"], flags) if mode != "glob" else None
     pattern = arguments["pattern"] if mode == "glob" else arguments.get("glob")
-    # Braces are expanded for user patterns only; .gitignore has no brace syntax.
     patterns = expand_braces(pattern) if pattern else []
     for path in files(root, base):
         relative = path.name if root.is_file() else path.relative_to(root).as_posix()
@@ -225,7 +223,6 @@ def main():
 
 
 if __name__ == "__main__":
-    # pipe text encoding is explicit even under legacy Windows code pages.
     sys.stdout.reconfigure(encoding="utf-8")
     try:
         main()

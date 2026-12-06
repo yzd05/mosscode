@@ -28,7 +28,6 @@ async def test_plan_then_permissions_command_help_and_chinese_completion(tmp_pat
         assert [hint[:2] for hint in app._hint_choices] == [
             ("/plan", "只读调查和规划，提交计划经批准后执行"),
             ("/permissions", "查看或切换工具权限档位"),
-            ("/plugins", "查看已安装的插件"),
         ]
         await pilot.press("tab")
         assert field.value == "/plan"
@@ -40,7 +39,7 @@ async def test_plan_then_permissions_command_help_and_chinese_completion(tmp_pat
         await send(app, pilot, "/plan 创建 a")
         await app._reply_task
         assert provider.requests[0][0][0].text == "创建 a"
-        assert len(provider.requests[0][2]) == 10  # read-only tools, web_fetch, todo_write, task_output and task_stop
+        assert len(provider.requests[0][2]) == 10
         assert not (tmp_path / "a").exists()
         await send(app, pilot, "/permissions bypassPermissions")
         assert conv.mode == "normal" and len(provider.requests) == 1
@@ -51,7 +50,7 @@ async def test_plan_then_permissions_command_help_and_chinese_completion(tmp_pat
         assert "计划模式" not in str(app.query_one("#status", Static).render())
         typed, told = provider.requests[1][0][-2:]
         assert "按计划执行" in typed.text and told.synthetic == REMINDER and "已退出计划模式" in told.text
-        assert len(provider.requests[1][2]) == 11  # The default tools (todo_write too), task_output and task_stop.
+        assert len(provider.requests[1][2]) == 11
         user_rows = [e.body for e in app.query(ChatEntry) if e.speaker == "You"]
         assert user_rows == ["/plan", "/plan 创建 a", "/permissions bypassPermissions", "按计划执行"]
         assert app.focused is field and not field.disabled
@@ -104,7 +103,6 @@ async def test_multiple_iterations_streaming_final_markdown_and_usage(tmp_path):
         assert answer_rows(app, reply) == ["**已完"]
         status = str(app.query_one("#status", Static).render())
         assert "跳过审批" in status and "轮" not in status and "Token" not in status
-        # What is running is on the line above the prompt, not in the status bar.
         assert "输出中 · 3/200 轮" in str(app.query_one("#activity", Static).render())
         release.set()
         await app._reply_task
@@ -112,11 +110,10 @@ async def test_multiple_iterations_streaming_final_markdown_and_usage(tmp_path):
         assert answer_rows(app, reply) == ["已完成"]
         assert reply.body == "**已完成**"
         assert [e.body for e in app.query(ChatEntry) if e.speaker != "You"] == ["先创建", "再修改", "**已完成**"]
-        assert len(app.query(ToolEntry)) == 2  # Same call ID in another round creates another row.
+        assert len(app.query(ToolEntry)) == 2
         assert "已创建 a" in str(list(app.query(ToolEntry))[0].render())
         status = str(app.query_one("#status", Static).render())
         assert "跳过审批" in status and "就绪" not in status and "上下文 约" in status
-        # One request did not report its cache reads, so no hit rate can be given.
         assert "缓存" not in status
         assert all("<system-reminder>" not in e.body and "<environment>" not in e.body for e in app.query(ChatEntry))
         assert not app.query_one("#prompt", PromptArea).disabled
@@ -227,7 +224,7 @@ async def test_retry_status_and_max_tokens_notice_after_the_continuations(tmp_pa
     async with app.run_test(size=(100, 36)) as pilot:
         await send(app, pilot, "写长文")
         await asyncio.wait_for(arrived.wait(), 3)
-        await pilot.pause(0.5)  # Several 0.2 s ticks must not hide the retry notice.
+        await pilot.pause(0.5)
         activity = str(app.query_one("#activity", Static).render())
         assert "服务过载" in activity and "2 秒后重试（1/4）" in activity
         release.set()

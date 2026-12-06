@@ -51,7 +51,7 @@ async def test_starts_at_once_and_its_output_goes_to_the_log(tmp_path):
     log = task.command.log.path
     assert log.parent == tmp_path / "session" / "commands" and str(log) in result.output
     assert task.status == "running" and task.background and task.label == "命令 · 测试"
-    await until(lambda: "first" in log.read_text(encoding="utf-8"))  # Readable while it runs.
+    await until(lambda: "first" in log.read_text(encoding="utf-8"))
     await finished(tasks, "t1")
     assert task.status == "failed" and task.command.exit_code == 3
     text = log.read_text(encoding="utf-8")
@@ -59,7 +59,7 @@ async def test_starts_at_once_and_its_output_goes_to_the_log(tmp_path):
     assert task_line(task) == "后台任务 t1（命令 · 测试）失败，退出码 3"
     message = notification(task)
     assert "状态：失败，退出码 3" in message and "second" in message and str(log) in message
-    assert "命令结束" not in message  # The tail was taken before MossCode's own lines.
+    assert "命令结束" not in message
     assert "最后 50 行输出" in report(task) and "退出码 3" in report(task)
 
 
@@ -68,7 +68,7 @@ async def test_a_clean_exit_completes(tmp_path):
     await registry.execute(run(command=python_command("print('ok')"), run_in_background=True))
     task = await finished(tasks, "t1")
     assert task.status == "completed" and task.result == "退出码 0"
-    assert len(task.description) == 40 and task.description.endswith("…")  # The command, cut short.
+    assert len(task.description) == 40 and task.description.endswith("…")
 
 
 async def test_task_stop_ends_the_whole_tree(tmp_path):
@@ -200,7 +200,6 @@ async def background_code_page_output(tmp_path, encoding: str, sample: str):
     data = (sample + "\r\n").encode(encoding) * 3
     await registry.execute(run(command=python_command(code_page_script(data, "done\n")), run_in_background=True))
     task = await finished(tasks, "t1")
-    # Strict UTF-8, as read_file reads it; MossCode's own lines follow in the same encoding.
     text = task.command.log.path.read_bytes().decode("utf-8")
     assert text.startswith((sample + "\r\n") * 3 + "done\n") and "命令结束：退出码 0" in text
     assert sample in notification(task) and sample in report(task) and "\ufffd" not in notification(task)
@@ -259,7 +258,7 @@ async def test_a_stopped_commands_unfinished_line_still_reaches_the_log(tmp_path
     monkeypatch.setattr(output_text, "console_encoding", lambda: "gbk")
     received = _spy_output(monkeypatch)
     registry, tasks, _ = setup(tmp_path)
-    prompt = "按 q 退出"  # No line break: the decoder holds it until the line ends or the stream does.
+    prompt = "按 q 退出"
     encoded_prompt = prompt.encode("gbk")
     script = f"import sys,time; sys.stdout.buffer.write({encoded_prompt!r}); sys.stdout.flush(); time.sleep(60)"
     await registry.execute(run(command=python_command(script), run_in_background=True))
@@ -278,7 +277,6 @@ async def test_a_stopped_commands_unfinished_line_still_reaches_the_log(tmp_path
 
 def test_last_lines_read_a_code_page_tail_cut_inside_a_character(tmp_path, monkeypatch):
     monkeypatch.setattr(output_text, "console_encoding", lambda: "gbk")
-    # Two lines and all but the first byte of the one before: the kept tail starts inside 来.
     monkeypatch.setattr("mosscode.tools.background.KEEP", 3 * len(GBK_BYTES) - 1)
     log = CommandLog(tmp_path / "t1.log")
     for _ in range(20):
@@ -312,9 +310,6 @@ async def test_background_network_requests_ask_nobody(tmp_path):
     decision = await policy.connect("c", "example.com", 443, "curl", background=True)
     assert decision.action == "deny" and decision.reason == BACKGROUND_COMMAND_REASON
     assert policy.requests.empty()
-
-
-# Through the conversation ------------------------------------------------------------------
 
 
 def background_script(command, *, agent_command=None):
@@ -462,16 +457,13 @@ async def test_tui_ctrl_b_moves_a_foreground_command(tmp_path):
         shown, status = [], app._status
         app._status = lambda note: (shown.append(note), status(note))[1]
         await pilot.press("ctrl+b")
-        assert shown[0] == "已把 1 个命令转入后台"  # The scripted reply ends too fast to read it off the bar.
+        assert shown[0] == "已把 1 个命令转入后台"
         await wait_until(pilot, lambda: not app._task_running, limit=10)
         rows = [row for row in app.query(ToolEntry) if row.operation == "execute_command"]
         assert rows and "后台 · 任务 t1" in rows[0].transcript.plain
         assert conv.tasks.get("t1").status == "running" and conv.history[-1].text == "已转入后台"
         await conv.tasks.stop("t1")
     await conv.close()
-
-
-# Moving by itself ------------------------------------------------------------------------
 
 
 async def test_a_long_foreground_command_moves_to_the_background_by_itself(tmp_path):
@@ -482,7 +474,6 @@ async def test_a_long_foreground_command_moves_to_the_background_by_itself(tmp_p
     assert "命令运行超过 0.5 秒，已自动转入后台：任务 t1" in result.output
     assert "task_output 的 wait" in result.output and "Ctrl+B" not in result.output
     task = tasks.get("t1")
-    # The model's timeout still bounds it, counted from the start rather than the move.
     assert task.status == "running" and 50 < task.command.time_limit < 60
     await until(lambda: "ready" in task.command.log.path.read_text(encoding="utf-8"))
     assert commands.foreground_count() == 0
@@ -527,16 +518,15 @@ async def test_task_output_takes_the_result_and_its_notification_is_not_sent_aga
 
 
 async def test_a_sub_agent_asking_leaves_the_main_notification(tmp_path):
-    # It ends after the turn, so its notification waits.
     conv = conversation(tmp_path, background_script(python_command("import time; time.sleep(1); print('x')")))
     async for _ in conv.reply("开始"):
         pass
     await settle(conv)
     assert conv.notifications
-    conv.registry.task_id = "t9"  # As a sub-agent's registry is.
+    conv.registry.task_id = "t9"
     await conv.registry.execute(call("task_output", "o1", task_id="t1"))
     del conv.registry.task_id
-    assert conv.notifications  # Still the main conversation's to read.
+    assert conv.notifications
     await conv.registry.execute(call("task_output", "o2", task_id="t1"))
     assert not conv.notifications
     await conv.close()
@@ -590,7 +580,6 @@ async def test_failed_long_background_command_includes_non_overlapping_head_and_
     assert "FAIL-LINE-015\n最后 50 行输出：\n" in rep
     assert "FAIL-LINE-080" in rep
 
-    # Medium failure (25 lines): notification shows 5 non-overlapping head lines + 20 tail lines; report needs no head.
     fail_25 = "import sys\nfor i in range(1, 26):\n    print(f'MED-{i:02d}')\nsys.exit(1)\n"
     await registry.execute(run(command=python_command(fail_25), run_in_background=True))
     med = await finished(tasks, "t2")
@@ -598,7 +587,6 @@ async def test_failed_long_background_command_includes_non_overlapping_head_and_
     assert "开头 5 行输出：\nMED-01\nMED-02\nMED-03\nMED-04\nMED-05\n最后 20 行输出：\nMED-06\n" in med_note
     assert "开头" not in report(med)
 
-    # Successful long command keeps tail-only output.
     ok_80 = "for i in range(1, 81):\n    print(f'OK-{i:03d}')\n"
     await registry.execute(run(command=python_command(ok_80), run_in_background=True))
     ok = await finished(tasks, "t3")

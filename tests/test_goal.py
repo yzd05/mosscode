@@ -70,7 +70,7 @@ def test_the_evaluator_reads_the_condition_and_the_newest_tool_results():
         history.append(Message("tool", (), tool_results=(ToolResult(f"c{n}", "execute_command", f"输出 {n}"),)))
     history.append(Message("assistant", (ContentBlock("text", "都跑完了"),)))
     tail = conversation_tail(history)
-    assert "输出 24" in tail and "输出 5" in tail and "输出 4" not in tail  # Only the newest 20 keep their text.
+    assert "输出 24" in tail and "输出 5" in tail and "输出 4" not in tail
     assert "[工具调用 · execute_command]" in tail and "run 0" in tail and tail.endswith("都跑完了")
     prompt = evaluation_prompt("tests 全部通过", history)
     assert "<condition>\ntests 全部通过\n</condition>" in prompt and '"verdict"' in prompt
@@ -100,14 +100,12 @@ async def test_not_met_continues_with_the_reason_and_met_ends_the_goal(tmp_path)
     step = await conv.goal_after_turn()
     assert step.action == "continue" and "还没有验证 a.txt" in step.note and "还没有验证 a.txt" in step.prompt
     assert conv.goal.turns == 1 and conv.goal.reason == "还没有验证 a.txt"
-    # The evaluator sees the condition and the turn, without tools.
     request = judge.requests[0]
     assert request[2] == () and request[3] is False and "写好 a.txt 并验证" in request[0][0].text
     assert "[工具调用 · write_file]" in request[0][0].text
 
     await drain(conv.reply(step.prompt, synthetic=GOAL))
     assert conv.history[5].synthetic == GOAL
-    # The goal is told in the history once per turn, the latest reason in it; earlier requests stay as they were.
     told = [m.text for m in work.requests[-1][0] if m.synthetic == REMINDER]
     assert len(told) == 2 and all("<goal>" in t for t in told) and "还没有验证 a.txt" in told[1]
     assert conv.history[6].synthetic == REMINDER and conv.history[6].text == told[1]
@@ -115,12 +113,11 @@ async def test_not_met_continues_with_the_reason_and_met_ends_the_goal(tmp_path)
     assert len({request[1].stable for request in work.requests}) == 1
     assert all(s.kind != "goal" for request in work.requests for s in request[1].supplements)
     step = await conv.goal_after_turn()
-    # The evaluator reads the conversation, not the agent's own reminders.
     assert "<goal>" not in judge.requests[1][0][0].text
     assert step.action == "met" and "a.txt 已写入并读回" in step.note
     assert conv.goal is None and conv.last_goal == ("写好 a.txt 并验证", "achieved", "a.txt 已写入并读回")
-    assert conv._agent.goal_note is None  # No reminder once the goal has ended.
-    assert conv.total_usage.side_requests == 2  # The two checks count as one-off requests.
+    assert conv._agent.goal_note is None
+    assert conv.total_usage.side_requests == 2
     saved = [(r["event"], r["condition"]) for r in records(conv.session.transcript_path) if r["type"] == "goal"]
     assert saved == [("set", "写好 a.txt 并验证"), ("achieved", "写好 a.txt 并验证")]
     await conv.close()
@@ -155,7 +152,7 @@ async def test_a_turn_that_did_not_finish_pauses_without_an_evaluation(tmp_path,
     step = await conv.goal_after_turn()
     assert step.action == "paused" and said in step.note and "/goal" in step.note
     assert conv.goal.paused and not judge.requests
-    assert await conv.goal_after_turn() == type(step)("none")  # Paused: nothing more until the user resumes.
+    assert await conv.goal_after_turn() == type(step)("none")
 
 
 async def test_the_iteration_limit_really_pauses(tmp_path):
@@ -177,7 +174,7 @@ async def test_three_turns_without_tools_pause_and_a_user_message_resumes(tmp_pa
         await drain(conv.reply("继续", synthetic=GOAL))
         step = await conv.goal_after_turn()
     assert step.action == "paused" and "连续 3 轮没有调用工具" in step.note
-    await conv.ask("换个思路")  # The user's own message resumes the goal.
+    await conv.ask("换个思路")
     assert not conv.goal.paused and conv.goal.idle == 0
     await conv.close()
 
@@ -232,7 +229,7 @@ async def test_running_background_work_defers_the_evaluation(tmp_path, monkeypat
 async def test_clearing_records_and_clear_ends_the_goal(tmp_path):
     conv = conversation(tmp_path, SequenceProvider(response("好")), SequenceProvider())
     conv.set_goal("甲")
-    conv.set_goal("乙")  # Replaces the first one.
+    conv.set_goal("乙")
     await drain(conv.reply("开始"))
     path = conv.session.transcript_path
     await conv.clear()
@@ -306,7 +303,7 @@ async def test_the_command_sets_shows_resumes_and_clears(tmp_path):
     assert ui.notes[-1] == "└ 已继续目标。" and not conv.goal.paused
     assert ui.calls[-1][0] == "submit" and ui.calls[-1][3] == GOAL and "还有 2 个失败" in ui.calls[-1][1]
 
-    ui = await run(context(conv), "/goal")  # Running already: shown, nothing submitted.
+    ui = await run(context(conv), "/goal")
     assert not any(c[0] == "submit" for c in ui.calls)
 
     ui = await run(context(conv), "/goal stop")
@@ -351,7 +348,6 @@ async def test_the_interface_continues_until_met_and_shows_the_goal(tmp_path):
         await pilot.pause()
         notes = [str(n.render()) for n in app.query(".local-note")]
         assert any("目标尚未达成：还没验证" in n for n in notes) and any("目标已达成：a.txt 已验证" in n for n in notes)
-        # The continuation is not shown as the user's message.
         assert [e.body for e in app.query(ChatEntry) if e.speaker == "You"] == ["/goal 写好并验证 a.txt"]
         assert conv.history[5].synthetic == GOAL and len(work.requests) == 4
         assert "◎ 目标" not in str(app.query_one("#status", Static).render())
@@ -383,4 +379,4 @@ async def test_escape_while_judging_pauses_the_goal(tmp_path):
         assert conv.goal is not None and "Esc" in conv.goal.paused
         assert any("目标已暂停" in str(n.render()) for n in app.query(".local-note"))
         assert "◎ 目标已暂停" in str(app.query_one("#status", Static).render())
-        assert len(work.requests) == 2  # Nothing started on its own.
+        assert len(work.requests) == 2

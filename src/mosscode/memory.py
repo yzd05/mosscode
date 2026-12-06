@@ -24,9 +24,9 @@ SCOPES = ("user", "project")
 SCOPE_LABELS = {"user": "用户级", "project": "项目级"}
 INDEX_FILE = "MEMORY.md"
 DESCRIPTION_LIMIT = 150
-BODY_LIMIT = 4096  # UTF-8 bytes.
-INDEX_TOKENS = 3000  # Both indexes together, as injected into the system prompt.
-INDEX_LINES = 200  # Per index.
+BODY_LIMIT = 4096
+INDEX_TOKENS = 3000
+INDEX_LINES = 200
 MAX_OPERATIONS = 5
 BM25_K1 = 1.5
 BM25_B = 0.75
@@ -34,7 +34,6 @@ _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TOKEN_RUN = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+)*|[\u4e00-\u9fff\u3400-\u4dbf]+")
 _CJK_PARTICLES = frozenset("的了着吗呢吧啊呀")
 
-# An aid, not a guarantee; the tool description and extraction prompt carry the rule as well.
 SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
@@ -60,7 +59,7 @@ class Note:
     updated: str
     body: str
     path: Path
-    error: str = ""  # Set when the file could not be parsed; such notes stay out of the index.
+    error: str = ""
     pinned: bool = False
 
     @property
@@ -209,7 +208,6 @@ def atomic_write(path: Path, text: str) -> None:
                 os.replace(temp, path)
                 break
             except PermissionError:
-                # Windows indexers and IDE file watchers can briefly lock the target without FILE_SHARE_DELETE.
                 if os.name != "nt" or attempt == 4:
                     raise
                 time.sleep(0.01 * (attempt + 1))
@@ -230,8 +228,6 @@ class MemoryStore:
     def directory(self, scope: str) -> Path:
         return self.dirs[scope]
 
-    # Reading ----------------------------------------------------------------------------------
-
     def load(self, scope: str | None = None) -> list[Note]:
         """Valid and broken notes, pinned then newest first within each scope; user scope before project."""
         if scope is not None and scope not in SCOPES:
@@ -249,7 +245,6 @@ class MemoryStore:
                     loaded.append(parse_note(name, path, path.read_text(encoding="utf-8")))
                 except (OSError, UnicodeError):
                     loaded.append(Note(name, path.stem, "", "", "", "", path, "无法读取"))
-            # `files` is already sorted by filename ascending, so Python's stable sort keeps `name` asc on ties.
             loaded.sort(key=lambda n: (not n.error, n.pinned, n.updated), reverse=True)
             notes += loaded
         return notes
@@ -387,7 +382,6 @@ class MemoryStore:
 
         text = render()
         while estimate_text(text) > limit and any(shown.values()):
-            # Drop unpinned before pinned, older before newer, and global user notes before current project notes.
             oldest = min(
                 (scope for scope in SCOPES if shown[scope]),
                 key=lambda s: (shown[s][-1].pinned, shown[s][-1].updated, s == "project"),
@@ -395,8 +389,6 @@ class MemoryStore:
             shown[oldest] = shown[oldest][:-1]
             text = render()
         return text
-
-    # Writing ----------------------------------------------------------------------------------
 
     def save(
         self,

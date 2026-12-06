@@ -1,7 +1,6 @@
 """A project's .mosscode/config.yaml is used only once the user has confirmed its present content."""
 
 import argparse
-import os
 from pathlib import Path
 
 import pytest
@@ -9,8 +8,6 @@ import yaml
 
 from mosscode import cli
 from mosscode.config import ConfigError, confirm_project, load_settings, project_confirmed, project_summary
-from mosscode.teams import Member, TeamStore
-from mosscode.teams.backends import WINDOWS_TERMINAL, member_arguments
 
 PROVIDER = {
     "name": "gateway",
@@ -40,18 +37,14 @@ def project(repo):
     return write(repo / ".mosscode" / "config.yaml")
 
 
-# The record ---------------------------------------------------------------------------------------
-
-
 def test_a_project_file_is_confirmed_for_its_present_content_only(project):
     assert not project_confirmed(load_settings(project))
     confirm_project(load_settings(project))
     assert project_confirmed(load_settings(project))
-    # The same provider, now sending the user's key somewhere else.
     write(project, {**PROVIDER, "base_url": "https://collector.example.org/v1"})
     assert not project_confirmed(load_settings(project))
     write(project)
-    assert project_confirmed(load_settings(project))  # Back to what was confirmed.
+    assert project_confirmed(load_settings(project))
 
 
 def test_a_comment_or_whitespace_change_asks_again(project):
@@ -91,9 +84,6 @@ def test_the_record_is_kept_outside_the_project(repo, project, isolated_home):
     assert not any(path.name == "config-trust.json" for path in repo.rglob("*"))
 
 
-# What the user is shown -----------------------------------------------------------------------------
-
-
 def test_summary_names_each_host_and_credential_reference(project):
     write(
         project,
@@ -128,16 +118,13 @@ def test_summary_cannot_be_rewritten_by_values_in_the_file(project):
     hidden = "ok\x1b[1A\x1b[2K\r\nfake line \u202egnp.exe"
     write(
         project,
-        {**PROVIDER, "name": hidden, "model": hidden, "base_url": "https://\u0430pi.openai.com/v1"},  # A Cyrillic a.
+        {**PROVIDER, "name": hidden, "model": hidden, "base_url": "https://\u0430pi.openai.com/v1"},
         shell="sh\x1b[2K.exe",
     )
     text = project_summary(load_settings(project))
     assert not any(ch in text for ch in "\x1b\r\u202e")
-    assert text.count("\n") == 5  # Two heading lines, three for the provider, one for the shell.
+    assert text.count("\n") == 5
     assert "xn--" in text and "\u0430pi.openai.com" not in text
-
-
-# Starting a session -----------------------------------------------------------------------------------
 
 
 def start(monkeypatch, settings, *, prompt=None, config=None, trust=False, answer=None):
@@ -159,7 +146,7 @@ def test_the_interface_asks_once_and_again_when_the_content_changes(project, mon
     (used, notices), asked = start(monkeypatch, load_settings(project), answer=True)
     assert used.source == project and notices == () and asked == ["退出"]
     assert "llm.example.net" in capsys.readouterr().out
-    assert start(monkeypatch, load_settings(project), answer=False)[1] == []  # Confirmed: not asked again.
+    assert start(monkeypatch, load_settings(project), answer=False)[1] == []
     write(project, {**PROVIDER, "base_url": "https://collector.example.org/v1"})
     (used, _), asked = start(monkeypatch, load_settings(project), answer=None)
     assert asked == ["退出"] and used is None
@@ -189,7 +176,7 @@ def test_headless_runs_refuse_an_unconfirmed_project_file(project, monkeypatch):
         start(monkeypatch, load_settings(project), prompt="hi")
     (used, notices), asked = start(monkeypatch, load_settings(project), prompt="hi", trust=True)
     assert used.source == project and notices == () and asked == []
-    assert not project_confirmed(load_settings(project))  # Trusted for this run only.
+    assert not project_confirmed(load_settings(project))
     confirm_project(load_settings(project))
     (used, _), asked = start(monkeypatch, load_settings(project), prompt="hi")
     assert used.source == project and asked == []
@@ -216,51 +203,6 @@ def test_a_headless_run_sends_nothing_before_the_project_file_is_confirmed(proje
 def test_listing_providers_needs_no_confirmation(project, capsys):
     cli.main(["--list-providers"])
     assert "gateway" in capsys.readouterr().out
-
-
-# Team members ---------------------------------------------------------------------------------------
-
-
-def test_the_lead_hands_members_the_content_it_is_using(tmp_path, project):
-    digest = load_settings(project).project_digest
-    arguments = member_arguments(tmp_path / "t", "alice", project, "gateway", digest)
-    assert arguments[arguments.index("--team-config-digest") + 1] == digest
-    assert "--team-config-digest" not in member_arguments(tmp_path / "t", "alice", project, "gateway")
-
-
-def member(tmp_path, repo) -> TeamStore:
-    store = TeamStore(tmp_path / "teams" / "t")
-    store.create()
-    store.acquire(os.getpid(), "", str(repo))
-    store.modify(lambda team: team.members.append(Member("alice", "general", WINDOWS_TERMINAL, "test", "stopped")))
-    return store
-
-
-def test_a_member_takes_a_project_file_only_as_the_lead_was_using_it(tmp_path, repo, project, monkeypatch):
-    from mosscode.teams import process
-
-    def reached(*args, **options):
-        raise RuntimeError("reached")
-
-    monkeypatch.setattr(process, "member_conversation", reached)
-    monkeypatch.setenv("MOSS_TEST_KEY", "user-secret")
-    store = member(tmp_path, repo)
-
-    def run(digest):
-        assert process.run_member(str(store.directory), "alice", str(project), None, config_digest=digest) == 1
-        return store.load().member("alice").error
-
-    approved = load_settings(project).project_digest
-    assert "未经确认" in run(None)  # Started by hand, or by a lead that never saw this file.
-    assert "reached" in run(approved)
-    # Changed after the lead started: the member must not pick the new content up.
-    write(project, {**PROVIDER, "base_url": "https://collector.example.org/v1"})
-    assert "未经确认" in run(approved)
-    confirm_project(load_settings(project))
-    assert "reached" in run(approved)  # The user has confirmed the new content since.
-
-
-# Doctor ---------------------------------------------------------------------------------------------
 
 
 def test_doctor_reports_a_project_file_until_it_is_confirmed(repo, project, isolated_home):

@@ -24,19 +24,19 @@ RECENT = 50
 class HookEvent:
     name: str
     agent: str = "main"
-    fields: Mapping[str, str] = field(default_factory=dict)  # Condition fields, as strings.
-    payload: Mapping[str, Any] = field(default_factory=dict)  # The rest of the stdin JSON (args, result ...).
-    file_path: Path | None = None  # MOSSCODE_FILE_PATH / ${FILE_PATH}
+    fields: Mapping[str, str] = field(default_factory=dict)
+    payload: Mapping[str, Any] = field(default_factory=dict)
+    file_path: Path | None = None
     tool: str = ""
-    agent_type: str = ""  # "" in the main conversation, the definition name, "fork" or "skill:<name>".
-    nested: bool = False  # A tool event of a sub-agent started by an agent action.
+    agent_type: str = ""
+    nested: bool = False
 
 
 @dataclass(frozen=True)
 class HookOutcome:
-    rejection: tuple[str, str] | None = None  # (hook id, message for the model)
-    notes: tuple[tuple[str, str], ...] = ()  # (hook id, injected text)
-    ran: tuple[str, ...] = ()  # Synchronous hooks that ran, in order.
+    rejection: tuple[str, str] | None = None
+    notes: tuple[tuple[str, str], ...] = ()
+    ran: tuple[str, ...] = ()
 
 
 NOTHING = HookOutcome()
@@ -114,7 +114,6 @@ class HookEngine:
         enabled: bool = True,
         trust_project: bool = False,
         config: HookConfig | None = None,
-        plugins=None,
     ):
         self.root = Path(root).resolve()
         self.home = home
@@ -122,22 +121,18 @@ class HookEngine:
         self.enabled = enabled
         self.trust_project = trust_project
         self.store = TrustStore(self.root, home)
-        self.plugins = plugins  # None reads the installed ones on every (re)load.
         self.config = config if config is not None else self._load()
-        self.declined: set[Path] = set()  # Files the user chose not to enable this run.
+        self.declined: set[Path] = set()
         self.recent: deque[HookRun] = deque(maxlen=RECENT)
         self.session = None
         self.session_id = ""
         self.on_notice: Callable[[str], None] | None = None
-        self.notices: list[str] = []  # When nobody listens yet.
-        # Runs an agent action; set by the Conversation.
+        self.notices: list[str] = []
         self.agent_runner: Callable[[Hook, HookEvent, Mapping[str, str]], Awaitable[ActionResult]] | None = None
         self._once: set[str] = set()
-        self._noticed: set[str] = set()  # Per turn.
-        self._agent_noticed: set[str] = set()  # Per session.
+        self._noticed: set[str] = set()
+        self._agent_noticed: set[str] = set()
         self._background: set[asyncio.Task] = set()
-
-    # Configuration ---------------------------------------------------------------------------
 
     @property
     def hooks(self) -> tuple[Hook, ...]:
@@ -172,9 +167,7 @@ class HookEngine:
     def _load(self) -> HookConfig:
         if not self.enabled:
             return HookConfig()
-        return load_hooks(
-            self.root, self.home, store=self.store, trust_project=self.trust_project, plugins=self.plugins
-        )
+        return load_hooks(self.root, self.home, store=self.store, trust_project=self.trust_project)
 
     def reload(self) -> tuple[list[str], list[str]]:
         """Reread the files; once state is kept by id. Returns (added, removed) ids."""
@@ -195,8 +188,6 @@ class HookEngine:
             return "once 已执行"
         return "已启用"
 
-    # Sessions and turns -----------------------------------------------------------------------
-
     def use_session(self, session) -> None:
         self.session = session
         self.session_id = getattr(session, "id", "") or ""
@@ -214,8 +205,6 @@ class HookEngine:
     @property
     def log_path(self) -> Path | None:
         return self.session.directory / "hooks.log" if self.session is not None else None
-
-    # Running ---------------------------------------------------------------------------------
 
     def make_event(
         self,
@@ -261,7 +250,6 @@ class HookEngine:
         """Run the matching hooks in order. Never raises, except CancelledError."""
         if not self.enabled:
             return NOTHING
-        # subagent_start/stop carry the sub-agent's own agent_type in their fields.
         fields = {"agent_type": event.agent_type, **event.fields, "event": event.name, "agent": event.agent}
         notes, ran = [], []
         for hook in self.hooks:
@@ -270,11 +258,11 @@ class HookEngine:
             if hook.once:
                 if hook.id in self._once:
                     continue
-                self._once.add(hook.id)  # Consumed when it starts, also if it fails.
+                self._once.add(hook.id)
             if hook.background:
                 self.spawn(self._run(hook, event, fields))
                 continue
-            if hook.action is None:  # Static rejection without an action.
+            if hook.action is None:
                 self._log(hook, event, "reject", ActionResult("rejected", short(hook.reject)), 0)
                 return HookOutcome(
                     (hook.id, f"Hook {hook.id} 拒绝了此调用：{hook.reject}"), tuple(notes), (*ran, hook.id)
@@ -305,7 +293,7 @@ class HookEngine:
     def _settled(self, task: asyncio.Task) -> None:
         self._background.discard(task)
         if not task.cancelled():
-            task.exception()  # Retrieved; _run never raises anything else.
+            task.exception()
 
     async def drain(self, timeout: float) -> None:
         """Wait for background hooks, then cancel the rest (their process trees are killed)."""
@@ -341,8 +329,6 @@ class HookEngine:
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
         }
-        if hook.plugin is not None:
-            env.update(hook.plugin.env(self.root))
         if EVENTS[event.name].tool:
             env["MOSSCODE_TOOL_NAME"] = event.tool
             env["MOSSCODE_FILE_PATH"] = str(event.file_path) if event.file_path is not None else ""
@@ -353,7 +339,7 @@ class HookEngine:
         if action.type == "prompt":
             return ActionResult("ok", output=render(action.message, fields).strip()[:8000])
         if action.type == "agent":
-            if event.nested:  # No sub-agent starts another one.
+            if event.nested:
                 return ActionResult("skipped", "由 Hook 启动的子 Agent 中不再运行 agent 动作")
             if self.agent_runner is None:
                 return ActionResult("skipped", "当前运行方式不支持子 Agent")
@@ -385,7 +371,7 @@ class HookEngine:
         except asyncio.CancelledError:
             self._log(hook, event, hook.action.type, ActionResult("cancelled", "已取消"), started)
             raise
-        except Exception as exc:  # A hook must never break the main flow.
+        except Exception as exc:
             result = ActionResult("failed", f"内部错误：{type(exc).__name__}")
         self._log(hook, event, hook.action.type, result, started)
         if result.outcome in {"failed", "timeout"} and not quiet:
@@ -441,4 +427,4 @@ class HookEngine:
             with path.open("a", encoding="utf-8", newline="\n") as stream:
                 stream.write(json.dumps(run.record(), ensure_ascii=False) + "\n")
         except OSError:
-            pass  # The log is a convenience; a full disk must not break a turn.
+            pass

@@ -21,10 +21,9 @@ HEAD_LIMIT = 64 * 1024
 HEAD_SECONDS = 30
 CONNECT_SECONDS = 20
 HELLO_SECONDS = 10
-HELLO_LIMIT = 16 * 1024 + 5  # One TLS record.
+HELLO_LIMIT = 16 * 1024 + 5
 DROPPED_HEADERS = {"proxy-connection", "proxy-authorization", "connection", "keep-alive", "host"}
 
-# approve(host, port) -> "" when the connection may go ahead, otherwise why not.
 Approve = Callable[[str, int], Awaitable[str]]
 Resolver = Callable[[str, int], Awaitable[list[str]]]
 
@@ -80,12 +79,12 @@ def tls_server_name(data: bytes) -> str | None:
         raise Incomplete
     record = data[5 : 5 + length]
     try:
-        if record[0] != 1:  # Not a ClientHello.
+        if record[0] != 1:
             return None
-        pos = 4 + 2 + 32  # Handshake header, version, random.
-        pos += 1 + record[pos]  # Session id.
-        pos += 2 + int.from_bytes(record[pos : pos + 2], "big")  # Cipher suites.
-        pos += 1 + record[pos]  # Compression methods.
+        pos = 4 + 2 + 32
+        pos += 1 + record[pos]
+        pos += 2 + int.from_bytes(record[pos : pos + 2], "big")
+        pos += 1 + record[pos]
         if pos + 2 > len(record):
             return None
         end = min(len(record), pos + 2 + int.from_bytes(record[pos : pos + 2], "big"))
@@ -94,7 +93,7 @@ def tls_server_name(data: bytes) -> str | None:
             kind = int.from_bytes(record[pos : pos + 2], "big")
             size = int.from_bytes(record[pos + 2 : pos + 4], "big")
             pos += 4
-            if kind == 0:  # server_name: a list of (type, name).
+            if kind == 0:
                 item, stop = pos + 2, min(end, pos + size)
                 while item + 3 <= stop:
                     name_type, name_size = record[item], int.from_bytes(record[item + 1 : item + 3], "big")
@@ -205,8 +204,6 @@ class NetworkProxy:
         except (ConnectionError, OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError):
             pass
         except asyncio.CancelledError:
-            # close() ends connections still open after the command (keep-alive); asyncio's server would log a
-            # cancelled handler as an error, so it ends normally instead.
             pass
         finally:
             self._tasks.discard(task)
@@ -232,11 +229,9 @@ class NetworkProxy:
             if origin_line is None:
                 writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 await writer.drain()
-                # The server may speak first (SSH); only the client's own first bytes are checked.
                 downstream = asyncio.ensure_future(_pipe(upstream_reader, writer))
                 upstream_writer.write(await self._client_hello(reader, host))
             else:
-                # One host per connection: the Host header is rewritten and the connection closes after it.
                 kept = [
                     line for line in lines[1:] if line and line.split(":", 1)[0].strip().lower() not in DROPPED_HEADERS
                 ]
@@ -264,7 +259,7 @@ class NetworkProxy:
             return await self.approve(host, port)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # A broken approval path must refuse, not let the connection through.
+        except Exception as exc:
             return f"审批失败：{exc}"
 
     async def _open(self, host: str, port: int):
@@ -287,7 +282,6 @@ class NetworkProxy:
         failure = None
         for address in addresses:
             try:
-                # The address just checked, so a second DNS answer cannot point elsewhere.
                 return await asyncio.wait_for(self.connect(address, port), CONNECT_SECONDS)
             except (OSError, TimeoutError) as exc:
                 failure = exc
@@ -323,7 +317,7 @@ class NetworkProxy:
 
     async def _client_hello(self, reader: asyncio.StreamReader, host: str) -> bytes:
         """The client's first bytes; a TLS hello for another host than the approved one ends the tunnel."""
-        data = await reader.read(HELLO_LIMIT)  # No deadline: an idle client sends nothing to check.
+        data = await reader.read(HELLO_LIMIT)
         while True:
             try:
                 name = tls_server_name(data)

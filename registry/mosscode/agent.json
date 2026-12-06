@@ -10,7 +10,7 @@
   "icon": "icon.svg",
   "distribution": {
     "uvx": {
-      "package": "mosscode==0.3.2",
+      "package": "mosscode[acp]==0.3.2",
       "args": ["acp"]
     }
   }

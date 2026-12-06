@@ -28,11 +28,10 @@ MAX_BYTES = 10 * 1024 * 1024
 MAX_REDIRECTS = 5
 PAGE_TOKENS = 10_000
 CACHE_SECONDS = 15 * 60
-SEARCH_LIMIT = 100  # Searches per session, sub-agents and in-process members included.
+SEARCH_LIMIT = 100
 REDIRECTS = {301, 302, 303, 307, 308}
 HTML_TYPES = {"text/html", "application/xhtml+xml"}
 TEXT_TYPES = {"application/json", "application/xml", "application/javascript", "application/yaml", "application/toml"}
-# Containers whose text is never page content; nav and the like go only when no <main>/<article> is found.
 NOISE = ("script", "style", "noscript", "template", "svg", "canvas", "iframe", "form", "button")
 CHROME = ("nav", "header", "footer", "aside")
 UNTRUSTED = (
@@ -64,11 +63,11 @@ class SearchParams(Params):
 
 @dataclass(frozen=True)
 class Page:
-    url: str  # After same-host redirects.
+    url: str
     media_type: str
     title: str
     text: str
-    converted: bool  # HTML turned into Markdown.
+    converted: bool
 
 
 @dataclass(frozen=True)
@@ -78,7 +77,6 @@ class Redirect:
 
 
 def untrusted(text: str) -> str:
-    # The page cannot close the wrapper early.
     return re.sub(r"<(/?web_content)", r"&lt;\1", text, flags=re.IGNORECASE)
 
 
@@ -118,7 +116,7 @@ def html_to_markdown(body: bytes, charset: str | None, base: str) -> tuple[str, 
         for tag in content(("nav", "aside")):
             tag.decompose()
     for link in content.find_all("a", href=True):
-        link["href"] = urljoin(base, link["href"])  # Relative links mean nothing to the model.
+        link["href"] = urljoin(base, link["href"])
     text = markdownify(str(content), heading_style="ATX", strip=["img"])
     text = re.sub(r"[ \t]+\n", "\n", text)
     return title, re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
@@ -155,8 +153,8 @@ class WebFetch(Tool):
         UNTRUSTED,
     )
     params_model = FetchParams
-    timeout = FETCH_SECONDS + 15  # The fetch keeps its own 60-second deadline.
-    plan_allowed = True  # Offered in plan mode, still approved per domain.
+    timeout = FETCH_SECONDS + 15
+    plan_allowed = True
 
     def __init__(self, root, *, transport: httpx.AsyncBaseTransport | None = None, resolver=None):
         super().__init__(root)
@@ -187,7 +185,7 @@ class WebFetch(Tool):
                 )
             if isinstance(page, Page):
                 for key in [key for key, value in self.cache.items() if now - value[0] >= CACHE_SECONDS]:
-                    del self.cache[key]  # In place: worktree copies share this dict.
+                    del self.cache[key]
                 self.cache[url] = (now, page)
             else:
                 return page
@@ -242,7 +240,7 @@ class WebFetch(Tool):
         except (OSError, UnicodeError):
             if proxy is None:
                 raise ToolFailure("dns_failed", f"无法解析域名 {host}。") from None
-            addresses = []  # The proxy resolves names this machine cannot.
+            addresses = []
         if any(not public_address(address) for address in addresses):
             raise ToolFailure(
                 "local_blocked", f"{host} 解析到本机或内网地址；web_fetch 不访问这类地址，需要时用 execute_command。"
@@ -254,7 +252,6 @@ class WebFetch(Tool):
         extensions = {}
         target = url
         if proxy is None and addresses:
-            # Connect to the address just checked, so a second DNS answer cannot point elsewhere.
             pinned = addresses[0]
             netloc = f"[{pinned}]" if isinstance(ipaddress.ip_address(pinned), ipaddress.IPv6Address) else pinned
             target = urlunsplit((parts.scheme, f"{netloc}:{port}", parts.path or "/", parts.query, ""))
@@ -335,7 +332,7 @@ class WebSearch(Tool):
     def __init__(self, root, backend):
         super().__init__(root)
         self.backend = backend
-        self.usage = {"count": 0}  # A dict so re-rooted copies for worktrees share the count.
+        self.usage = {"count": 0}
 
     async def execute(self, params: SearchParams):
         from ..web_search import SearchError
@@ -359,7 +356,6 @@ class WebSearch(Tool):
             host = (urlsplit(url).hostname or "").lower()
             return any(host == domain or host.endswith("." + domain) for domain in domains)
 
-        # The service may not honor the filters exactly.
         results = [
             item
             for item in results

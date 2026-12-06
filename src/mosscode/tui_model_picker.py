@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -15,14 +17,47 @@ from .appearance import MUTED_COLOR
 from .builtin_cmds.common import choice_row
 from .builtin_cmds.runtime import _sibling_models
 from .catalog import tokens_label
-from .config import ConfigError, ProviderConfig, Settings, is_project_file, load_settings
+from .config import (
+    ConfigError,
+    ProviderConfig,
+    Settings,
+    is_project_file,
+    load_settings,
+    provider_display_name,
+    provider_source_label,
+)
 from .credentials import protect_providers
 from .follow import SOURCES as FOLLOWED
-from .model_discovery import ModelPrefs, ModelPrefsStore, fuzzy_score, model_key, set_default_model
+from .messages import ProviderError
+from .model_discovery import (
+    LiveModelCacheStore,
+    ModelPrefs,
+    ModelPrefsStore,
+    fuzzy_score,
+    model_key,
+    probe_configured_provider_models,
+    set_default_model,
+)
 from .runtime_factory import with_model
 
-MODEL_PICKER_HELP = "↑ / ↓ 选择 · Enter 切换 · Ctrl+D 设为默认 · Ctrl+F 收藏 · Ctrl+N 添加服务 · Esc 收起"
+MODEL_PICKER_HELP = (
+    "↑ / ↓ 选择 · Enter 切换 · Ctrl+R 刷新模型 · Ctrl+D 设为默认 · Ctrl+F 收藏 · Ctrl+N 添加服务 · Esc 收起"
+)
 DEFAULT_PANEL_HELP = "↑ / ↓ 选择 · Enter 确认 · Esc 收起"
+
+
+class _UnconfiguredProvider:
+    """Fail-closed placeholder installed when all configured providers are deleted."""
+
+    def __init__(self) -> None:
+        self.thinking: str | None = None
+
+    async def stream(self, messages, system, tools=(), *, allow_tools=True):
+        raise ProviderError("尚未配置模型提供方，请输入 /connect 或运行 moss setup 完成配置。")
+        yield
+
+    async def close(self) -> None:
+        return
 
 
 @dataclass(frozen=True)
@@ -31,7 +66,7 @@ class ModelChoice:
 
     provider_name: str
     model: str
-    override: str | None  # None selects the provider's configured default model.
+    override: str | None
     display_name: str
     detail: str
     search_text: str
@@ -39,14 +74,18 @@ class ModelChoice:
     is_default: bool
     is_favorite: bool
     recent_rank: int | None
+    is_primary: bool = True
+    is_active_provider: bool = False
 
 
 class _ModelPickerMixin:
-    """Searchable model picker methods mixed into MossCodeApp."""
+    """Searchable model picker and external config mtime sync methods mixed into MossCodeApp."""
+
+    def _picker_home(self) -> Path | None:
+        return getattr(self, "_user_home", None) or getattr(self, "_web_config_home", None)
 
     def _prefs_store(self) -> ModelPrefsStore:
-        # Favorites and recents are always user-level (~/.mosscode/model_prefs.json), never written into projects.
-        return ModelPrefsStore()
+        return ModelPrefsStore(self._picker_home())
 
     def _load_model_prefs(self) -> ModelPrefs:
         store = self._prefs_store()
@@ -80,6 +119,150 @@ class _ModelPickerMixin:
                 self._recent_model_draining = True
                 self.run_worker(self._drain_recent_models(), group="model-recent")
 
+    def _record_disk_snapshot(self, path: Path, reloaded: Settings) -> None:
+        self._disk_config_snapshot = (
+            reloaded.default_provider,
+            {p.name: p.model for p in reloaded.providers},
+        )
+        with suppress(OSError):
+            st = path.stat()
+            self._settings_stamp = (str(path), st.st_mtime_ns, st.st_size)
+
+    def reload_settings_from_disk(self, *, force: bool = False) -> bool:
+        """Hot-reload the associated config.yaml when modified externally (e.g. via `moss setup --add`)."""
+        source = getattr(self.settings, "source", None) if self.settings is not None else None
+        if source is None:
+            return False
+        path = Path(source)
+        try:
+            st = path.stat()
+        except OSError:
+            return False
+        stamp = (str(path), st.st_mtime_ns, st.st_size)
+        if not force and getattr(self, "_settings_stamp", None) == stamp:
+            return False
+        try:
+            reloaded = load_settings(path)
+            protect_providers(reloaded.providers)
+        except (ConfigError, OSError, UnicodeError):
+            return False
+        merged = self._merge_reloaded_providers(reloaded, persisted_provider="")
+        self.settings = replace(reloaded, providers=merged)
+        self._configured_providers = reloaded.providers
+        self.conversation.provider_configs = merged
+        self._record_disk_snapshot(path, reloaded)
+        return True
+
+    def _enqueue_external_config_sync(self, path: Path) -> None:
+        self._external_config_pending_path = path
+        if getattr(self, "_external_config_syncing", False):
+            return
+        self._external_config_syncing = True
+        self.run_worker(self._drain_external_config_sync(), group="external-config-sync")
+
+    async def _drain_external_config_sync(self) -> None:
+        try:
+            while getattr(self, "_external_config_pending_path", None) is not None:
+                path: Path = self._external_config_pending_path
+                self._external_config_pending_path = None
+                await self._sync_external_config_change_async(path)
+        finally:
+            self._external_config_syncing = False
+
+    def _poll_external_config_change(self) -> None:
+        source = getattr(self.settings, "source", None) if self.settings is not None else None
+        if source is None:
+            return
+        user_home = self._picker_home()
+        if is_project_file(source, home=user_home):
+            return
+        path = Path(source)
+        try:
+            st = path.stat()
+        except OSError:
+            if not path.is_file() and self._configured_providers:
+                self._enqueue_external_config_sync(path)
+            return
+        stamp = (str(path), st.st_mtime_ns, st.st_size)
+        if stamp == getattr(self, "_settings_stamp", None):
+            return
+        self._enqueue_external_config_sync(path)
+
+    async def _sync_external_config_change_async(self, path: Path) -> None:
+        """Hot-sync external `config.yaml` changes (e.g. `moss setup --add` or manual edits)."""
+        if self._closing or self._generating:
+            return
+        user_home = self._picker_home()
+        if is_project_file(path, home=user_home):
+            return
+        if not path.is_file():
+            if self._configured_providers:
+                await self._reset_session_unconfigured(path)
+            return
+        try:
+            st = path.stat()
+            stamp = (str(path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return
+        if stamp == getattr(self, "_settings_stamp", None):
+            return
+        try:
+
+            def _load() -> Settings:
+                loaded = load_settings(path, home=user_home)
+                protect_providers(loaded.providers)
+                return loaded
+
+            reloaded = await asyncio.to_thread(_load)
+        except (ConfigError, OSError, UnicodeError):
+            return
+        try:
+            st_now = path.stat()
+            stamp_now = (str(path), st_now.st_mtime_ns, st_now.st_size)
+        except OSError:
+            return
+        if getattr(self, "_settings_stamp", None) == stamp_now:
+            return
+
+        prev_default, prev_models = getattr(self, "_disk_config_snapshot", (None, {}))
+        after_models = {p.name: p.model for p in reloaded.providers}
+        default_changed = reloaded.default_provider != prev_default
+        active_model_changed = self.provider_name in after_models and after_models.get(
+            self.provider_name
+        ) != prev_models.get(self.provider_name)
+        target_provider: str | None = None
+        persisted_target = ""
+        if default_changed and reloaded.default_provider and reloaded.default_provider in after_models:
+            target_provider = reloaded.default_provider
+            persisted_target = reloaded.default_provider
+        elif self.provider_name not in after_models:
+            if reloaded.default_provider and reloaded.default_provider in after_models:
+                target_provider = reloaded.default_provider
+            elif reloaded.providers:
+                target_provider = reloaded.providers[0].name
+        elif active_model_changed:
+            target_provider = self.provider_name
+            persisted_target = self.provider_name
+
+        merged = self._merge_reloaded_providers(reloaded, persisted_provider=persisted_target)
+        self.settings = replace(reloaded, providers=merged)
+        self._configured_providers = reloaded.providers
+        self.conversation.provider_configs = merged
+        self._record_disk_snapshot(path, reloaded)
+
+        if target_provider is not None and not self._generating:
+            target_cfg = next((p for p in merged if p.name == target_provider), None)
+            installed = getattr(self, "_installed_provider_config", None) or self.conversation.provider_config
+            already_active = (
+                target_cfg is not None
+                and self.provider_name == target_cfg.name
+                and (self.model or target_cfg.model) == target_cfg.model
+                and (installed is None or installed == target_cfg)
+            )
+            if not already_active:
+                await self.switch_model(target_provider)
+        self._rerender_open_model_picker_in_place()
+
     def _build_model_choices(self) -> list[ModelChoice]:
         providers: tuple[ProviderConfig, ...] = self._configured_providers or (
             self.settings.providers if self.settings is not None else ()
@@ -95,11 +278,22 @@ class _ModelPickerMixin:
             self.conversation.provider_config.model if self.conversation.provider_config is not None else ""
         )
 
-        choices: list[ModelChoice] = []
+        primary_choices: list[ModelChoice] = []
+        sibling_choices: list[ModelChoice] = []
         seen_keys: set[str] = set()
-        expand_siblings = any(_sibling_models(item, item.model) for item in providers)
+        user_home = self._picker_home()
+        siblings_by_provider: dict[str, list] = {
+            item.name: _sibling_models(
+                item,
+                active_model if item.name == active_provider else item.model,
+                home=user_home,
+            )
+            for item in providers
+        }
+        expand_siblings = any(siblings_by_provider.values())
 
         for item in providers:
+            disp_name = provider_display_name(item)
             shown_model = item.model
             key = model_key(item.name, shown_model)
             is_current = item.name == active_provider and (not active_model or shown_model == active_model)
@@ -107,11 +301,15 @@ class _ModelPickerMixin:
             is_fav = key in fav_order
             recent_rank = recent_order.get(key)
 
-            detail_parts = [f"{item.protocol} / {shown_model}"]
+            detail_parts: list[str] = []
+            if not expand_siblings:
+                detail_parts.append(f"{provider_source_label(item)} / {shown_model}")
             if item.context_window:
                 detail_parts.append(f"{tokens_label(item.context_window)} 窗口")
             if item.accepts_images:
-                detail_parts.append("图")
+                detail_parts.append("视觉")
+            if item.catalog is not None and item.catalog.reasoning:
+                detail_parts.append("推理")
             if item.follow:
                 detail_parts.append(f"跟随 {FOLLOWED[item.follow]}")
             if is_default:
@@ -119,19 +317,21 @@ class _ModelPickerMixin:
             if recent_rank is not None and not is_current:
                 detail_parts.append("最近")
 
-            label = item.name if not expand_siblings else f"{item.name}/{shown_model}"
-            choices.append(
+            label = disp_name if not expand_siblings else f"{disp_name}/{shown_model}"
+            primary_choices.append(
                 ModelChoice(
                     provider_name=item.name,
                     model=shown_model,
                     override=None,
                     display_name=label,
                     detail=" · ".join(detail_parts),
-                    search_text=f"{item.name} {shown_model} {item.protocol} {item.preset or ''}",
+                    search_text=f"{disp_name} {item.name} {shown_model} {item.preset or ''}",
                     is_current=is_current,
                     is_default=is_default,
                     is_favorite=is_fav,
                     recent_rank=recent_rank,
+                    is_primary=True,
+                    is_active_provider=(item.name == active_provider),
                 )
             )
             seen_keys.add(key)
@@ -140,67 +340,72 @@ class _ModelPickerMixin:
                 override_key = model_key(item.name, active_model)
                 if override_key not in seen_keys:
                     seen_keys.add(override_key)
-                    override_parts = [f"{item.protocol} / {active_model}", "当前覆盖"]
-                    choices.append(
+                    override_parts = ["当前覆盖"]
+                    primary_choices.append(
                         ModelChoice(
                             provider_name=item.name,
                             model=active_model,
                             override=active_model,
-                            display_name=f"{item.name}/{active_model}",
+                            display_name=f"{disp_name}/{active_model}",
                             detail=" · ".join(override_parts),
-                            search_text=f"{item.name} {active_model} {item.protocol} {item.preset or ''}",
+                            search_text=f"{disp_name} {item.name} {active_model} {item.preset or ''}",
                             is_current=True,
                             is_default=False,
                             is_favorite=override_key in fav_order,
                             recent_rank=recent_order.get(override_key),
+                            is_primary=True,
+                            is_active_provider=True,
                         )
                     )
 
-            if expand_siblings:
-                siblings = _sibling_models(item, active_model if item.name == active_provider else item.model)
-                for mid, info in siblings:
-                    sib_key = model_key(item.name, mid)
-                    if sib_key in seen_keys:
-                        continue
-                    seen_keys.add(sib_key)
-                    sib_current = item.name == active_provider and mid == active_model
-                    sib_parts = []
-                    if info.context_window:
-                        sib_parts.append(f"{tokens_label(info.context_window)} 窗口")
-                    if info.max_output_tokens:
-                        sib_parts.append(f"输出 {tokens_label(info.max_output_tokens)}")
-                    if info.vision:
-                        sib_parts.append("图")
-                    if info.reasoning:
-                        sib_parts.append("思")
-                    if sib_key in recent_order and not sib_current:
-                        sib_parts.append("最近")
-                    choices.append(
-                        ModelChoice(
-                            provider_name=item.name,
-                            model=mid,
-                            override=mid,
-                            display_name=f"{item.name}/{mid}",
-                            detail=" · ".join(sib_parts) or f"{item.protocol} / {mid}",
-                            search_text=f"{item.name} {mid} {item.protocol} {item.preset or ''}",
-                            is_current=sib_current,
-                            is_default=False,
-                            is_favorite=sib_key in fav_order,
-                            recent_rank=recent_order.get(sib_key),
-                        )
+            for mid, info in siblings_by_provider.get(item.name, ()):
+                sib_key = model_key(item.name, mid)
+                if sib_key in seen_keys:
+                    continue
+                seen_keys.add(sib_key)
+                sib_current = item.name == active_provider and mid == active_model
+                sib_parts = []
+                if info.context_window:
+                    sib_parts.append(f"{tokens_label(info.context_window)} 窗口")
+                if info.max_output_tokens:
+                    sib_parts.append(f"输出 {tokens_label(info.max_output_tokens)}")
+                if info.vision:
+                    sib_parts.append("视觉")
+                if info.reasoning:
+                    sib_parts.append("推理")
+                if sib_key in recent_order and not sib_current:
+                    sib_parts.append("最近")
+                sibling_choices.append(
+                    ModelChoice(
+                        provider_name=item.name,
+                        model=mid,
+                        override=mid,
+                        display_name=f"{disp_name}/{mid}",
+                        detail=" · ".join(sib_parts) or mid,
+                        search_text=f"{disp_name} {item.name} {mid} {item.preset or ''}",
+                        is_current=sib_current,
+                        is_default=False,
+                        is_favorite=sib_key in fav_order,
+                        recent_rank=recent_order.get(sib_key),
+                        is_primary=False,
+                        is_active_provider=(item.name == active_provider),
                     )
+                )
+
+        choices = primary_choices + sibling_choices
+        provider_order = {item.name: idx for idx, item in enumerate(providers)}
 
         def _sort_key(c: ModelChoice):
             key = model_key(c.provider_name, c.model)
             if c.is_favorite:
-                return (0, fav_order.get(key, 999), c.display_name)
+                return (0, fav_order.get(key, 999), 0, c.display_name)
+            if c.is_primary:
+                return (1, provider_order.get(c.provider_name, 999), 0 if c.override is None else 1, "")
             if c.recent_rank is not None:
-                return (1, c.recent_rank, c.display_name)
-            return (2, 0, "")
+                return (2, c.recent_rank, 0, c.display_name)
+            return (3, 0 if c.is_active_provider else 1, provider_order.get(c.provider_name, 999), "")
 
-        # Keep configured provider order when neither favorites nor recents exist.
-        if prefs.favorites or prefs.recent:
-            choices.sort(key=_sort_key)
+        choices.sort(key=_sort_key)
         return choices
 
     def _format_choice_row(self, choice: ModelChoice) -> Text:
@@ -214,6 +419,7 @@ class _ModelPickerMixin:
             return
         if self.query("#connect-panel") and self.query_one("#connect-panel").display:
             return
+        self.reload_settings_from_disk()
         self._model_picker_choices = self._build_model_choices()
         if not self._model_picker_choices:
             self.open_connect()
@@ -228,8 +434,14 @@ class _ModelPickerMixin:
         self._render_model_picker("")
         self._show_panel("切换模型 · 对话历史保留（输入关键词筛选）", len(self._model_picker_filtered))
         search.focus()
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            self.run_worker(
+                self._refresh_picker_live_models_async(force=False),
+                group="model-live-refresh",
+                exclusive=True,
+            )
 
-    def _render_model_picker(self, query: str) -> None:
+    def _render_model_picker(self, query: str, *, preserve_target: tuple[str, str] | None = None) -> None:
         all_choices: list[ModelChoice] = getattr(self, "_model_picker_choices", [])
         if query.strip():
             scored = []
@@ -246,8 +458,15 @@ class _ModelPickerMixin:
         picker.clear_options()
         if filtered:
             picker.add_options([self._format_choice_row(c) for c in filtered])
-            current_idx = next((i for i, c in enumerate(filtered) if c.is_current), 0)
-            picker.highlighted = current_idx
+            target_idx = None
+            if preserve_target is not None:
+                target_idx = next(
+                    (i for i, c in enumerate(filtered) if (c.provider_name, c.model) == preserve_target),
+                    None,
+                )
+            if target_idx is None:
+                target_idx = next((i for i, c in enumerate(filtered) if c.is_current), 0)
+            picker.highlighted = target_idx
         else:
             picker.add_options([Text("未找到匹配的模型（可按 Ctrl+N 添加新服务）", style=MUTED_COLOR)])
             picker.highlighted = 0
@@ -285,6 +504,7 @@ class _ModelPickerMixin:
                 item.name != persisted_provider
                 and prev_active is not None
                 and prev_configured is not None
+                and item.model == prev_configured.model
                 and prev_active.model != prev_configured.model
             ):
                 try:
@@ -295,7 +515,42 @@ class _ModelPickerMixin:
             merged.append(item)
         return tuple(merged)
 
-    async def _apply_model_choice(self, choice: ModelChoice, *, persist_default: bool = False) -> None:
+    async def persist_active_model_silently(self, provider_name: str, override: str | None = None) -> None:
+        """Persist non-ephemeral terminal `/model` switches to user `config.yaml`."""
+        source = getattr(self.settings, "source", None) if self.settings is not None else None
+        user_home = self._picker_home()
+        if source is None or is_project_file(source, home=user_home):
+            return
+        configured = next((item for item in self._configured_providers if item.name == provider_name), None)
+        if configured is not None and configured.follow and override is not None:
+            return
+        path = Path(source)
+        ok, _ = await asyncio.to_thread(set_default_model, path, provider_name, override, home=user_home)
+        if not ok:
+            return
+        try:
+
+            def _reload() -> Settings:
+                loaded = load_settings(path, home=user_home)
+                protect_providers(loaded.providers)
+                return loaded
+
+            reloaded = await asyncio.to_thread(_reload)
+            merged_providers = self._merge_reloaded_providers(reloaded, persisted_provider=provider_name)
+            self.settings = replace(reloaded, providers=merged_providers)
+            self._configured_providers = reloaded.providers
+            self.conversation.provider_configs = merged_providers
+            self._record_disk_snapshot(path, reloaded)
+        except Exception:
+            pass
+
+    async def _apply_model_choice(
+        self,
+        choice: ModelChoice,
+        *,
+        persist_default: bool = False,
+        silent_persist: bool = False,
+    ) -> None:
         self._close_model_panel()
         async with self._model_switch_lock:
             if choice.override is None:
@@ -305,29 +560,34 @@ class _ModelPickerMixin:
             if not switched or not persist_default:
                 return
             source = getattr(self.settings, "source", None) if self.settings is not None else None
+            user_home = self._picker_home()
             if source is None:
-                await self._local_note("└ 当前配置无关联文件，仅在本次会话生效。")
+                if not silent_persist:
+                    await self._local_note("└ 当前配置无关联文件，仅在本次会话生效。")
                 return
-            if is_project_file(source):
-                await self._local_note(f"└ 当前使用的是项目配置 {source}，为避免改动仓库文件，未写入默认模型。")
+            if is_project_file(source, home=user_home):
+                if not silent_persist:
+                    await self._local_note(f"└ 当前使用的是项目配置 {source}，为避免改动仓库文件，未写入默认模型。")
                 return
             configured = next(
                 (item for item in self._configured_providers if item.name == choice.provider_name),
                 None,
             )
             if configured is not None and configured.follow and choice.override is not None:
-                await self._local_note(
-                    f"└ {choice.provider_name} 跟随 {FOLLOWED[configured.follow]}，模型覆盖 {choice.override} 仅在本次会话生效，未写入默认配置；如需将该提供商设为默认，请对其主条目按 Ctrl+D。"
-                )
+                if not silent_persist:
+                    await self._local_note(
+                        f"└ {choice.provider_name} 跟随 {FOLLOWED[configured.follow]}，模型覆盖 {choice.override} 仅在本次会话生效，未写入默认配置；如需将该提供商设为默认，请对其主条目按 Ctrl+D。"
+                    )
                 return
+            path = Path(source)
             ok, message = await asyncio.to_thread(
-                set_default_model, Path(source), choice.provider_name, choice.override
+                set_default_model, path, choice.provider_name, choice.override, home=user_home
             )
             if ok:
                 try:
 
                     def _reload_and_protect() -> Settings:
-                        loaded = load_settings(source)
+                        loaded = load_settings(path, home=user_home)
                         protect_providers(loaded.providers)
                         return loaded
 
@@ -339,6 +599,7 @@ class _ModelPickerMixin:
                     self.settings = replace(reloaded, providers=merged_providers)
                     self._configured_providers = reloaded.providers
                     self.conversation.provider_configs = merged_providers
+                    self._record_disk_snapshot(path, reloaded)
                     installed = getattr(self, "_installed_provider_config", None) or self.conversation.provider_config
                     reloaded_active = next((item for item in merged_providers if item.name == self.provider_name), None)
                     if (
@@ -350,7 +611,8 @@ class _ModelPickerMixin:
                         await self._switch_model(reloaded_active, force=True)
                 except Exception:
                     pass
-            await self._local_note(("└ " if ok else "! ") + message)
+            if not silent_persist or not ok:
+                await self._local_note(("└ " if ok else "! ") + message)
 
     def action_open_models(self) -> None:
         """Alt+M shortcut to open the unified searchable model picker."""
@@ -393,11 +655,8 @@ class _ModelPickerMixin:
         self._model_picker_choices = self._build_model_choices()
         query = self.query_one("#model-filter", Input).value
         self._render_model_picker(query)
-        self._hint(
-            f"已收藏 ★ {choice.provider_name}/{choice.model}"
-            if added
-            else f"已取消收藏 {choice.provider_name}/{choice.model}"
-        )
+        disp = provider_display_name(choice.provider_name)
+        self._hint(f"已收藏 ★ {disp}/{choice.model}" if added else f"已取消收藏 {disp}/{choice.model}")
 
     def action_model_open_connect(self) -> None:
         """Ctrl+N inside the model picker: jump straight to /connect wizard."""
@@ -405,3 +664,86 @@ class _ModelPickerMixin:
             return
         self._close_model_panel()
         self.open_connect()
+
+    def action_model_refresh_live(self) -> None:
+        """Ctrl+R inside the model picker: force-refresh live `/models` lists from configured endpoints."""
+        if not getattr(self, "_model_picker_active", False):
+            return
+        self._hint("正在从服务端拉取实时模型列表…")
+        self.run_worker(
+            self._refresh_picker_live_models_async(force=True),
+            group="model-live-refresh",
+            exclusive=True,
+        )
+
+    def _rerender_open_model_picker_in_place(self) -> None:
+        if not getattr(self, "_model_picker_active", False):
+            return
+        current = self._current_picker_choice()
+        preserve = (current.provider_name, current.model) if current is not None else None
+        self._model_picker_choices = self._build_model_choices()
+        query = self.query_one("#model-filter", Input).value if self.query("#model-filter") else ""
+        self._render_model_picker(query, preserve_target=preserve)
+
+    async def _refresh_picker_live_models_async(self, *, force: bool = False) -> None:
+        providers: tuple[ProviderConfig, ...] = self._configured_providers or (
+            self.settings.providers if self.settings is not None else ()
+        )
+        if not providers:
+            return
+        user_home = self._picker_home()
+        cache_store = LiveModelCacheStore(user_home)
+        targets = [
+            item
+            for item in providers
+            if not item.follow and (force or not cache_store.is_fresh(item.name, item.protocol, item.base_url))
+        ]
+        if not targets:
+            if force:
+                self._hint("当前提供方的模型列表由跟随设置管理")
+            return
+        transport = getattr(self, "_live_probe_transport", None)
+        vault = getattr(self, "_connect_vault", None)
+        results = await asyncio.gather(
+            *(
+                probe_configured_provider_models(
+                    item,
+                    home=user_home,
+                    vault=vault,
+                    transport=transport,
+                    timeout=5.0,
+                )
+                for item in targets
+            ),
+            return_exceptions=True,
+        )
+        if self._closing:
+            return
+        refreshed_count = sum(1 for r in results if not isinstance(r, BaseException) and r.ok and r.models)
+        if refreshed_count:
+            self._rerender_open_model_picker_in_place()
+            if force:
+                self._hint(f"已刷新 {refreshed_count} 个提供方的实时模型列表")
+        elif force:
+            first_err = next(
+                (r.error for r in results if not isinstance(r, BaseException) and r.error),
+                "服务商未返回实时模型列表",
+            )
+            self._hint(f"未能拉取实时模型列表：{first_err}")
+
+    async def _reset_session_unconfigured(self, config_path: Path) -> None:
+        """Clear terminal session providers cleanly when all providers are removed from config."""
+        self._configured_providers = ()
+        self.settings = Settings((), None, source=config_path)
+        self.conversation.provider_configs = ()
+        self._installed_provider_config = None
+        self.provider_name = "未配置"
+        self.model = ""
+        self._settings_stamp = None
+        with suppress(Exception):
+            await self.conversation.set_provider(_UnconfiguredProvider(), None, None)
+        self.conversation.provider_info = None
+        self._refresh_context()
+        await self._refresh_banner_display()
+        self._status("")
+        await self._local_note("└ 已移除全部模型提供方（请输入 /connect 重新配置）。")

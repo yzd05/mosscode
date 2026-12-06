@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from ..credentials import redact
 from .config import TEMPLATE, Action
 
-STREAM_HALF = 16 * 1024  # Head and tail of stdout and stderr: 32 KB each.
+STREAM_HALF = 16 * 1024
 BODY_LIMIT = 64 * 1024
 DETAIL_LIMIT = 500
 FEEDBACK_LIMIT = 8000
@@ -21,12 +21,12 @@ REJECT_LIMIT = 2000
 
 @dataclass(frozen=True)
 class ActionResult:
-    outcome: str  # ok, failed, rejected, timeout, skipped
-    detail: str = ""  # Failure reason or the end of the output, for the log and the notice.
-    output: str = ""  # Text for the model: a prompt message or command feedback.
+    outcome: str
+    detail: str = ""
+    output: str = ""
     exit_code: int | None = None
     status: int | None = None
-    reason: str = ""  # Dynamic rejection (exit code 2).
+    reason: str = ""
 
 
 def short(text: str, limit: int = DETAIL_LIMIT) -> str:
@@ -99,7 +99,6 @@ async def run_command(
         return ActionResult("failed", str(exc))
     except OSError as exc:
         return ActionResult("failed", f"无法启动命令：{exc.strerror or type(exc).__name__}")
-    # Hook output can reach the model as feedback or a rejection reason.
     code, stdout, stderr = details["exit_code"], redact(details["stdout"]), redact(details["stderr"])
     if code == 0:
         output = stdout.strip()[:FEEDBACK_LIMIT] if action.feedback else ""

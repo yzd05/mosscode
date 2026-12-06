@@ -37,7 +37,6 @@ from .appearance import (
     moss_themes,
     startup_banner,
 )
-from .builtin_commands import TRUST_OPTIONS
 from .choice_list import KeyboardOptions
 from .clipboard import pasted_image_paths
 from .config import ProviderConfig, Settings
@@ -83,7 +82,6 @@ class TerminalApp(App[Result]):
     ESCAPE_TO_MINIMIZE = False
 
     def __init__(self) -> None:
-        # Preserve terminal-default colors instead of converting them to RGB.
         super().__init__(ansi_color=True)
 
     def get_driver_class(self):
@@ -106,18 +104,12 @@ CHOICE_LABELS = {
     "deny": "拒绝 · 让模型调整策略",
     "execute": "批准计划并执行 · 恢复为进入计划前的权限",
     "accept_edits": "批准并自动接受编辑 · 切换为接受编辑档位",
-    "merge": "合并 · 把成员的提交合并到当前分支",
 }
-
-
-DECLINED_HINT = "└ 没有合并。想说明原因或改动要求，直接在输入框告诉 Lead。"
 
 
 def choice_label(request: ApprovalRequest, choice: str) -> str:
     if request.operation.tool == "exit_plan_mode" and choice == "deny":
         return "继续规划 · 拒绝并让模型修改计划"
-    if request.operation.tool == "team_merge" and choice == "deny":
-        return "不合并 · Lead 会停下来问你"
     if request.operation.unsandboxed and choice == "once":
         return "本次在沙箱外运行 · 以你的完整权限执行这一条"
     if request.operation.unsandboxed and choice == "session":
@@ -127,7 +119,7 @@ def choice_label(request: ApprovalRequest, choice: str) -> str:
     if request.operation.unsandboxed and choice == "deny":
         return "拒绝 · 命令留在沙箱中，让模型调整策略"
     if request.operation.risk and choice == "once":
-        return "本次允许 · 高风险命令每次都需确认"
+        return "本次允许 · 仅执行当前命令"
     if choice == "prefix":
         return f"永久允许以 {request.operation.prefix} 开头的命令 · 保存到本项目本地配置"
     if choice == "accept_edits" and request.operation.tool in EDIT_TOOLS:
@@ -185,7 +177,6 @@ def preview_text(preview: str) -> Text:
     return text
 
 
-# The status badge and the prompt's rules share a color per mode; the default mode has none.
 MODE_COLORS = {"acceptEdits": TOOL_SUCCESS_COLOR, "plan": OPERATION_COLOR, "bypassPermissions": ERROR_COLOR}
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -200,15 +191,14 @@ def activity_line(note: str, now: float) -> Text:
     return text
 
 
-# A tool row's mark: the same mark stands for the call in the activity line's recent results.
 TOOL_MARKS = {
     "running": ("●", OPERATION_COLOR),
     "success": ("✓", TOOL_SUCCESS_COLOR),
     "error": ("×", ERROR_COLOR),
     "stopped": ("!", OPERATION_COLOR),
 }
-RECENT_TOOLS = 5  # Tool calls whose outcome stays on the activity line.
-STAGE_ROOM = 16  # Narrower than this beside the recent results, the stage keeps the line to itself.
+RECENT_TOOLS = 5
+STAGE_ROOM = 16
 
 
 def tool_state(result: ToolResult) -> str:
@@ -241,16 +231,15 @@ def activity_row(note: str, now: float, states: Iterable[str], width: int) -> Te
     return line
 
 
-# Shift+Tab order; bypassPermissions is entered only explicitly and leaves to default.
 MODE_CYCLE = {"default": "acceptEdits", "acceptEdits": "plan", "plan": "default", "bypassPermissions": "default"}
-DIFF_ROWS = 20  # Diff lines shown under an edit/write result.
+DIFF_ROWS = 20
 NEW_FILE_ROWS = 8
-DETAIL_ROWS = 200  # Expanded thinking, tool output and diff line cap when Ctrl+O detail view is active.
+DETAIL_ROWS = 200
 
 
 def diff_rows(diff: str, limit: int = DIFF_ROWS) -> Text:
     """Unified diff as numbered, colored rows; hunks are separated by ⋯."""
-    rows: list[tuple[str, str, str | None]] = []  # Line number, the marked line, its color.
+    rows: list[tuple[str, str, str | None]] = []
     old = new = 0
     notes = []
     for line in diff.splitlines():
@@ -275,7 +264,7 @@ def diff_rows(diff: str, limit: int = DIFF_ROWS) -> Text:
             rows.append((f"{new:>5}", f"   {line[1:]}", None))
             old, new = old + 1, new + 1
         elif line.strip():
-            notes.append(line)  # e.g. the generator's own truncation note
+            notes.append(line)
     text = Text()
     width = 300 if limit > DIFF_ROWS else 160
     for number, row, style in rows[:limit]:
@@ -291,7 +280,7 @@ def diff_rows(diff: str, limit: int = DIFF_ROWS) -> Text:
 @dataclass(frozen=True)
 class Attachment:
     image: ProcessedImage
-    source: str  # "剪贴板" or the file name
+    source: str
 
     @property
     def label(self) -> str:
@@ -340,12 +329,8 @@ class PromptArea(TextArea):
         self.input_history: list[str] = []
         self._history_index: int | None = None
         self._draft = ""
-        # Set by the app: removes and returns the running task's queued messages.
         self.take_queued: Callable[[], tuple[str, ...]] | None = None
-        # Every image attached in this process, by placeholder. Kept after sending so numbers never repeat
-        # and a recalled history entry or queued message still has its images.
         self.attachments: dict[str, Attachment] = {}
-        # Set by the app: relative pasted paths resolve against the workspace.
         self.root: Callable[[], Path] = Path.cwd
 
     @property
@@ -373,7 +358,6 @@ class PromptArea(TextArea):
             self.post_message(self.Submitted(self, self.text))
             return
         if event.key == "alt+v" and not self.read_only:
-            # Windows Terminal keeps Ctrl+V for its own paste, which carries text only.
             event.stop()
             event.prevent_default()
             self.post_message(self.ImagePaste(self))
@@ -381,7 +365,6 @@ class PromptArea(TextArea):
         await super()._on_key(event)
 
     async def _on_paste(self, event: events.Paste) -> None:
-        # Overrides TextArea._on_paste only when handled; otherwise Textual still runs the base handler.
         if self.read_only:
             return
         files = await asyncio.to_thread(pasted_image_paths, event.text, self.root())
@@ -457,7 +440,6 @@ class PromptArea(TextArea):
         if not select and on_top and self.take_queued is not None:
             queued = self.take_queued()
             if queued:
-                # Queued messages come back for editing first; the running task continues.
                 self.restore_queued(queued)
                 return
         if not select and self.input_history and on_top:
@@ -488,7 +470,6 @@ class PromptArea(TextArea):
         if index < 0:
             return
         if index >= len(self.input_history):
-            # Past the newest entry: back to the unsent draft.
             self._history_index = None
             self.value = self._draft
             return
@@ -517,19 +498,20 @@ class CompactRow(Static):
         super().__init__(classes="local-note")
         self.label = "正在压缩上下文" if manual else "上下文接近上限，正在压缩"
         self.started = _monotonic()
-        self.transcript: Text | None = None  # Set once finished; scrollback waits until then.
+        self.transcript: Text | None = None
         self.tick()
 
     def tick(self) -> None:
         if self.transcript is None:
-            self.update(Text(f"✻ {self.label} · {_monotonic() - self.started:.1f}s", style=OPERATION_COLOR))
+            now = _monotonic()
+            self.update(activity_line(f"{self.label} · {now - self.started:.1f}s · Esc 取消", now))
 
     def finish(self, text: str, style: str | None = None) -> None:
         self.transcript = Text(text, style=style or "")
         self.update(self.transcript)
 
 
-SHELL_HEAD, SHELL_TAIL = 10, 20  # Output lines shown under a ! command; the context keeps more.
+SHELL_HEAD, SHELL_TAIL = 10, 20
 
 
 def shell_heading(command: str, keep: bool = True) -> Text:
@@ -555,13 +537,17 @@ class ShellRow(Static):
         self.heading = shell_heading(command, keep)
         self.keep = keep
         self.started = _monotonic()
-        self.transcript: Text | None = None  # Set once finished; scrollback waits until then.
+        self.transcript: Text | None = None
         self.tick()
 
     def tick(self) -> None:
         if self.transcript is None:
-            elapsed = _monotonic() - self.started
-            self.update(self.heading + Text(f"\n  └ 执行中 · {elapsed:.1f}s · Esc 取消", style=OPERATION_COLOR))
+            now = _monotonic()
+            elapsed = now - self.started
+            text = self.heading.copy()
+            text.append("\n  └ ", style=MUTED_COLOR)
+            text.append_text(activity_line(f"执行中 · {elapsed:.1f}s · Esc 取消", now))
+            self.update(text)
 
     def finish(self, run: CommandRun) -> None:
         text = self.heading.copy()
@@ -671,26 +657,12 @@ class ProviderSelectApp(TerminalApp[ProviderConfig]):
         self.exit(self.settings.providers[event.option_index])
 
 
-class PluginTrustApp(TerminalApp[bool]):
-    """Asked before a session loads project plugins; their contents are printed above it, where they can be
-    scrolled. True trusts them; Esc and 本次不启用 return False or None."""
+class _TrustApp(TerminalApp[bool]):
+    """Inline confirmation prompt for project-scoped configuration and MCP files."""
 
     TITLE = "MossCode"
-    SUB_TITLE = "确认项目插件"
     CSS = ProviderSelectApp.CSS
     BINDINGS = ProviderSelectApp.BINDINGS
-
-    def __init__(self, names: list[str]) -> None:
-        super().__init__()
-        self.names = names
-
-    def compose(self) -> ComposeResult:
-        yield Static(
-            f"信任并启用项目插件 {'、'.join(self.names)}？↑ / ↓ 选择，Enter 确认；Esc 本次不启用。",
-            id="selection-help",
-            markup=False,
-        )
-        yield KeyboardOptions(*(Text(option) for option in TRUST_OPTIONS), id="selection")
 
     def on_mount(self) -> None:
         super().on_mount()
@@ -700,7 +672,7 @@ class PluginTrustApp(TerminalApp[bool]):
         self.exit(event.option_index == 0)
 
 
-class ConfigTrustApp(PluginTrustApp):
+class ConfigTrustApp(_TrustApp):
     """Asked before a session uses a project's configuration; what it names is printed above. True trusts it;
     Esc and 本次不使用 return False or None."""
 
@@ -708,8 +680,8 @@ class ConfigTrustApp(PluginTrustApp):
     OPTIONS = ("信任并使用", "本次不使用")
 
     def __init__(self, otherwise: str) -> None:
-        super().__init__([])
-        self.otherwise = otherwise  # What declining leads to.
+        super().__init__()
+        self.otherwise = otherwise
 
     def compose(self) -> ComposeResult:
         yield Static(
@@ -720,12 +692,16 @@ class ConfigTrustApp(PluginTrustApp):
         yield KeyboardOptions(*(Text(option) for option in self.OPTIONS), id="selection")
 
 
-class MCPTrustApp(PluginTrustApp):
+class MCPTrustApp(_TrustApp):
     """Asked before a session starts the MCP servers a project's files declare; what each runs is printed above.
     True trusts them; Esc and 本次不启动 return False or None."""
 
     SUB_TITLE = "确认项目 MCP 服务器"
     OPTIONS = ("信任并启动", "本次不启动")
+
+    def __init__(self, names: list[str]) -> None:
+        super().__init__()
+        self.names = names
 
     def compose(self) -> ComposeResult:
         yield Static(
@@ -736,8 +712,42 @@ class MCPTrustApp(PluginTrustApp):
         yield KeyboardOptions(*(Text(option) for option in self.OPTIONS), id="selection")
 
 
+_THINKING_INLINE_RE = re.compile(r"(\*\*([^\n*](?:[^\n]*?[^\n*])?)\*\*|`([^`\n]+)`)")
+_THINKING_HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$")
+
+
 def _capped_thinking(thinking: str, limit: int = DETAIL_ROWS) -> str:
     return capped_lines(thinking, limit, "思考内容")
+
+
+def _render_thinking(raw: str) -> Text:
+    """Format model thinking summaries in muted style, rendering Markdown bold/code/headings cleanly."""
+    cleaned = re.sub(r"\n{3,}", "\n\n", raw.lstrip("\n"))
+    rendered = Text()
+    lines = cleaned.splitlines(keepends=True)
+    for line in lines:
+        newline = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if newline else line
+        heading = _THINKING_HEADING_RE.match(body)
+        if heading is not None:
+            rendered.append(heading.group(1), style=f"bold {MUTED_COLOR}")
+            if newline:
+                rendered.append(newline, style=MUTED_COLOR)
+            continue
+        pos = 0
+        for match in _THINKING_INLINE_RE.finditer(body):
+            if match.start() > pos:
+                rendered.append(body[pos : match.start()], style=MUTED_COLOR)
+            if match.group(2) is not None:
+                rendered.append(match.group(2), style=f"bold {MUTED_COLOR}")
+            elif match.group(3) is not None:
+                rendered.append(match.group(3), style=PARAMETER_COLOR)
+            pos = match.end()
+        if pos < len(body):
+            rendered.append(body[pos:], style=MUTED_COLOR)
+        if newline:
+            rendered.append(newline, style=MUTED_COLOR)
+    return rendered
 
 
 class ChatEntry(Vertical):
@@ -752,19 +762,23 @@ class ChatEntry(Vertical):
         super().__init__(classes="entry user-entry" if speaker == "You" else "entry assistant-entry")
         self.speaker = speaker
         self.body = text
-        self.notes = tuple(notes)  # Under a user message: its attached images.
+        self.notes = tuple(notes)
         self.thinking = ""
         self.show_details = show_details
         self.started = _monotonic()
         self.phase = "waiting"
+        self.parsing_tool = ""
+        self._leading_ws = ""
         self.thinking_started: float | None = None
         self.thinking_elapsed = 0.0
         self.completed_elapsed: float | None = None
         self.interruption_note = ""
         self.tool_request = False
         self._markdown: StreamingMarkdown | None = None
-        self._paint_at = 0.0  # perf_counter time before which the reply is not drawn again.
+        self._paint_at = 0.0
         self._paint_timer = None
+        if speaker != "You" and not text:
+            self.display = False
 
     def compose(self) -> ComposeResult:
         if self.speaker == "You":
@@ -778,17 +792,16 @@ class ChatEntry(Vertical):
             widget = Static("", classes=classes, markup=False)
             widget.display = False
             yield widget
-        with Horizontal(classes="message-row"):
+        with Horizontal(classes="message-row") as row:
+            row.display = bool(self.body)
             yield Static("●", classes="message-marker")
-            yield Static(self.body or "等待回复…", classes="response-content answer", markup=False)
+            yield Static(self.body, classes="response-content answer", markup=False)
         summary = Static("", classes="turn-summary", markup=False)
         summary.display = False
         yield summary
 
     def refresh_timer(self) -> None:
-        if self.thinking_started is not None:
-            elapsed = self.thinking_elapsed + _monotonic() - self.thinking_started
-            self.query_one(".thinking-label", Static).update(f"思考中 · {elapsed:.1f}s")
+        """Keep the hook for ticker calls; live thinking progress renders once in #activity."""
 
     def _sync_thinking_visibility(self) -> None:
         if self.speaker == "You" or self.phase == "thinking":
@@ -800,14 +813,15 @@ class ChatEntry(Vertical):
             if not label.display:
                 label.update(f"✻ 思考 {self.thinking_elapsed:.1f}s" if self.thinking_elapsed else "✻ 思考")
                 label.display = True
-            block.update(_capped_thinking(self.thinking))
+            block.update(_render_thinking(_capped_thinking(self.thinking)))
             block.display = True
             if self.phase == "tools" and not self.body:
                 self.display = True
         else:
             block.display = False
-            if self.phase == "tools" and not self.body and not self.thinking:
+            if self.phase == "tools" and not self.body and not self.thinking_elapsed:
                 self.display = False
+        self.set_class(label.display or block.display, "has-thinking")
 
     def set_details(self, show_details: bool) -> None:
         self.show_details = show_details
@@ -818,38 +832,66 @@ class ChatEntry(Vertical):
         if self.thinking_started is not None:
             self.thinking_elapsed += _monotonic() - self.thinking_started
             self.thinking_started = None
-            self.query_one(".thinking-label", Static).update(f"✻ 思考 {self.thinking_elapsed:.1f}s")
+            label = self.query_one(".thinking-label", Static)
+            label.update(f"✻ 思考 {self.thinking_elapsed:.1f}s")
+            label.display = True
+            self.display = True
         self._sync_thinking_visibility()
 
+    def begin_tool_parsing(self, tool_name: str = "") -> None:
+        """Transition into tool-argument streaming without showing a blank assistant bullet."""
+        self.phase = "parsing"
+        if tool_name:
+            self.parsing_tool = tool_name
+        self._finish_thinking()
+        has_body = bool(self.body.strip())
+        self.query_one(".message-row").display = has_body
+        self.display = has_body or bool(self.thinking_elapsed) or (self.show_details and bool(self.thinking.strip()))
+
     def append(self, event: Delta) -> None:
-        if not event.text:
-            return
         if event.kind == "thinking":
             self.phase = "thinking"
             if self.thinking_started is None:
                 self.thinking_started = _monotonic()
-            self.thinking += event.text
-            self.query_one(".thinking-label", Static).display = True
-            self.refresh_timer()
-            widget = self.query_one(".thinking", Static)
-            widget.display = True
-            widget.update(self.thinking)
-            self.query_one(".message-row").display = bool(self.body)
+            if event.text:
+                self.thinking += event.text
+            self.query_one(".thinking-label", Static).display = False
+            has_thinking = bool(self.thinking.strip())
+            if has_thinking:
+                widget = self.query_one(".thinking", Static)
+                widget.display = True
+                widget.update(_render_thinking(self.thinking))
+            self.set_class(has_thinking, "has-thinking")
+            has_body = bool(self.body.strip())
+            self.query_one(".message-row").display = has_body
+            self.display = has_thinking or has_body
+            return
+        if not event.text:
+            return
+        if not self.body:
+            if not event.text.strip():
+                self._leading_ws += event.text
+                return
+            chunk = (self._leading_ws + event.text).lstrip("\n")
+            self._leading_ws = ""
         else:
-            self.phase = "streaming"
-            self._finish_thinking()
-            self.body += event.text
-            if self._markdown is None:
-                self._markdown = StreamingMarkdown()
-            self._markdown.feed(event.text)
-            self.query_one(".message-row").display = True
-            self._paint_reply()
+            chunk = event.text
+        self.phase = "streaming"
+        self.parsing_tool = ""
+        self._finish_thinking()
+        self.body += chunk
+        if self._markdown is None:
+            self._markdown = StreamingMarkdown()
+        self._markdown.feed(chunk)
+        self.display = True
+        self.query_one(".message-row").display = True
+        self._paint_reply()
 
     def _paint_reply(self) -> None:
         """Draw the reply as it stands, but not faster than drawing it costs: a long block still being written,
         such as a code block of hundreds of lines, is rendered again for each redraw and would hold up the keys."""
         if self._paint_timer is not None:
-            return  # A redraw is already due; it will show the latest text.
+            return
         wait = self._paint_at - _perf_counter()
         if wait > 0:
             self._paint_timer = self.set_timer(wait, self._paint_now)
@@ -859,7 +901,7 @@ class ChatEntry(Vertical):
     def _paint_now(self) -> None:
         self._paint_timer = None
         if self._markdown is None or self.phase != "streaming":
-            return  # Finished, dropped or cut off meanwhile: that has already drawn the reply.
+            return
         self.query_one(".answer", Static).update(self._markdown)
         self._paint_at = _perf_counter() + min(0.25, 3 * self._markdown.tail_seconds)
 
@@ -879,12 +921,14 @@ class ChatEntry(Vertical):
     def discard(self) -> None:
         """The streamed reply was dropped and the request is sent again: start over."""
         self.thinking, self.body, self.thinking_started, self.thinking_elapsed = "", "", None, 0.0
+        self._leading_ws, self.parsing_tool = "", ""
         self.phase = "waiting"
         self._markdown = None
-        for selector in (".thinking-label", ".thinking"):
-            self.query_one(selector, Static).display = False
-        self._show_reply("等待回复…")
-        self.query_one(".message-row").display = True
+        self.remove_class("has-thinking")
+        for selector in (".thinking-label", ".thinking", ".message-row"):
+            self.query_one(selector).display = False
+        self._show_reply("")
+        self.display = False
 
     def _capture_message_thinking(self, message: Message) -> None:
         if not self.thinking:
@@ -893,10 +937,13 @@ class ChatEntry(Vertical):
     async def finish(self, message: Message, *, cut: bool = False) -> None:
         """cut: stopped at the output limit; the note after it says what happens next, not a done summary."""
         self._capture_message_thinking(message)
+        self._leading_ws = ""
+        self.parsing_tool = ""
         self.phase = "complete"
         self._finish_thinking()
         self.body = message.text
         self._show_reply(self._reply_markdown())
+        self.display = True
         self.query_one(".message-row").display = True
         if cut:
             return
@@ -907,18 +954,22 @@ class ChatEntry(Vertical):
 
     async def seal_tool_request(self, message: Message) -> None:
         self._capture_message_thinking(message)
+        self._leading_ws = ""
+        self.parsing_tool = ""
         self.phase = "tools"
         self.tool_request = True
-        self.body = message.text
+        self.body = message.text if message.text.strip() else ""
         self._finish_thinking()
         self.query_one(".message-row").display = bool(self.body)
-        if not self.body and not self.thinking:
-            self.display = False
+        has_thinking = bool(self.thinking_elapsed) or (self.show_details and bool(self.thinking.strip()))
+        self.display = bool(self.body) or has_thinking
         if self.body:
             self._show_reply(self._reply_markdown())
 
     def interrupted(self, note: str) -> None:
         self.interruption_note = note
+        self._leading_ws = ""
+        self.parsing_tool = ""
         self.display = True
         self.phase = "interrupted"
         self._finish_thinking()
@@ -933,22 +984,24 @@ class ChatEntry(Vertical):
     def transcript(self):
         if self.speaker == "You":
             return user_row(self.body, self.notes)
-        if not self.display:
+        expanded_thinking = self.show_details and bool(self.thinking.strip()) and not self.interruption_note
+        has_content = bool(self.body or self.interruption_note or self.thinking_elapsed or expanded_thinking)
+        if not self.display and not has_content:
+            return None
+        if self.tool_request and not has_content:
             return None
         parts = []
-        expanded_thinking = self.show_details and bool(self.thinking.strip()) and not self.interruption_note
         if self.thinking_elapsed or expanded_thinking:
             label = f"✻ 思考 {self.thinking_elapsed:.1f}s" if self.thinking_elapsed else "✻ 思考"
             parts.append(Text(label, style=MUTED_COLOR))
             if expanded_thinking:
-                parts.append(Padding(Text(_capped_thinking(self.thinking), style=MUTED_COLOR), (0, 0, 0, 2)))
+                parts.append(Padding(_render_thinking(_capped_thinking(self.thinking)), (0, 0, 0, 2)))
             if self.interruption_note or self.body or not self.tool_request:
-                parts.append(Text(""))  # As on screen: a blank line before the reply, none after a label left alone.
+                parts.append(Text(""))
         if self.interruption_note:
             body = TranscriptMarkdown(self.body) if self.body else None
             parts.append(message_row("●", self._interrupted_reply(body)))
         elif self.body or not self.tool_request:
-            # A response that only calls tools has no text to show, as on screen before it was committed.
             parts.append(message_row("●", TranscriptMarkdown(self.body or "（服务返回了空正文）")))
         if self.completed_elapsed is not None:
             parts.append(Text(f"\n✻ 完成 · {self.completed_elapsed:.1f}s", style=MUTED_COLOR))
@@ -984,26 +1037,40 @@ def agent_detail(args: dict, isolated: bool) -> str:
     return " ".join(" · ".join(map(str, parts)).splitlines())[:100]
 
 
+_TOOL_DISPLAY_NAMES: dict[str, str] = {
+    "read_file": "Read",
+    "write_file": "Write",
+    "edit_file": "Edit",
+    "memory": "Memory",
+    "glob": "Glob",
+    "grep": "Grep",
+    "repo_map": "RepoMap",
+    "exit_plan_mode": "Plan",
+    "todo_write": "Todo",
+    "ask_user": "Ask",
+    "agent": "Agent",
+    "task_output": "TaskOutput",
+    "task_stop": "TaskStop",
+}
+
+
+def tool_display_name(name: str, shell: str | None = None) -> str:
+    """Human-facing short tool label shared by tool rows and live parsing status."""
+    if name == "execute_command":
+        return shell_name(shell)
+    if name in _TOOL_DISPLAY_NAMES:
+        return _TOOL_DISPLAY_NAMES[name]
+    if name.startswith("mcp__"):
+        parts = name.split("__", 2)
+        if len(parts) == 3:
+            return f"MCP:{parts[1]}/{parts[2]}"
+    if name.startswith("skill__"):
+        return name.removeprefix("skill__")
+    return name
+
+
 def describe_call(call: ToolCall, shell: str | None = None) -> tuple[str, str, dict]:
     """(display name, main argument, parsed arguments) for one tool line."""
-    names = {
-        "read_file": "Read",
-        "write_file": "Write",
-        "edit_file": "Edit",
-        "memory": "Memory",
-        "execute_command": shell_name(shell),
-        "glob": "Glob",
-        "grep": "Grep",
-        "repo_map": "RepoMap",
-        "exit_plan_mode": "Plan",
-        "todo_write": "Todo",
-        "ask_user": "Ask",
-        "agent": "Agent",
-        "task_output": "TaskOutput",
-        "task_stop": "TaskStop",
-        "post_board": "PostBoard",
-        "read_board": "ReadBoard",
-    }
     arguments: dict = {}
     try:
         args = json.loads(call.arguments)
@@ -1027,18 +1094,6 @@ def describe_call(call: ToolCall, shell: str | None = None) -> tuple[str, str, d
             todos = todos if isinstance(todos, list) else []
             done = sum(isinstance(item, dict) and item.get("status") == "completed" for item in todos)
             detail = f"已完成 {done}/{len(todos)}" if todos else "清空清单"
-        elif call.name == "post_board":
-            summary = args.get("summary")
-            body = str(args.get("body", ""))
-            detail = summary or next((line.strip() for line in body.splitlines() if line.strip()), "")
-        elif call.name == "read_board":
-            seqs = args.get("seqs")
-            if isinstance(seqs, list) and seqs:
-                detail = " ".join(f"#{item}" for item in seqs[:8])
-            elif args.get("since") is not None:
-                detail = f"since #{args['since']}"
-            else:
-                detail = f"最近 {args.get('limit', 20)} 条"
         elif call.name == "repo_map":
             parts = [str(args.get("path") or ".")]
             query = str(args.get("query") or "").strip()
@@ -1069,10 +1124,13 @@ def describe_call(call: ToolCall, shell: str | None = None) -> tuple[str, str, d
     except (ValueError, AttributeError):
         detail = "参数无效"
     detail = " ".join(str(detail).splitlines())
-    return names.get(call.name, call.name), detail[:100], arguments
+    display_name = (
+        shell_name(shell) if call.name == "execute_command" else _TOOL_DISPLAY_NAMES.get(call.name, call.name)
+    )
+    return display_name, detail[:100], arguments
 
 
-TODO_PANEL_ROWS = 4  # Unfinished items shown under the heading; /todo lists all.
+TODO_PANEL_ROWS = 4
 
 
 def todo_panel(items) -> Text:
@@ -1118,7 +1176,7 @@ class QuestionOptions(KeyboardOptions):
 
 
 RESUMED_MESSAGES = 20
-DOUBLE_ESCAPE = 0.5  # Seconds between two Esc presses on an empty prompt that open /rewind.
+DOUBLE_ESCAPE = 0.5
 
 
 def image_lines(notes) -> Text:
@@ -1140,7 +1198,6 @@ def attached_line(entries) -> str:
 def resumed_rows(history, shell: str | None = None, limit: int = RESUMED_MESSAGES) -> list:
     """The latest messages in brief, for the scrollback after a resume."""
     shown = [m for m in history if m.role != "tool" and m.synthetic != REMINDER][-limit:]
-    # ask_user's answers are shown with its call, so a resumed session still tells what the user chose.
     answers = {
         r.call_id: r.details
         for m in history
@@ -1225,13 +1282,13 @@ class ToolEntry(Static):
         self.started = _monotonic()
         self.state = "running"
         self.elapsed: float | None = None
-        self.subagent = None  # The task of an agent row, once it starts.
+        self.subagent = None
         self.show_details = show_details
         self.result: ToolResult | None = None
         call = event.call
         self.operation = call.name
         self.operation_name, self.detail, self.arguments = describe_call(call, shell)
-        if self.operation == "agent":  # The task says whether it really got a worktree (plan mode skips it).
+        if self.operation == "agent":
             self.detail = agent_detail(self.arguments, False)
         self.label = f"● {self.operation_name}({self.detail})"
         self.transcript = self._heading("running") + Text("\n  └ 执行中…", style=OPERATION_COLOR)
@@ -1309,7 +1366,6 @@ class ToolEntry(Static):
             return text
         text = self._heading(state)
         text.append(f" {elapsed:.1f}s\n  └ ", style=MUTED_COLOR)
-        # What a successful call returned is a note on the process; a failure's detail is what to read.
         summary = MUTED_COLOR if state == "success" else None
         if self.operation in {"agent", "execute_command"} and result.details.get("background"):
             text.append(f"后台 · 任务 {result.details.get('task', '')}", style=PARAMETER_COLOR)
@@ -1318,7 +1374,7 @@ class ToolEntry(Static):
             return text
         if self.operation == "ask_user" and not result.is_error and result.details.get("answers") is not None:
             shown = answer_lines(result.details) or shown
-            summary = None  # The user's own answers.
+            summary = None
         if not detailed and self.operation == "agent" and len(lines) > 3 and lines[-1].startswith("（子 Agent"):
             shown = [*lines[:2], lines[-1]]
         if result.is_error:
@@ -1377,7 +1433,7 @@ def turn_details_block(entries: Iterable[ChatEntry | ToolEntry]) -> Group | None
         ):
             label = f"✻ 思考 {item.thinking_elapsed:.1f}s" if item.thinking_elapsed else "✻ 思考"
             parts.append(Text(label, style=MUTED_COLOR))
-            parts.append(Padding(Text(_capped_thinking(item.thinking), style=MUTED_COLOR), (0, 0, 0, 2)))
+            parts.append(Padding(_render_thinking(_capped_thinking(item.thinking)), (0, 0, 0, 2)))
         elif isinstance(item, ToolEntry) and item.result is not None:
             parts.append(item.render_result(item.result, detailed=True))
     if not parts:

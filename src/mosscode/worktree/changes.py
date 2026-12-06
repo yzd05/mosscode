@@ -16,7 +16,7 @@ class Changes:
     uncommitted: int = 0
     commits: int = 0
     files: tuple[str, ...] = ()
-    error: str = ""  # The check failed; uncommitted is then 1.
+    error: str = ""
 
     @property
     def any(self) -> bool:
@@ -43,10 +43,8 @@ def count_changes(path: Path, branch: str, skip=()) -> Changes:
         files = []
         for line in status.stdout.splitlines():
             name = line[3:].split(" -> ")[-1].strip().strip('"').rstrip("/")
-            # On Windows git walks into a junction, so the files under a link show up one by one.
             if name and not any(name == item or name.startswith(item + "/") for item in skip):
                 files.append(name)
-        # With --branches the exclude pattern is relative to refs/heads/.
         commits = git.run_git(
             ["rev-list", "--count", "HEAD", "--not", f"--exclude={branch}", "--branches", "--remotes"], path
         )

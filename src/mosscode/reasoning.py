@@ -23,7 +23,6 @@ LEVEL_LABELS = {
     "medium": "中",
     "high": "高",
 }
-# Older Claude models take a token budget instead of an effort; at most half of the output limit.
 BUDGETS = {"low": 2048, "medium": 8192, "high": 16384}
 MIN_BUDGET = 1024
 
@@ -60,9 +59,9 @@ class ReasoningConfig(Protocol):
 
 @dataclass(frozen=True)
 class ThinkingOptions:
-    options: dict[str, Any] = field(default_factory=dict)  # Merged into the request.
-    summary: str = ""  # What is sent, e.g. "adaptive，effort high".
-    note: str = ""  # A difference from what was asked, e.g. medium treated as high.
+    options: dict[str, Any] = field(default_factory=dict)
+    summary: str = ""
+    note: str = ""
 
 
 def _deepseek(config: ReasoningConfig) -> bool:
@@ -74,8 +73,6 @@ def _deepseek(config: ReasoningConfig) -> bool:
 
 
 def _check(config: ReasoningConfig) -> None:
-    if config.protocol in {"cli-claude", "cli-codex", "cli-gemini"}:
-        raise Unsupported("CLI 代理协议由本机官方 CLI 管理思考模式，不支持 /thinking 覆盖")
     if config.reasoning is False:
         raise Unsupported(f"提供商 {config.name} 配置了 reasoning: false")
     info = config.catalog
@@ -86,7 +83,6 @@ def _check(config: ReasoningConfig) -> None:
 def _effort_off(config: ReasoningConfig) -> tuple[str, str]:
     """The OpenAI effort for off, and a note when the model cannot turn thinking off completely."""
     info = config.catalog
-    # The catalog marks the models that take "none"; a file without the thinking fields says nothing.
     if info is None or info.reasoning is None or info.none_effort:
         return "none", ""
     if info.minimal_effort:
@@ -107,7 +103,7 @@ def thinking_options(config: ReasoningConfig, level: str) -> ThinkingOptions:
             return ThinkingOptions({"thinking": {"type": "disabled"}}, "thinking disabled")
         if info is not None and info.reasoning is not None:
             budget_model = info.provider == "anthropic" and not info.adaptive
-        else:  # Not known: a configuration that uses a budget says the model takes one.
+        else:
             budget_model = (config.thinking or {}).get("type") == "enabled"
         if budget_model:
             budget = min(BUDGETS[level], config.max_output_tokens // 2)

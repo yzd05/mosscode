@@ -24,9 +24,9 @@ def contrast(foreground: str, background: str) -> float:
     [
         ("\x1b]11;rgb:0c0c/0c0c/0c0c\x1b\\\x1b[?61;4c", "dark"),
         ("\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[?1;2c", "light"),
-        ("\x1b]11;rgb:fd/f6/e3\x1b\\", "light"),  # Two hex digits per channel, as some terminals answer.
+        ("\x1b]11;rgb:fd/f6/e3\x1b\\", "light"),
         ("\x1b]11;rgb:2/3/4\x1b\\", "dark"),
-        ("\x1b[?1;2c", None),  # Only the device attributes: the terminal ignored the background query.
+        ("\x1b[?1;2c", None),
         ("", None),
     ],
 )
@@ -52,16 +52,15 @@ def test_the_environment_wins_then_the_terminal_then_colorfgbg(monkeypatch):
     monkeypatch.setattr(terminal_theme, "ask_terminal", ask)
     monkeypatch.setenv("COLORFGBG", "15;0")
     monkeypatch.setenv(terminal_theme.ENVIRONMENT, "Dark")
-    assert terminal_theme.settle() == "dark" and not asked  # Set by hand: the terminal is not asked.
+    assert terminal_theme.settle() == "dark" and not asked
 
     monkeypatch.delenv(terminal_theme.ENVIRONMENT)
     assert terminal_theme.settle() == "light" and asked
-    # Decided once for this process and inherited by the ones it starts, such as team members' windows.
     assert os.environ[terminal_theme.ENVIRONMENT] == "light" and terminal_theme.is_light()
 
     monkeypatch.delenv(terminal_theme.ENVIRONMENT)
     monkeypatch.setattr(terminal_theme, "ask_terminal", lambda: None)
-    assert terminal_theme.settle() == "dark"  # COLORFGBG says white on black.
+    assert terminal_theme.settle() == "dark"
     monkeypatch.delenv(terminal_theme.ENVIRONMENT)
     monkeypatch.delenv("COLORFGBG")
     assert terminal_theme.settle() == "dark"
@@ -81,7 +80,6 @@ def test_the_interactive_interface_settles_the_theme_before_it_is_imported(monke
     launcher.main([])
     assert seen == ["light"]
 
-    # Without an interface nothing is drawn, so the terminal is not asked.
     monkeypatch.delenv(terminal_theme.ENVIRONMENT)
     monkeypatch.setattr(terminal_theme, "ask_terminal", lambda: pytest.fail("asked without an interface"))
     launcher.main(["-p", "任务"])
@@ -121,14 +119,11 @@ def test_every_accent_and_the_grey_stay_readable_on_their_background(theme):
     assert colors["BACKGROUND"] == background
     for name in PALETTE:
         assert contrast(colors[name], background) >= 4.5, name
-    # The comet's head is the strongest color and its tail fades into the background.
     assert contrast(colors["LOGO_HEAD"], background) > contrast(colors["LOGO_TAIL"], background)
-    assert colors["USER_MESSAGE_BACKGROUND"] == "#4a4a4a"  # The grey bar under user messages is the same on both.
+    assert colors["USER_MESSAGE_BACKGROUND"] == "#4a4a4a"
 
 
 def test_a_slow_link_gets_longer_to_answer(monkeypatch):
-    # The wait ends with the second reply; its limit only matters when a reply is slow, and a reply arriving after
-    # the interface has started would be read as typed keys.
     for name in ("SSH_CONNECTION", "SSH_TTY"):
         monkeypatch.delenv(name, raising=False)
     assert terminal_theme.wait_limit() == 1.0

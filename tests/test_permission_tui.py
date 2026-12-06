@@ -35,7 +35,6 @@ async def test_keyboard_approval_takes_the_prompts_place_and_once_scope(tmp_path
         options = app.query_one("#approval-options", OptionList)
         panel = app.query_one("#approval-panel")
         assert app.focused is options and not (tmp_path / "hello.txt").exists()
-        # The card stands where the prompt was: right below the running stage, between two rules.
         field = app.query_one("#prompt", PromptArea)
         field.value = "草稿"
         assert not app.query_one("#input-row").display
@@ -43,13 +42,11 @@ async def test_keyboard_approval_takes_the_prompts_place_and_once_scope(tmp_path
         shown = [strip.text.strip() for strip in app.screen._compositor.render_strips()]
         assert shown[panel.region.y].startswith("──") and shown[panel.region.bottom - 1].startswith("──")
         assert panel.region.bottom == app.query_one("#status").region.y
-        # The card takes only the rows it needs: the call it asks about stays in sight above it.
         assert any(row.startswith("● Write(hello.txt)") for row in shown[: panel.region.y])
         assert panel.region.height < app.size.height
         assert "hello.txt" in str(app.query_one("#approval-detail", Static).render())
         assert "Hello" in str(app.query_one("#approval-detail", Static).render())
         assert options.highlighted == 0
-        # Each choice is a name and, set apart from it, what it does; the pointer marks the highlighted one.
         prompts = [options.get_option_at_index(index).prompt.plain for index in range(options.option_count)]
         assert all("  " in prompt and " · " not in prompt.partition("  ")[0] for prompt in prompts[:-1])
         strips = app.screen._compositor.render_strips()
@@ -64,7 +61,6 @@ async def test_keyboard_approval_takes_the_prompts_place_and_once_scope(tmp_path
         await asyncio.wait_for(app._reply_task, 3)
         assert (tmp_path / "hello.txt").read_text() == "Hello"
         assert not policy.session and not policy.local_file.exists()
-        # The prompt is back with what was in it.
         assert not panel.display and app.query_one("#input-row").display
         assert app.focused is field and field.value == "草稿"
         assert not policy.pending

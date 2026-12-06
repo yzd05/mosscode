@@ -229,7 +229,6 @@ def test_model_prefs_store_favorites_and_mru_cap(tmp_path):
     assert len(recent) == MAX_RECENT_MODELS
     assert recent[0] == model_key("p", f"m-{MAX_RECENT_MODELS + 4}")
 
-    # Malformed or null fields degrade gracefully while preserving valid sibling fields.
     store.path.write_text(json.dumps({"favorites": None, "recent": [model_key("a", "b")]}), encoding="utf-8")
     loaded = store.load()
     assert loaded.favorites == () and loaded.recent == (model_key("a", "b"),)
@@ -281,7 +280,6 @@ def test_save_provider_entry_validates_before_keyring_and_deduplicates(tmp_path)
         def store(self, name: str, secret: str) -> None:
             stored[name] = secret
 
-    # Invalid config (non-loopback auth_type=none) must fail before consulting or writing keyring.
     with pytest.raises(ConfigError):
         save_provider_entry(
             tmp_path,
@@ -300,7 +298,6 @@ def test_save_provider_entry_validates_before_keyring_and_deduplicates(tmp_path)
     assert stored == {}
     assert not (tmp_path / ".mosscode" / "config.yaml").exists()
 
-    # Valid creation + comment-preserving append with name deduplication.
     path1, name1 = save_provider_entry(
         tmp_path,
         {"name": "ollama", "preset": "ollama", "model": "llama3.1"},
@@ -366,7 +363,6 @@ async def test_searchable_model_picker_filter_favorite_default_and_alt_m(isolate
 
     app._local_server_detector = no_local_servers
     async with app.run_test(size=(100, 32)) as pilot:
-        # Ctrl+D/F/N outside picker must not open picker, and Ctrl+D keeps normal forward-delete in #prompt.
         prompt = app.query_one("#prompt", PromptArea)
         prompt.value = "abcd"
         prompt.move_cursor((0, 1))
@@ -379,34 +375,29 @@ async def test_searchable_model_picker_filter_favorite_default_and_alt_m(isolate
         assert not app.query_one("#model-panel").display
         assert not app.query_one("#connect-panel").display
 
-        # Alt+M opens unified searchable picker.
         await pilot.press("alt+m")
         await pilot.pause()
         assert app.query_one("#model-panel").display
         filter_input = app.query_one("#model-filter", Input)
         assert filter_input.display and filter_input.has_focus
 
-        # Typing filters the option list in real time.
         filter_input.value = "beta"
         await pilot.pause()
         models = app.query_one("#models", OptionList)
         assert models.option_count == 1
 
-        # Ctrl+F pins beta as favorite (runs off the event loop in a worker).
         await pilot.press("ctrl+f")
         await app.workers.wait_for_complete()
         await pilot.pause()
         prefs = ModelPrefsStore(isolated_home).load()
         assert prefs.favorites == (model_key("beta", "model-beta"),)
 
-        # Clearing filter puts favorited beta at index 0; down/up moves highlight while filter stays focused.
         filter_input.value = ""
         await pilot.pause()
         assert models.option_count == 2
         assert app._model_picker_filtered[0].provider_name == "beta"
         assert filter_input.has_focus
 
-        # Highlight beta (index 0) and press Ctrl+D to switch and persist global default.
         models.highlighted = 0
         await pilot.press("ctrl+d")
         await pilot.pause()
@@ -416,7 +407,6 @@ async def test_searchable_model_picker_filter_favorite_default_and_alt_m(isolate
         assert load_settings(cfg, isolated_home).default_provider == "beta"
         assert "# Keep my comment" in cfg.read_text(encoding="utf-8")
 
-        # Ctrl+N from picker jumps straight into /connect.
         await pilot.press("alt+m")
         await pilot.pause()
         await pilot.press("ctrl+n")
@@ -476,29 +466,31 @@ async def test_connect_wizard_local_ollama_and_preset_hot_reload(isolated_home):
     app._provider_prober = fake_probe
 
     async with app.run_test(size=(100, 32)) as pilot:
-        # 1. Local Ollama keyless flow via /connect.
         await _send(app, pilot, "/connect")
         await pilot.pause()
         assert app.query_one("#connect-panel").display
         assert not app.query_one("#input-row").display
-        # Detected local Ollama is placed at index 0.
         assert app._connect_choices[0][0] == "local"
-        await app._handle_connect_option(0)  # Select detected Ollama -> model list.
+        await app._handle_connect_option(0)
         await pilot.pause()
         assert app._connect_step == "model"
         assert any(payload == "llama3.1:latest" for action, payload in app._connect_choices if action == "pick_model")
-        await app._handle_connect_option(0)  # Pick llama3.1:latest -> confirm.
+        await app._handle_connect_option(0)
         await pilot.pause()
         assert app._connect_step == "confirm"
-        await app._handle_connect_option(0)  # Save & switch + set default.
+        await app._handle_connect_option(0)
         await pilot.pause()
         assert not app.query_one("#connect-panel").display
         assert app.provider_name == "ollama"
         assert app.model == "llama3.1:latest"
         assert load_settings(cfg, isolated_home).default_provider == "ollama"
 
-        # 2. Preset flow with masked plaintext key + live probe + Esc back navigation.
         await _send(app, pilot, "/connect")
+        await pilot.pause()
+        prov_cat = next(
+            i for i, (act, val) in enumerate(app._connect_choices) if act == "category" and val == "provider"
+        )
+        await app._handle_connect_option(prov_cat)
         await pilot.pause()
         ds_idx = next(i for i, (act, val) in enumerate(app._connect_choices) if act == "preset" and val == "deepseek")
         await app._handle_connect_option(ds_idx)
@@ -510,7 +502,6 @@ async def test_connect_wizard_local_ollama_and_preset_hot_reload(isolated_home):
         assert app._connect_step == "secret"
         assert app.query_one("#connect-input", Input).password is True
 
-        # Pressing Esc goes back to credential step rather than closing immediately.
         await pilot.press("escape")
         await pilot.pause()
         assert app._connect_step == "credential"
@@ -521,9 +512,9 @@ async def test_connect_wizard_local_ollama_and_preset_hot_reload(isolated_home):
         await pilot.pause()
         assert app._connect_step == "model"
         assert "已连通" in str(app.query_one("#connect-status", Static).render())
-        await app._handle_connect_option(0)  # Pick deepseek-chat.
+        await app._handle_connect_option(0)
         await pilot.pause()
-        await app._handle_connect_option(1)  # Save & switch session only (keep default ollama).
+        await app._handle_connect_option(1)
         await pilot.pause()
         assert app.provider_name == "deepseek"
         assert app.model == "deepseek-chat"
@@ -551,7 +542,6 @@ async def test_probe_provider_enforces_https_for_credentials_and_blocks_redirect
 
     transport = httpx.MockTransport(handler)
 
-    # Remote cleartext HTTP with API key or secret header must be rejected before making any network request.
     res_http_key = await probe_provider(
         "openai-chat-completions", "http://api.example.com/v1", "secret-12345678", transport=transport
     )
@@ -567,14 +557,12 @@ async def test_probe_provider_enforces_https_for_credentials_and_blocks_redirect
     assert not res_http_hdr.ok and "HTTPS" in res_http_hdr.error
     assert called == []
 
-    # Loopback HTTP with credentials is explicitly exempted (e.g. local proxies / CC Switch).
     res_loopback_key = await probe_provider(
         "openai-chat-completions", "http://127.0.0.1:15721/v1", "local-relay-key", transport=transport
     )
     assert res_loopback_key.ok
     assert called == ["http://127.0.0.1:15721/v1/models"]
 
-    # Redirects are never followed (prevents cross-origin x-api-key leak and loopback SSRF).
     res_redir_anth = await probe_provider(
         "anthropic-messages", "https://redirect.example.com", "anth-key-12345678", transport=transport
     )
@@ -604,7 +592,6 @@ def test_keyring_collision_allocates_fresh_name_and_rolls_back_on_commit_failure
             stored.pop(name, None)
 
     vault = TrackedVault()
-    # Existing keyring entry "deepseek" from another config must not be overwritten.
     path, _ = save_provider_entry(
         tmp_path,
         {"name": "deepseek", "preset": "deepseek", "api_key_keyring": "deepseek"},
@@ -615,7 +602,6 @@ def test_keyring_collision_allocates_fresh_name_and_rolls_back_on_commit_failure
     assert stored["deepseek-2"] == "new-key-for-this-config"
     assert load_settings(path, tmp_path).providers[0].api_key_keyring == "deepseek-2"
 
-    # If os.replace fails after storing a new keyring entry, the newly written keyring entry is rolled back.
     monkeypatch.setattr("mosscode.model_discovery.os.replace", lambda *a, **kw: (_ for _ in ()).throw(OSError("boom")))
     with pytest.raises(OSError, match="boom"):
         save_provider_entry(
@@ -647,13 +633,12 @@ def test_setup_add_preserves_concurrent_default_update(tmp_path):
         encoding="utf-8",
     )
 
-    answers = iter(["1", "", "2", ""])
+    answers = iter(["1", "4", "", "2", ""])
     concurrent_done: list[bool] = []
 
     def read_with_concurrent_default(prompt: str) -> str:
         val = next(answers)
-        if not concurrent_done and val == "1":
-            # Simulate TUI Ctrl+D updating default_provider while `moss setup --add` waits for input.
+        if not concurrent_done and val == "2":
             ok, _ = set_default_model(cfg, "second", home=tmp_path)
             assert ok
             concurrent_done.append(True)
@@ -703,37 +688,41 @@ async def test_connect_wizard_project_config_isolation_back_reset_and_malformed_
         await _send(app, pilot, "/connect")
         await pilot.pause()
 
-        # 1. Malformed URL in custom flow shows validation error instead of raising ValueError.
+        relay_cat = next(i for i, (act, val) in enumerate(app._connect_choices) if act == "category" and val == "relay")
+        await app._handle_connect_option(relay_cat)
+        await pilot.pause()
         custom_idx = next(i for i, (act, _) in enumerate(app._connect_choices) if act == "custom")
         await app._handle_connect_option(custom_idx)
         await pilot.pause()
-        await app._handle_connect_option(2)  # Chat Completions -> base_url.
+        await app._handle_connect_option(2)
         await pilot.pause()
         await app._handle_connect_input("http://[")
         await pilot.pause()
         assert app._connect_step == "base_url"
         assert "有效地址" in str(app.query_one("#connect-status", Static).render())
 
-        # 2. Enter keyring credential for DeepSeek, go Back to source, pick local Ollama -> draft resets cleanly.
-        await pilot.press("escape", "escape")
+        await pilot.press("escape", "escape", "escape")
         await pilot.pause()
         assert app._connect_step == "source"
+        prov_cat = next(
+            i for i, (act, val) in enumerate(app._connect_choices) if act == "category" and val == "provider"
+        )
+        await app._handle_connect_option(prov_cat)
+        await pilot.pause()
         ds_idx = next(i for i, (act, val) in enumerate(app._connect_choices) if act == "preset" and val == "deepseek")
         await app._handle_connect_option(ds_idx)
         await pilot.pause()
-        # Enter secret on keyring/plain path then back out to source.
         plain_idx = next(i for i, (act, val) in enumerate(app._connect_choices) if act == "cred" and val == "plain")
         await app._handle_connect_option(plain_idx)
         await pilot.pause()
         app._connect_draft.pending_key = "abandoned-secret"
-        await pilot.press("escape", "escape")
+        await pilot.press("escape", "escape", "escape")
         await pilot.pause()
         assert app._connect_step == "source"
-        await app._handle_connect_option(0)  # Detected local Ollama.
+        await app._handle_connect_option(0)
         await pilot.pause()
         assert app._connect_draft.pending_key is None
 
-        # 3. Manual model -> confirm -> Back returns to custom_model preserving input.
         manual_idx = next(i for i, (act, _) in enumerate(app._connect_choices) if act == "manual_model")
         await app._handle_connect_option(manual_idx)
         await pilot.pause()
@@ -745,8 +734,6 @@ async def test_connect_wizard_project_config_isolation_back_reset_and_malformed_
         assert app._connect_step == "custom_model"
         assert app.query_one("#connect-input", Input).value == "my-local-model"
 
-        # 4. Saving from a project-config session writes to user ~/.mosscode/config.yaml, not project config,
-        # and keeps the project providers and project config source intact in the running session!
         await app._handle_connect_input("my-local-model")
         await pilot.pause()
         await app._handle_connect_option(0)
@@ -793,7 +780,6 @@ async def test_picker_session_override_target_and_failed_switch_does_not_persist
         provider_factory=factory,
     )
     async with app.run_test(size=(100, 32)) as pilot:
-        # Session override to uncatalogued model-b must appear as an explicit override row.
         await _send(app, pilot, "/model :model-b")
         await pilot.pause()
         assert app.model == "model-b"
@@ -810,7 +796,6 @@ async def test_picker_session_override_target_and_failed_switch_does_not_persist
         assert app.model == "model-b"
         assert load_settings(cfg, isolated_home).providers[0].model == "model-b"
 
-        # Pressing Ctrl+D on a provider whose factory raises ConfigError must NOT overwrite default_provider.
         await pilot.press("alt+m")
         await pilot.pause()
         broken_idx = next(i for i, c in enumerate(app._model_picker_filtered) if c.provider_name == "broken")
@@ -866,14 +851,12 @@ def test_setup_handles_mkdir_failure_and_rolls_back_keyring_even_when_unlink_fai
     from mosscode.setup import setup
     from test_cli_product import wizard
 
-    # 1. mkdir failure after confirmation returns "failed" instead of raising uncaught OSError.
-    w_dir, out_dir = wizard(["1", "", "2", ""], secret=lambda _: "dir-fail-key")
+    w_dir, out_dir = wizard(["1", "4", "", "2", ""], secret=lambda _: "dir-fail-key")
     monkeypatch.setattr(Path, "mkdir", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("denied")))
     assert setup(tmp_path / "blocked", w_dir) == "failed"
     assert any("无法创建配置目录" in str(line) for line in out_dir)
     monkeypatch.undo()
 
-    # 2. os.replace failure + unlink failure still rolls back the newly written keyring entry.
     stored: dict[str, str] = {}
 
     class RollbackVault:
@@ -892,7 +875,7 @@ def test_setup_handles_mkdir_failure_and_rolls_back_keyring_even_when_unlink_fai
         def delete(self, name: str) -> None:
             stored.pop(name, None)
 
-    w_rb, out_rb = wizard(["1", "", "1", ""], secret=lambda _: "rollback-secret", vault=RollbackVault())
+    w_rb, out_rb = wizard(["1", "4", "", "1", ""], secret=lambda _: "rollback-secret", vault=RollbackVault())
     monkeypatch.setattr("mosscode.setup.os.replace", lambda *a, **kw: (_ for _ in ()).throw(OSError("replace boom")))
     orig_unlink = Path.unlink
 
@@ -974,7 +957,6 @@ def test_credentialed_remote_http_rejected_at_config_load_and_client_constructio
     from mosscode.messages import ProviderError
     from mosscode.providers import AnthropicProvider, ChatCompletionsProvider
 
-    # 1. Config load rejects saved remote http:// providers that send credentials.
     remote_http = tmp_path / "remote-http.yaml"
     remote_http.write_text(
         yaml.safe_dump(
@@ -995,7 +977,6 @@ def test_credentialed_remote_http_rejected_at_config_load_and_client_constructio
     with pytest.raises(ConfigError, match="https://"):
         load_settings(remote_http, tmp_path)
 
-    # 2. Direct SDK client construction enforces the same defense-in-depth check.
     direct_chat = ProviderConfig(
         name="direct-chat",
         protocol="openai-chat-completions",
@@ -1016,7 +997,6 @@ def test_credentialed_remote_http_rejected_at_config_load_and_client_constructio
     with pytest.raises(ProviderError, match="https://"):
         AnthropicProvider(direct_anth)
 
-    # 3. Documented loopback exception allows local proxies over loopback HTTP with credentials.
     loopback_cfg = tmp_path / "loopback-http.yaml"
     loopback_cfg.write_text(
         yaml.safe_dump(
@@ -1043,7 +1023,6 @@ def test_lock_open_permission_error_handled_and_cleans_staged_temp(tmp_path, mon
 
     cfg, _ = save_provider_entry(tmp_path, {"name": "ollama", "preset": "ollama", "model": "llama3.1"})
 
-    # 1. set_default_model catches PermissionError on sibling lock open and returns (False, message).
     orig_acquire = FileLock.acquire
 
     def deny_config_lock(self, *args, **kwargs):
@@ -1056,7 +1035,6 @@ def test_lock_open_permission_error_handled_and_cleans_staged_temp(tmp_path, mon
     assert not ok and "无法打开配置锁文件" in msg
     monkeypatch.undo()
 
-    # 2. save_provider_entry cleans staged temp YAML when keyring lock raises PermissionError (new & append).
     def deny_keyring_lock(self, *args, **kwargs):
         if str(self.lock_file).endswith(".keyring.lock"):
             raise PermissionError("keyring lock denied")
@@ -1145,10 +1123,14 @@ async def test_connect_post_commit_reload_failure_retries_without_duplicate_appe
     async with app.run_test(size=(100, 32)) as pilot:
         await _send(app, pilot, "/connect")
         await pilot.pause()
+        prov_cat = next(
+            i for i, (act, val) in enumerate(app._connect_choices) if act == "category" and val == "provider"
+        )
+        await app._handle_connect_option(prov_cat)
+        await pilot.pause()
         ds_idx = next(i for i, (act, val) in enumerate(app._connect_choices) if act == "preset" and val == "deepseek")
         await app._handle_connect_option(ds_idx)
         await pilot.pause()
-        # Use keyring storage so duplicate allocation would be detectable.
         app._connect_draft.cred_method = "keyring"
         app._connect_draft.pending_key = "ds-secret-123456"
         app._connect_draft.model = "deepseek-chat"
@@ -1156,14 +1138,13 @@ async def test_connect_post_commit_reload_failure_retries_without_duplicate_appe
         app._render_connect_confirm()
 
         monkeypatch.setattr(tui_connect_mod, "load_settings", flaky_load)
-        await app._handle_connect_option(0)  # Save & switch -> commits, then load_settings raises once.
+        await app._handle_connect_option(0)
         await pilot.pause()
         assert app._connect_step == "reload_failed"
         assert app._connect_committed == (cfg, "deepseek")
         assert list(stored) == ["deepseek"]
 
-        # Retrying reloads and switches without appending deepseek-2 or allocating a second keyring entry.
-        await app._handle_connect_option(0)  # retry_reload
+        await app._handle_connect_option(0)
         await pilot.pause()
         assert not app.query_one("#connect-panel").display
         assert app.provider_name == "deepseek"
@@ -1173,7 +1154,6 @@ async def test_connect_post_commit_reload_failure_retries_without_duplicate_appe
 
 
 async def test_picker_follow_override_not_reported_saved_and_external_append_selectable(isolated_home):
-    # Prepare a fake Claude Code settings file for follow: claude-code.
     claude_dir = isolated_home / ".claude"
     claude_dir.mkdir(parents=True)
     (claude_dir / "settings.json").write_text(
@@ -1209,7 +1189,6 @@ async def test_picker_follow_override_not_reported_saved_and_external_append_sel
         provider_factory=lambda _cfg: FakeProvider(),
     )
     async with app.run_test(size=(100, 32)) as pilot:
-        # 1. Switch to follow provider with a session model override, then press Ctrl+D on that override row.
         assert await app.switch_model("cc", "override-m")
         await pilot.press("alt+m")
         await pilot.pause()
@@ -1221,10 +1200,8 @@ async def test_picker_follow_override_not_reported_saved_and_external_append_sel
         await pilot.press("ctrl+d")
         await app.workers.wait_for_complete()
         await pilot.pause()
-        # Default provider must NOT have been changed when rejecting follow override persistence.
         assert load_settings(cfg, isolated_home).default_provider == "alpha"
 
-        # 2. Another process appends provider `ext` before the user sets `alpha` as default via Ctrl+D.
         save_provider_entry(
             isolated_home,
             {
@@ -1244,7 +1221,6 @@ async def test_picker_follow_override_not_reported_saved_and_external_append_sel
         await pilot.press("ctrl+d")
         await app.workers.wait_for_complete()
         await pilot.pause()
-        # Newly appended `ext` must be present in settings.providers and immediately selectable.
         assert any(p.name == "ext" for p in app.settings.providers)
         assert await app.switch_model("ext")
         assert app.provider_name == "ext"
@@ -1332,7 +1308,6 @@ def test_sdk_env_base_url_enforces_https_and_allows_loopback(monkeypatch):
     with pytest.raises(ProviderError, match="https://"):
         ResponsesProvider(resp_cfg)
 
-    # Loopback env base URLs remain allowed by the documented loopback exemption.
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:15721")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:15721/v1")
     assert AnthropicProvider(anth_cfg).client is not None
@@ -1424,7 +1399,6 @@ async def test_reloaded_endpoint_change_rebuilds_active_client_and_hides_new_env
         provider_factory=factory,
     )
     async with app.run_test(size=(100, 32)) as pilot:
-        # Edit alpha's endpoint and env credential on disk while alpha is already active.
         monkeypatch.setenv("SERVICE_ACCESS", "opaque-non-heuristic-val")
         cfg.write_text(
             "default_provider: alpha\n"
@@ -1444,7 +1418,6 @@ async def test_reloaded_endpoint_change_rebuilds_active_client_and_hides_new_env
         assert len(built) == 1
         assert built[0].base_url == "https://new.example.com/v1"
         assert built[0].api_key_env == "SERVICE_ACCESS"
-        # Newly loaded api_key_env must be stripped from subprocess environments even with a non-heuristic name.
         env_out = child_environment({"SERVICE_ACCESS": "opaque-non-heuristic-val", "PATH": "/bin"})
         assert env_out is not None and "SERVICE_ACCESS" not in env_out
 
@@ -1482,14 +1455,13 @@ async def test_connect_wizard_preserves_same_named_project_provider_when_merging
     async with app.run_test(size=(100, 32)) as pilot:
         await _send(app, pilot, "/connect")
         await pilot.pause()
-        await app._handle_connect_option(0)  # Detected local Ollama -> model step.
+        await app._handle_connect_option(0)
         await pilot.pause()
-        await app._handle_connect_option(0)  # user-ollama-model -> confirm step.
+        await app._handle_connect_option(0)
         await pilot.pause()
-        await app._handle_connect_option(0)  # Save & switch.
+        await app._handle_connect_option(0)
         await pilot.pause()
 
-        # Project config stays untouched and its original `ollama` provider stays selectable.
         assert project_cfg.read_text(encoding="utf-8") == project_yaml
         user_cfg = isolated_home / ".mosscode" / "config.yaml"
         assert user_cfg.is_file()
@@ -1503,3 +1475,70 @@ async def test_connect_wizard_preserves_same_named_project_provider_when_merging
         assert await app.switch_model("ollama")
         assert app.provider_name == "ollama"
         assert app.model == "project-ollama-model"
+
+
+async def test_gemini_prefix_dedup_clean_labels_and_enter_default_persistence(isolated_home):
+    cfg = isolated_home / ".mosscode" / "config.yaml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        "default_provider: deepseek\n"
+        "providers:\n"
+        "  - name: openai\n"
+        "    preset: openai\n"
+        "    model: gpt-5.6\n"
+        "    api_key: test-oa-key\n"
+        "  - name: deepseek\n"
+        "    preset: deepseek\n"
+        "    model: deepseek-v4-pro\n"
+        "    api_key: test-ds-key\n"
+        "  - name: gemini\n"
+        "    preset: gemini\n"
+        "    model: models/gemini-4-neon\n"
+        "    api_key: test-gm-key\n",
+        encoding="utf-8",
+    )
+    (isolated_home / ".mosscode" / "model_prefs.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "favorites": [],
+                "recent": [
+                    json.dumps(["gemini", "models/gemini-4-neon"]),
+                    json.dumps(["gemini", "gemini-4-neon"]),
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    settings = load_settings(cfg, isolated_home)
+    assert next(p for p in settings.providers if p.name == "gemini").model == "gemini-4-neon"
+    prefs = ModelPrefsStore(isolated_home).load()
+    assert prefs.recent == (model_key("gemini", "gemini-4-neon"),)
+
+    app = MossCodeApp(
+        Conversation(FakeProvider()),
+        "deepseek",
+        settings=settings,
+        model="deepseek-v4-pro",
+        provider_factory=lambda _c: FakeProvider(),
+    )
+    app._user_home = isolated_home
+    app._prefs_store = lambda: ModelPrefsStore(isolated_home)  # type: ignore[method-assign]
+
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.press("alt+m")
+        await pilot.pause()
+        choices = app._model_picker_filtered
+        neon_rows = [c for c in choices if c.provider_name == "gemini" and "neon" in c.model]
+        assert len(neon_rows) == 1 and neon_rows[0].display_name == "Gemini/gemini-4-neon"
+        assert all("openai-chat-completions" not in c.detail for c in choices)
+
+        models = app.query_one("#models", OptionList)
+        models.highlighted = choices.index(neon_rows[0])
+        await pilot.press("enter")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.provider_name == "gemini" and app.model == "gemini-4-neon"
+        assert load_settings(cfg, isolated_home).default_provider == "gemini"

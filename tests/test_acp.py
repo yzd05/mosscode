@@ -134,7 +134,7 @@ def test_registry_manifest_and_monochrome_icon():
     assert manifest["icon"] == "icon.svg"
     assert manifest["distribution"]["uvx"]["args"] == ["acp"]
     assert manifest["version"] == version("mosscode")
-    assert manifest["distribution"]["uvx"]["package"] == f"mosscode=={manifest['version']}"
+    assert manifest["distribution"]["uvx"]["package"] == f"mosscode[acp]=={manifest['version']}"
 
     svg = icon_path.read_text(encoding="utf-8")
     assert 'viewBox="0 0 16 16"' in svg
@@ -148,7 +148,6 @@ def test_launcher_lists_acp_and_stays_lazy(capsys):
         launcher.main(["--help"])
     assert "acp" in capsys.readouterr().out
 
-    # Launching --version or -p must not import mosscode.acp or acp SDK.
     code = (
         "import sys\nfrom mosscode import launcher\n"
         "try:\n    launcher.main(['--version'])\nexcept SystemExit:\n    pass\n"
@@ -175,6 +174,11 @@ def test_launcher_lists_acp_and_stays_lazy(capsys):
     assert parsed.permission_mode == "acceptEdits"
     assert parsed.trust_project_config is True
     assert parsed.sandbox is False
+
+    missing_acp_code = "import sys\nsys.modules['acp'] = None\nfrom mosscode.acp.cli import main\nsys.exit(main([]))\n"
+    missing_res = subprocess.run([sys.executable, "-c", missing_acp_code], capture_output=True, text=True, timeout=60)
+    assert missing_res.returncode == 1
+    assert "mosscode[acp]" in missing_res.stderr
 
 
 def test_subprocess_stdio_cold_start_and_clean_jsonrpc(tmp_path):
@@ -215,7 +219,6 @@ def test_subprocess_stdio_cold_start_and_clean_jsonrpc(tmp_path):
             assert line.strip(), "missing JSON-RPC response line"
             msgs.append(json.loads(line))
         proc.stdin.close()
-        # Python 3.12 POSIX subprocess._communicate flushes self.stdin if non-None.
         proc.stdin = None
         _, stderr = proc.communicate(timeout=15)
         assert proc.returncode == 0, stderr
@@ -260,7 +263,6 @@ async def test_initialize_auth_required_and_authenticate(tmp_path):
         )
         assert [m.id for m in init_term.auth_methods] == ["moss-setup-terminal", "local-config"]
 
-        # Without any config file, session/new and session/list return -32000.
         with pytest.raises(RequestError) as exc_info:
             await conn.new_session(cwd=str(work), mcp_servers=[])
         assert exc_info.value.code == -32000
@@ -441,7 +443,6 @@ async def test_ask_user_and_cancel_during_blocked_permission(tmp_path):
     finally:
         await cleanup1()
 
-    # Now verify cancellation while blocked in session/request_permission.
     perm_entered = asyncio.Event()
 
     async def slow_perm(_sid, _tc, _opts):
@@ -505,7 +506,6 @@ async def test_session_load_replay_list_and_close(tmp_path):
     finally:
         await cleanup1()
 
-    # Load from a brand new agent instance.
     saw_history: list[str] = []
 
     async def script2(turn, messages, provider):
@@ -547,7 +547,6 @@ async def test_multi_cwd_isolation_and_security_trust_boundaries(tmp_path):
     (dir_b / "who.txt").write_text("from-B\n", encoding="utf-8")
     _write_user_config(home)
 
-    # Create untrusted project MCP and hooks in dir_a: neither should run automatically.
     (dir_a / ".mosscode").mkdir()
     (dir_a / ".mosscode" / "hooks.yaml").write_text(
         "hooks:\n  - id: bad\n    event: turn_start\n    action:\n      type: command\n      command: exit 1\n",
@@ -601,7 +600,6 @@ async def test_multi_cwd_isolation_and_security_trust_boundaries(tmp_path):
         assert text_a.count("项目 MCP 服务器 bad_srv 未经确认") == 1
         assert text_a.count("hooks.yaml 未经确认") == 1
 
-        # Passing ~/.ssh file URI via embedded context must be filtered and never leak to model.
         rc = await conn.prompt(
             session_id=sb.session_id,
             prompt=[
@@ -615,7 +613,6 @@ async def test_multi_cwd_isolation_and_security_trust_boundaries(tmp_path):
         assert "SECRET_KEY_MATERIAL" not in observed_contexts[-1]
         assert "受保护的凭据路径" in observed_contexts[-1]
 
-        # Test slash commands and client mcpServers conversion cleanly.
         assert agent.sessions[sa.session_id].conversation.hooks.hooks == ()
         help_res = await conn.prompt(session_id=sb.session_id, prompt=[TextContentBlock(text="/help")])
         assert help_res.stop_reason == "end_turn"
@@ -638,7 +635,6 @@ async def test_multi_cwd_isolation_and_security_trust_boundaries(tmp_path):
         assert clear_res.stop_reason == "end_turn"
         assert agent.sessions[sb.session_id].conversation.history == ()
 
-        # Client stdio mcpServers param works cleanly without failing session creation
         from mosscode.acp.session import convert_client_mcp_servers
 
         converted, notices = convert_client_mcp_servers(
@@ -678,7 +674,6 @@ async def test_config_options_switching_and_provider_error_codes(tmp_path):
         thought = await conn.set_config_option(config_id="thought_level", session_id=sess.session_id, value="low")
         assert next(o for o in thought.config_options if o.id == "thought_level").current_value == "low"
 
-        # /model <provider>/<model> overrides model and /model <provider> restores configured model; /rename updates title.
         overridden = await conn.prompt(
             session_id=sess.session_id, prompt=[TextContentBlock(text="/model p1/claude-sonnet-4-6")]
         )
@@ -736,7 +731,6 @@ async def test_wire_order_new_session_response_before_available_commands(tmp_pat
     try:
         await client_conn.initialize(protocol_version=1)
         created = await client_conn.new_session(cwd=str(work), mcp_servers=[])
-        # Wait until AvailableCommandsUpdate arrives on the client.
         for _ in range(20):
             if any(isinstance(u, AvailableCommandsUpdate) for _, u in client.updates):
                 break
@@ -786,7 +780,6 @@ async def test_fork_skill_review_and_context_attached_slash_commands(tmp_path):
         await conn.initialize(protocol_version=1)
         sess = await conn.new_session(cwd=str(work), mcp_servers=[])
 
-        # Local command with IDE-attached EmbeddedResourceContentBlock must NOT pollute parsed.argument.
         perm_res = await conn.prompt(
             session_id=sess.session_id,
             prompt=[
@@ -799,7 +792,6 @@ async def test_fork_skill_review_and_context_attached_slash_commands(tmp_path):
         assert perm_res.stop_reason == "end_turn"
         assert agent.sessions[sess.session_id].current_mode == "acceptEdits"
 
-        # /review (mode: fork skill) with attached context block succeeds end-to-end.
         rev_res = await conn.prompt(
             session_id=sess.session_id,
             prompt=[
@@ -818,7 +810,6 @@ async def test_fork_skill_review_and_context_attached_slash_commands(tmp_path):
         )
         assert "Reviewed turn" in chunks
 
-        # /plan with task + attached context block switches to plan mode and forwards context to model.
         plan_res = await conn.prompt(
             session_id=sess.session_id,
             prompt=[
@@ -859,7 +850,6 @@ async def test_bang_no_shell_escape_and_clear_keeps_session_id_on_reload(tmp_pat
         sess = await conn1.new_session(cwd=str(work), mcp_servers=[])
         orig_id = sess.session_id
 
-        # !cmd and !!cmd in default mode and plan mode must NEVER execute a local shell command.
         marker = work / "pwned.txt"
         await conn1.prompt(session_id=orig_id, prompt=[TextContentBlock(text=f"!echo pwn > {marker.name}")])
         assert not marker.exists()
@@ -870,7 +860,6 @@ async def test_bang_no_shell_escape_and_clear_keeps_session_id_on_reload(tmp_pat
         assert not marker.exists()
         assert received_user_messages[-1] == f"!!echo pwn2 > {marker.name}"
 
-        # /clear extra must fail argument validation without clearing history.
         client1.updates.clear()
         bad_clear = await conn1.prompt(session_id=orig_id, prompt=[TextContentBlock(text="/clear extra")])
         assert bad_clear.stop_reason == "end_turn"
@@ -878,7 +867,6 @@ async def test_bang_no_shell_escape_and_clear_keeps_session_id_on_reload(tmp_pat
         assert "不接受参数" in err_text
         assert len(agent1.sessions[orig_id].conversation.history) > 0
 
-        # Valid /clear keeps the same session_id and truncates the transcript so subsequent turns stay under orig_id.
         ok_clear = await conn1.prompt(session_id=orig_id, prompt=[TextContentBlock(text="/clear")])
         assert ok_clear.stop_reason == "end_turn"
         assert agent1.sessions[orig_id].conversation.session_id == orig_id
@@ -889,7 +877,6 @@ async def test_bang_no_shell_escape_and_clear_keeps_session_id_on_reload(tmp_pat
     finally:
         await cleanup1()
 
-    # Reloading orig_id on a fresh agent restores ONLY the post-/clear turn!
     agent2 = MossCodeAcpAgent(AcpLaunchOptions(home=home, provider_factory=lambda _c: ScriptedProvider(script)))
     client2 = RecordingClient()
     conn2, cleanup2 = await _connect_agent(agent2, client2)
@@ -923,7 +910,6 @@ async def test_resume_session_silent_restore_and_list_sessions_metadata(tmp_path
     finally:
         await cleanup1()
 
-    # Also create an untitled transcript (header only) to verify title -> None mapping.
     from mosscode.session import Session
 
     untitled_sess = Session.new(work.resolve(), home=home)
@@ -949,7 +935,6 @@ async def test_resume_session_silent_restore_and_list_sessions_metadata(tmp_path
         by_id = {s.session_id: s for s in listed.sessions}
         assert by_id[saved_id].title == "Initial topic"
         assert by_id[untitled_id].title is None
-        # updated_at must carry timezone offset and second precision.
         assert re.search(r"[+-]\d{2}:\d{2}$|Z$", by_id[saved_id].updated_at or "")
 
         client2.updates.clear()
@@ -957,7 +942,6 @@ async def test_resume_session_silent_restore_and_list_sessions_metadata(tmp_path
         assert resumed.modes.current_mode_id == "default"
         await asyncio.sleep(0.02)
 
-        # No historical UserMessageChunk or AgentMessageChunk should be emitted by session/resume.
         assert not any(isinstance(u, (UserMessageChunk, AgentMessageChunk)) for _, u in client2.updates)
         assert any(isinstance(u, AvailableCommandsUpdate) for _, u in client2.updates)
 
@@ -966,7 +950,6 @@ async def test_resume_session_silent_restore_and_list_sessions_metadata(tmp_path
     finally:
         await cleanup2()
 
-    # When persist_sessions is false, list_sessions returns [].
     home_nopersist = tmp_path / "home_nopersist"
     _write_user_config(home_nopersist, persist=False)
     agent3 = MossCodeAcpAgent(AcpLaunchOptions(home=home_nopersist))
@@ -995,18 +978,15 @@ async def test_uri_to_path_and_resource_security_hardening(tmp_path):
     outside_file = outside_dir / "ext.txt"
     outside_file.write_text("OUTSIDE_SECRET_CONTENT", encoding="utf-8")
 
-    # 1. Single-slash file:/... (JetBrains/JVM style) and uppercase FILE://...
     single_slash = "file:/" + outside_file.resolve().as_posix().lstrip("/")
     assert _uri_to_path(single_slash) == outside_file.resolve()
     upper_uri = "FILE://" + outside_file.resolve().as_uri()[len("file://") :]
     assert _uri_to_path(upper_uri) == outside_file.resolve()
 
-    # 2. %2520 must decode once to literal "%20", never double-unquote to space.
     pct_uri = inside_literal_pct.resolve().as_uri()
     assert "%2520" in pct_uri
     assert _uri_to_path(pct_uri) == inside_literal_pct.resolve()
 
-    # 3. Null byte (%00 or literal \0) and relative file: URIs fail closed (return None, no crash).
     assert _uri_to_path(pct_uri + "%00.txt") is None
     assert _uri_to_path("file:///bad\0path") is None
     assert _uri_to_path("file:relative/path.txt") is None
@@ -1015,7 +995,6 @@ async def test_uri_to_path_and_resource_security_hardening(tmp_path):
     else:
         assert _uri_to_path("file://remote-host/share/file.txt") is None
 
-    # 4. Create a link inside ~/.ssh pointing to outside_dir so resolved path is outside ~/.ssh!
     ssh_dir = home / ".ssh"
     ssh_dir.mkdir(parents=True, exist_ok=True)
     ssh_link_dir = ssh_dir / "linked_out"
@@ -1029,10 +1008,8 @@ async def test_uri_to_path_and_resource_security_hardening(tmp_path):
         else:
             raise
     symlinked_target = ssh_link_dir / "ext.txt"
-    # Lexical path is inside ~/.ssh while resolved() points to outside_dir/ext.txt!
     symlink_uri = "file:/" + symlinked_target.as_posix().lstrip("/")
 
-    # Valid tiny 1x1 PNG base64 for BlobResourceContents / ImageContentBlock URI checks.
     tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 
     captured_messages: list[tuple[Message, ...]] = []
@@ -1048,7 +1025,6 @@ async def test_uri_to_path_and_resource_security_hardening(tmp_path):
         await conn.initialize(protocol_version=1)
         sess = await conn.new_session(cwd=str(work), mcp_servers=[])
 
-        # Symlink inside ~/.ssh pointing outside ~/.ssh must still be refused!
         await conn.prompt(
             session_id=sess.session_id,
             prompt=[
@@ -1060,7 +1036,6 @@ async def test_uri_to_path_and_resource_security_hardening(tmp_path):
         assert "LEAKED_VIA_SYMLINK" not in joined_1
         assert "受保护的凭据路径" in joined_1
 
-        # Malformed file: URI with %00 must fail closed and NEVER inject res.text!
         await conn.prompt(
             session_id=sess.session_id,
             prompt=[
@@ -1074,7 +1049,6 @@ async def test_uri_to_path_and_resource_security_hardening(tmp_path):
         assert "LEAKED_VIA_NULL_URI" not in joined_2
         assert "不合法的 file URI" in joined_2
 
-        # Outside-workspace ResourceContentBlock must NOT emit @<abs_path> or auto-read outside_file!
         await conn.prompt(
             session_id=sess.session_id,
             prompt=[
@@ -1086,7 +1060,6 @@ async def test_uri_to_path_and_resource_security_hardening(tmp_path):
         assert "OUTSIDE_SECRET_CONTENT" not in joined_3
         assert "外部文件引用" in joined_3
 
-        # BlobResourceContents and ImageContentBlock with protected ~/.ssh file: URIs must be blocked!
         secret_img_uri = "file:/" + (ssh_dir / "secret.png").as_posix().lstrip("/")
         await conn.prompt(
             session_id=sess.session_id,
@@ -1148,7 +1121,6 @@ async def test_multi_session_sandbox_and_command_env_isolation(tmp_path):
         client=client,
         options=AcpLaunchOptions(home=home, settings=settings_a, provider_factory=lambda _c: make_provider("A")),
     )
-    # Creating Session B with sandbox=off and empty drop list must NOT overwrite Session A!
     sess_b = AcpSession.create(
         cwd=dir_b,
         client=client,
@@ -1162,7 +1134,6 @@ async def test_multi_session_sandbox_and_command_env_isolation(tmp_path):
 
         await sess_a.prompt([TextContentBlock(text="check A")])
         await sess_b.prompt([TextContentBlock(text="check B")])
-        # Run A again after B ran to prove B's prompt did not mutate A's state either.
         await sess_a.prompt([TextContentBlock(text="check A again")])
 
         assert observed["A"] == (True, False)
@@ -1210,12 +1181,10 @@ async def test_busy_error_code_in_progress_after_approval_and_thinking_validatio
         await conn.initialize(protocol_version=1)
         sess = await conn.new_session(cwd=str(work), mcp_servers=[])
 
-        # Unsupported thinking level on reasoning=false provider raises -32602 Invalid params.
         with pytest.raises(RequestError) as bad_think:
             await conn.set_config_option(config_id="thought_level", session_id=sess.session_id, value="high")
         assert bad_think.value.code == -32602
 
-        # Concurrent prompt / set_session_mode while busy raises -32001 (never -32600).
         running_prompt = asyncio.create_task(
             conn.prompt(session_id=sess.session_id, prompt=[TextContentBlock(text="write item")])
         )
@@ -1233,7 +1202,6 @@ async def test_busy_error_code_in_progress_after_approval_and_thinking_validatio
         res = await asyncio.wait_for(running_prompt, timeout=5)
         assert res.stop_reason == "end_turn"
 
-        # M4: after approval, ToolCallProgress(status="in_progress") is sent before status="completed".
         statuses = [
             u.status for _, u in client.updates if isinstance(u, ToolCallProgress) and u.tool_call_id == "call-w"
         ]
@@ -1251,7 +1219,6 @@ async def test_background_notifications_synthetic_fork_and_auth_cwd_isolation(tm
     work.mkdir()
     broken_proc_cwd.mkdir()
     (broken_proc_cwd / ".mosscode").mkdir()
-    # Untrusted / broken YAML in process Path.cwd() must not break authenticate() when user config is valid!
     (broken_proc_cwd / ".mosscode" / "config.yaml").write_text(":::invalid_yaml:::\n", encoding="utf-8")
 
     cfg_dir = home / ".mosscode"
@@ -1287,13 +1254,10 @@ async def test_background_notifications_synthetic_fork_and_auth_cwd_isolation(tm
         assert acp_session.conversation.goal_provider is not None
         assert "eval_p" in created_models
 
-        # Queue a background task notification while session is idle, then run /review (fork mode)!
         acp_session.conversation._agent.notifications.append("<task-notification>bg-task-ok</task-notification>")
         res = await conn.prompt(session_id=sess.session_id, prompt=[TextContentBlock(text="/review check changes")])
         assert res.stop_reason == "end_turn"
 
-        # Notification must be recorded in main history with synthetic=NOTIFICATION, never synthetic=None,
-        # and must not be lost despite /review running in fork mode.
         history = acp_session.conversation.history
         notif_msgs = [m for m in history if "bg-task-ok" in m.text]
         assert len(notif_msgs) == 1
@@ -1372,7 +1336,6 @@ def test_uri_paths_resolves_symlink_before_parent_traversal(tmp_path):
     lexical, resolved = pair
     assert lexical == (work / "notes.txt")
     if os.name == "nt":
-        # Windows collapses `..` lexically before following directory symlinks.
         assert resolved == (work / "notes.txt").resolve()
     else:
         assert resolved == target.resolve()
@@ -1422,100 +1385,11 @@ async def test_cancelled_acp_rename_does_not_overwrite_later_rename(tmp_path, mo
 
         t2 = asyncio.create_task(acp_commands.handle_local_command(acp_session, "rename", "second-title"))
         await asyncio.sleep(0.05)
-        assert not t2.done()  # Waits for the in-flight first write before appending.
+        assert not t2.done()
         release_first.set()
         res, _, _, _ = await t2
         assert res.stop_reason == "end_turn"
         assert read_title(acp_session.conversation.session.transcript_path) == "second-title"
     finally:
         release_first.set()
-        await cleanup()
-
-
-async def test_scheduled_loop_slash_prompt_forwards_mcp_images(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from mosscode.acp import commands as acp_commands
-    from mosscode.commands import Command
-    from mosscode.images import ImageRef
-
-    home = tmp_path / "home"
-    work = tmp_path / "work"
-    work.mkdir()
-    cfg_dir = home / ".mosscode"
-    cfg_dir.mkdir(parents=True)
-    cfg_dir.joinpath("config.yaml").write_text(
-        "default_provider: p1\nproviders:\n"
-        "  - name: p1\n    protocol: anthropic-messages\n    model: m1\n    api_key: sk-11111111\n",
-        encoding="utf-8",
-    )
-
-    recorded: list[tuple[str, str | None, dict | None]] = []
-
-    async def script(turn, messages, provider):
-        yield Delta("text", "ok")
-        yield Completed(Message("assistant", (ContentBlock("text", "ok"),)), "stop")
-
-    agent = MossCodeAcpAgent(AcpLaunchOptions(home=home, provider_factory=lambda _c: ScriptedProvider(script)))
-    client = RecordingClient()
-    conn, cleanup = await _connect_agent(agent, client)
-    try:
-        await conn.initialize(protocol_version=1)
-        sess = await conn.new_session(cwd=str(work), mcp_servers=[])
-        acp_session = agent.sessions[sess.session_id]
-
-        acp_session.commands.register(
-            Command(
-                name="mcp__vision__snap",
-                description="MCP image prompt",
-                usage="/mcp__vision__snap",
-                kind="prompt",
-                template="mcp prompt",
-                handler=lambda _ctx, _arg: None,
-            )
-        )
-        acp_session.commands.register(
-            Command(
-                name="plain_loop",
-                description="Text-only prompt",
-                usage="/plain_loop",
-                kind="prompt",
-                template="check status",
-            )
-        )
-
-        img = ImageRef(
-            name="snap.png",
-            media_type="image/png",
-            width=1,
-            height=1,
-            size=4,
-            alt="[图片 #1]",
-            data=b"\x89PNG",
-        )
-
-        async def fake_expand(_conversation, _cmd, _argument):
-            return "inspect [图片 #1]", "/mcp__vision__snap", {"[图片 #1]": img}
-
-        monkeypatch.setattr(acp_commands, "expand_mcp_prompt", fake_expand)
-
-        original_reply = acp_session.conversation.reply
-
-        def spy_reply(prompt, *, command=None, fork=None, synthetic=None, images=None):
-            recorded.append((prompt, command, dict(images) if images else None))
-            return original_reply(prompt, command=command, fork=fork, synthetic=synthetic, images=images)
-
-        monkeypatch.setattr(acp_session.conversation, "reply", spy_reply)
-
-        acp_session._due_loops.append(
-            (SimpleNamespace(id="l1", stopped=False, status="running"), "/mcp__vision__snap", 1)
-        )
-        acp_session._due_loops.append((SimpleNamespace(id="l2", stopped=False, status="running"), "/plain_loop", 1))
-        _, cancelled = await acp_session._drain_due_loops()
-        assert not cancelled
-        assert recorded == [
-            ("inspect [图片 #1]", "/mcp__vision__snap", {"[图片 #1]": img}),
-            ("check status", "/plain_loop", None),
-        ]
-    finally:
         await cleanup()

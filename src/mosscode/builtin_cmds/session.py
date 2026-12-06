@@ -169,7 +169,6 @@ async def _do_fork(ctx: CommandContext, argument: str) -> None:
     ctx.ui.resume(forked.id)
 
 
-# (label, restore code, rewind the conversation); a message with no file changes offers the conversation only.
 REWIND_ACTIONS = (("恢复代码和对话", True, True), ("只恢复对话", False, True), ("只恢复代码", True, False))
 REWIND_TALK = (("只恢复对话", False, True),)
 REWIND_LISTED = 10
@@ -220,7 +219,7 @@ async def _rewind(ctx: CommandContext, argument: str) -> None:
 
         async def act(choice: int) -> None:
             if choice >= len(actions):
-                return  # 取消
+                return
             _, code, talk = actions[choice]
             try:
                 rewound = await conversation.rewind(point.message.id, code=code, conversation=talk)
@@ -267,9 +266,6 @@ def session_report(conversation, sessions=()) -> str:
 async def _session(ctx: CommandContext, argument: str) -> None:
     sessions = await asyncio.to_thread(ctx.conversation.sessions)
     await ctx.ui.note(session_report(ctx.conversation, sessions))
-
-
-# Memory -----------------------------------------------------------------------------------
 
 
 def memory_report(conversation, name: str = "") -> str:

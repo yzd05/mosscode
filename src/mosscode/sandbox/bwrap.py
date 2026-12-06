@@ -7,16 +7,13 @@ loopback: with the proxy on, linux_exec.py bridges a loopback port to MossCode's
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 from pathlib import Path
 
 MISSING = "找不到 bubblewrap（bwrap）。请用系统的包管理器安装，例如 sudo apt install bubblewrap、sudo dnf install bubblewrap。"
-BRIDGE_PORT = 3128  # Inside the command's own network namespace, so it cannot clash with anything.
+BRIDGE_PORT = 3128
 _LAUNCHER_FILE = Path(__file__).with_name("linux_exec.py")
-# Read once at import: in an editable install this file sits in a writable root, and a command must not be able
-# to rewrite what the next command runs before its seccomp filter.
 _TEXT = _LAUNCHER_FILE.read_text(encoding="utf-8")
 LAUNCHER = f"SOURCE = {_TEXT!r}\n{_TEXT}"
 
@@ -67,7 +64,7 @@ def check(bwrap: str) -> str:
 
 def _namespaces() -> list[str]:
     return [
-        "--new-session",  # No TIOCSTI: a command cannot type into the terminal MossCode runs in.
+        "--new-session",
         "--die-with-parent",
         "--unshare-pid",
         "--unshare-ipc",
@@ -94,35 +91,60 @@ def command(
     """socket: MossCode's proxy for this command; without it the command has no network at all."""
     out = [bwrap, *_namespaces(), "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
     if temp is not None:
-        # Programs that ignore TMPDIR still get a private /tmp; first, so roots under /tmp are bound over it.
         out += ["--bind", str(temp), "/tmp"]
     for path in policy.writable:
         out += ["--bind", str(path), str(path)]
-    hidden = [p for p in policy.deny_read if p.is_dir()]
-    for path in policy.deny_read:
-        out += ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
-    # What a hidden folder holds that commands still need: the private temp under ~/.mosscode, Skill folders.
+
+    deny_set = set(policy.deny_read)
+    deny_dirs = [p for p in policy.deny_read if p.is_dir()]
+    top_hidden = [p for p in deny_dirs if not _under(p, deny_dirs)]
+    for path in top_hidden:
+        out += ["--tmpfs", str(path)]
+    re_exposed: list[Path] = []
     for path in policy.writable:
-        if _under(path, hidden):
+        if path not in deny_set and _under(path, top_hidden):
             out += ["--bind", str(path), str(path)]
+            re_exposed.append(path)
     for path in policy.readable:
-        if _under(path, hidden):
+        if path not in deny_set and _under(path, top_hidden):
             out += ["--ro-bind", str(path), str(path)]
-    # A mount point cannot be renamed or removed, so the folders between a writable root and a protected path
-    # become mount points too: otherwise `mv .git x` would carry the protected hooks off where they are writable.
+            re_exposed.append(path)
+
     anchors: dict[Path, None] = {}
-    existing = [p for p in policy.protected if os.path.lexists(p)]
+    existing = [
+        p
+        for p in policy.protected
+        if p.exists()
+        and p not in deny_set
+        and (not _under(p, top_hidden) or any(p.is_relative_to(rx) for rx in re_exposed))
+    ]
     for path in existing:
         root = next((r for r in policy.writable if path.is_relative_to(r)), None)
         if root is None:
             continue
         for parent in reversed(path.parents):
-            if parent.is_relative_to(root) and parent != root:
+            if parent.is_relative_to(root) and parent != root and parent not in deny_set:
                 anchors[parent] = None
     for path in anchors:
         out += ["--bind", str(path), str(path)]
     for path in existing:
         out += ["--ro-bind", str(path), str(path)]
+
+    for path in policy.deny_read:
+        if path in top_hidden and not any(path != rx and path.is_relative_to(rx) for rx in re_exposed):
+            continue
+        if _under(path, top_hidden) and not any(path != rx and path.is_relative_to(rx) for rx in re_exposed):
+            continue
+        if path.is_dir():
+            out += ["--tmpfs", str(path)]
+            for w in policy.writable:
+                if w not in deny_set and w != path and w.is_relative_to(path):
+                    out += ["--bind", str(w), str(w)]
+            for r in policy.readable:
+                if r not in deny_set and r != path and r.is_relative_to(path):
+                    out += ["--ro-bind", str(r), str(r)]
+        else:
+            out += ["--ro-bind", "/dev/null", str(path)]
     out += ["--chdir", str(cwd), "--", python, "-I", "-S", "-c", LAUNCHER]
     if socket is not None:
         return [*out, "bridge", socket, str(BRIDGE_PORT), "--", *argv]

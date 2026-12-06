@@ -82,11 +82,9 @@ def respond(request):
         print(json.dumps(response), flush=True)
 
 
-# A 3×2 red PNG.
 PICTURE = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP8zwAFTDAGAwATKQED8NgHhAAAAABJRU5ErkJggg=="
 
 
-# MCP stdio is UTF-8; Python otherwise uses the locale code page (GBK on Chinese Windows) for pipes.
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8")
 log.with_suffix(".pid").write_text(str(os.getpid()))

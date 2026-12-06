@@ -13,17 +13,15 @@ import os
 import shutil
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ..config import SandboxConfig
 
-# Inside every writable root: what MossCode or git would later act on, so a command must not write it.
 PROTECTED_NAMES = (".mosscode", ".claude", ".mcp.json")
 GIT_PROTECTED = ("hooks", "config")
-# Credentials in the home directory; read access is refused where a grant would otherwise reach them.
 HOME_SECRETS = (
     ".ssh",
     ".aws",
@@ -38,7 +36,7 @@ HOME_SECRETS = (
     ".cargo/credentials.toml",
     ".mosscode",
 )
-TOOL_DIRS = {"bin", "cmd", "scripts"}  # A PATH entry named so sits in a tool's own folder, which it needs.
+TOOL_DIRS = {"bin", "cmd", "scripts"}
 PROXY_NAMES = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY"}
 NETWORK_LABELS = {
     "proxy": "经 MossCode 的代理，新域名需要你确认",
@@ -47,14 +45,8 @@ NETWORK_LABELS = {
 }
 BACKEND_NAMES = {"bubblewrap": "bubblewrap", "seatbelt": "Seatbelt", "mxc": "MXC", "token": "受限令牌"}
 PLATFORM_BACKENDS = {"linux": ("bubblewrap",), "darwin": ("seatbelt",), "win32": ("mxc", "token")}
-# What a sandboxed command may read outside the project, as the model is told.
 READS_ALL = "项目外可以读取整个文件系统，凭据目录（~/.ssh 等）和 MossCode 的配置除外"
 READS = {"bubblewrap": READS_ALL, "seatbelt": READS_ALL, "token": "读取不受沙箱限制"}
-# Who can reach a server a sandboxed command starts, as the model is told; without it, models start a dev server in
-# the sandbox and then wait on it. bubblewrap gives each command its own network namespace with a loopback. MXC lets
-# a container connect only to its proxy port, not even to its own listener, and connections from the host into it time
-# out (a limitation MXC documents for its proxy mode; measured with and without the proxy). Seatbelt denies all
-# networking but the proxy port. The restricted token leaves the network alone.
 LOCAL_PORTS = {
     "bubblewrap": "沙箱中启动的服务器只有同一条命令能连接，其他命令（包括后台命令）和用户都连不上；"
     "需要从别处访问时，服务器和访问它的命令都以 outside_sandbox 运行",
@@ -72,14 +64,14 @@ class Policy:
     root: Path
     writable: tuple[Path, ...]
     readable: tuple[Path, ...]
-    protected: tuple[Path, ...]  # Inside writable roots; read-only when they exist, removed if a command creates them.
+    protected: tuple[Path, ...]
     deny_read: tuple[Path, ...]
     network: str = "none"
 
 
 @dataclass(frozen=True)
 class Status:
-    state: str  # "off", "full" (writes, reads and network enforced), "partial" (writes only) or "unavailable"
+    state: str
     backend: str = ""
     reason: str = ""
 
@@ -95,10 +87,11 @@ class Prepared:
     argv: list[str]
     env: dict[str, str]
     policy: Policy
-    watched: tuple[Path, ...] = ()  # Protected paths that did not exist before the command.
+    watched: tuple[Path, ...] = ()
     files: tuple[Path, ...] = ()
     notes: list[str] = field(default_factory=list)
-    ui_limits: bool = False  # The backend leaves desktop and clipboard to the Job, as for unsandboxed commands.
+    ui_limits: bool = False
+    dangling: tuple[tuple[Path, str], ...] = ()
 
     def finish(self) -> list[str]:
         for path in self.files:
@@ -111,6 +104,24 @@ class Prepared:
             else:
                 continue
             self.notes.append(f"命令创建了受保护的路径 {path}，已删除。")
+        for path, orig_target in self.dangling:
+            changed = not path.is_symlink() or os.readlink(path) != orig_target
+            target_created = path.exists()
+            if target_created:
+                resolved_target = _resolved(path)
+                if resolved_target.is_dir() and not resolved_target.is_symlink():
+                    shutil.rmtree(resolved_target, ignore_errors=True)
+                else:
+                    resolved_target.unlink(missing_ok=True)
+            if changed:
+                if path.is_symlink() or path.is_file():
+                    path.unlink(missing_ok=True)
+                elif path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                with suppress(OSError):
+                    os.symlink(orig_target, path)
+            if changed or target_created:
+                self.notes.append(f"命令修改了受保护的路径 {path}，已恢复。")
         return self.notes
 
 
@@ -129,7 +140,6 @@ def _broad(path: Path, home: Path) -> bool:
 
 
 def _install_root(target: Path) -> Path:
-    # Scoop installs to <scoop>\apps\<app>\<version>; other launchers sit in their tool's bin folder.
     for parent in target.parents:
         if parent.parent.parent.name.lower() == "apps" and parent.parent != parent:
             return parent
@@ -172,7 +182,6 @@ def readable_roots(root: Path, extra: tuple[str, ...] = (), *, home: Path | None
             add(folder.parent)
         for target in _shim_targets(folder):
             add(_install_root(_resolved(target)))
-    # A project virtual environment points at its base interpreter.
     for venv in (root / ".venv", root / "venv"):
         try:
             lines = (venv / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
@@ -233,7 +242,7 @@ def policy_for(
     protected += [g / name for g in git for name in GIT_PROTECTED]
     readable = tuple(p for p in readable_roots(root, config.allow_read, home=home) if p not in writable)
     granted = (*writable, *readable)
-    candidates = [home / name for name in HOME_SECRETS] + [_resolved(Path(p)) for p in config.deny_read]
+    candidates = [_resolved(home / name) for name in HOME_SECRETS] + [_resolved(Path(p)) for p in config.deny_read]
     candidates += [_resolved(p) for p in secrets]
     deny = tuple(
         dict.fromkeys(
@@ -265,16 +274,15 @@ class Sandbox:
     def __init__(self, config: SandboxConfig | None = None, *, enabled: bool | None = None, source: Path | None = None):
         self.config = config or SandboxConfig()
         self.enabled = self.config.mode == "on" if enabled is None else enabled
-        # The tools are built for the sandbox at startup (shell, parameters); turning it on later needs a restart.
         self.started = self.enabled
-        self.source = source  # The configuration file in use; commands must not read it.
+        self.source = source
         self._status: Status | None = None
-        self.events: list[str] = []  # Recent blocks and removals, shown by /sandbox.
-        self.network = "none"  # "proxy" once the backend is known to confine commands to MossCode's proxy.
-        self.network_note = ""  # Why the configured proxy is not in use.
-        self.fallback_note = ""  # Why a weaker backend than the platform's best is in use.
+        self.events: list[str] = []
+        self.network = "none"
+        self.network_note = ""
+        self.fallback_note = ""
         self.executable = ""
-        self._open: list[Path] | None = None  # Folders Everyone may write, found once per session.
+        self._open: list[Path] | None = None
 
     def status(self) -> Status:
         if not self.enabled:
@@ -300,7 +308,6 @@ class Sandbox:
         status = getattr(self, "_detect_" + choices[0])()
         if status.state != "unavailable" or wanted != "auto" or len(choices) == 1:
             return status
-        # Never silently weaker: the fallback says why the full backend is not in use, here and at startup.
         fallback = self._detect_token()
         if fallback.state == "unavailable":
             return status
@@ -356,7 +363,6 @@ class Sandbox:
         problem = windows_token.check()
         if problem:
             return Status("unavailable", "token", problem)
-        # Reads and connections are not confined, so a proxy would only add prompts to a command already approved.
         self.network = "open"
         return Status("partial", "token")
 
@@ -477,7 +483,6 @@ class Sandbox:
         backend = self.status().backend
         policy = self.policy(root)
         if backend != "token":
-            # The user's proxy settings would point at a port the sandbox cannot reach.
             env = {k: v for k, v in env.items() if k.upper() not in PROXY_NAMES}
             if proxy is not None:
                 if backend == "bubblewrap":
@@ -488,9 +493,9 @@ class Sandbox:
                     url = proxy
                 env.update({name: url for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")})
         watched = tuple(p for p in policy.protected if not os.path.lexists(p))
+        dangling = tuple((p, os.readlink(p)) for p in policy.protected if p.is_symlink() and not p.exists())
         for git in _git_dirs(policy.root):
-            # git creates hooks/ itself; making it now lets it be read-only rather than watched.
-            if not (git / "hooks").exists():
+            if not os.path.lexists(git / "hooks"):
                 try:
                     (git / "hooks").mkdir()
                     watched = tuple(p for p in watched if p != git / "hooks")
@@ -500,7 +505,7 @@ class Sandbox:
             from . import windows_mxc
 
             request = windows_mxc.write_request(subprocess.list2cmdline(argv), cwd, env, policy, proxy)
-            return Prepared([str(self.wxc), str(request)], env, policy, watched, (request,))
+            return Prepared([str(self.wxc), str(request)], env, policy, watched, (request,), dangling=dangling)
         python = safe_python(policy.writable)
         if python is None:
             raise SandboxFailure("找不到可写目录之外的 Python 解释器，无法启动沙箱。")
@@ -512,18 +517,24 @@ class Sandbox:
             wrapped = bwrap.command(
                 argv, cwd, policy, bwrap=self.executable, python=python, temp=private_temp(), socket=socket
             )
-            return Prepared(wrapped, env, policy, watched)
+            return Prepared(wrapped, env, policy, watched, dangling=dangling)
         if backend == "seatbelt":
             from urllib.parse import urlsplit
 
             from . import seatbelt
 
             port = urlsplit(proxy).port if proxy is not None else None
-            return Prepared(seatbelt.command(argv, policy, exe=self.executable, port=port), env, policy, watched)
+            return Prepared(
+                seatbelt.command(argv, policy, exe=self.executable, port=port),
+                env,
+                policy,
+                watched,
+                dangling=dangling,
+            )
         from . import windows_token
 
         wrapped = windows_token.command(argv, cwd, policy, python=python)
-        return Prepared(wrapped, env, policy, watched, ui_limits=True)
+        return Prepared(wrapped, env, policy, watched, ui_limits=True, dangling=dangling)
 
 
 class SandboxFailure(Exception):
@@ -574,7 +585,7 @@ def first_start_hint(sandbox: Sandbox, override: bool | None, home: Path | None 
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.touch()
     except OSError:
-        return None  # Shown only once it is remembered; otherwise it would come back at every start.
+        return None
     if sandbox.started or override is not None:
         return None
     return FIRST_START_HINT
@@ -590,17 +601,14 @@ def badge() -> str:
 
 
 DENIAL_SIGNS = (
-    # The proxy's own refusal, and how clients report it.
     "mosscode 沙箱",
     "tunnel connection failed",
     "(403)",
     "403 forbidden",
     "access is denied",
     "拒绝访问",
-    # .NET wording on Chinese Windows, e.g. Rename-Item's IOException under the restricted token.
     "访问被拒绝",
     "permission denied",
-    # bubblewrap mounts everything outside the writable roots read-only.
     "read-only file system",
     "unauthorizedaccess",
     "eacces",
@@ -611,14 +619,12 @@ DENIAL_SIGNS = (
     "name resolution",
     "nameresolutionerror",
     "no such host",
-    # With the network off, any failed connection is the sandbox's doing.
     "unable to connect to the remote server",
     "无法连接到远程服务器",
     "the remote name could not be resolved",
     "无法解析此远程名称",
     "failed to establish a new connection",
     "network is unreachable",
-    # A socket the container may not use, e.g. connecting to a loopback port under MXC (WinError 10013).
     "forbidden by its access permissions",
     "访问套接字",
     "0xc0000142",
@@ -639,7 +645,6 @@ def explain(details: dict) -> str:
     code = details.get("exit_code")
     if code is None:
         return ""
-    # PowerShell reports a denied cmdlet on stderr and still exits 0, so a clean exit counts only stderr.
     text = details.get("stderr", "") if code == 0 else details.get("stdout", "") + "\n" + details.get("stderr", "")
     if not any(sign in text.lower() for sign in DENIAL_SIGNS):
         return ""

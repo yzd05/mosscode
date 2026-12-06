@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import aclosing, suppress
+from pathlib import Path
 from time import monotonic, perf_counter
 
 from rich.cells import cell_len
@@ -30,21 +31,17 @@ from .builtin_commands import (
     BUILTIN,
     clean_text,
     confirm_tasks,
-    dispatch,
     offer_trust,
     open_sessions,
 )
 from .catalog import tokens_label
 from .choice_list import KeyboardOptions
 from .clipboard import read_clipboard_async
-from .commands import CommandRegistry, Hint, parse_input, unknown_note
-from .config import ProviderConfig, Settings
+from .commands import CommandRegistry, Hint, parse_input
+from .config import ProviderConfig, Settings, provider_display_name
 from .conversation import Conversation, MemoryUpdated, Notice
-from .coordinator import BADGE as COORDINATOR_BADGE
 from .goal import GOAL, GoalStep, elapsed_text
 from .images import ProcessedImage
-from .mcp_surface import register_mcp_prompts, register_mcp_prompts_from_manager
-from .member_ui import VIEW_SHARE, MemberPanel, MemberView
 from .mentions import FileIndex
 from .messages import (
     STOPPED_EARLY,
@@ -70,18 +67,15 @@ from .messages import (
 from .permissions import CHOICES, MODE_BADGES, Answer, ApprovalRequest, QuestionRequest
 from .sandbox import badge as sandbox_badge
 from .scrollback import StreamingMarkdown, TranscriptMarkdown, commit_transcript, message_row, redraw_transcript
-from .teams.runtime import MemberRow
 from .todo import completed as todos_completed
 from .tools import shell_label
 from .tui_connect import _ConnectMixin
 from .tui_hints import _PromptInputMixin
-from .tui_model_picker import _ModelPickerMixin
+from .tui_model_picker import _ModelPickerMixin, _UnconfiguredProvider
 from .tui_panels import _CommandUIMixin
-from .tui_teams import _TeamViewMixin
 from .tui_views import (
     CANCELLED_COMPACT,
     CHOICE_LABELS,
-    DECLINED_HINT,
     DETAIL_ROWS,
     DIFF_ROWS,
     DOUBLE_ESCAPE,
@@ -104,7 +98,6 @@ from .tui_views import (
     MCPTrustApp,
     ModelPanel,
     PlanEntry,
-    PluginTrustApp,
     PromptArea,
     ProviderSelectApp,
     QuestionOptions,
@@ -133,11 +126,12 @@ from .tui_views import (
     shell_name,
     shell_output,
     todo_panel,
+    tool_display_name,
     tool_state,
     turn_details_block,
     user_row,
 )
-from .usage import approx_tokens, cache_hit_rate
+from .usage import approx_tokens, last_cache_hit_rate
 
 __all__ = [
     "Attachment",
@@ -147,7 +141,6 @@ __all__ = [
     "CompactRow",
     "ConfigTrustApp",
     "ConnectPanel",
-    "DECLINED_HINT",
     "DETAIL_ROWS",
     "DIFF_ROWS",
     "DOUBLE_ESCAPE",
@@ -158,7 +151,6 @@ __all__ = [
     "MossCodeApp",
     "NEW_FILE_ROWS",
     "PlanEntry",
-    "PluginTrustApp",
     "PromptArea",
     "ProviderSelectApp",
     "QuestionOptions",
@@ -206,9 +198,7 @@ __all__ = [
 ]
 
 
-class MossCodeApp(
-    _PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _ConnectMixin, _TeamViewMixin, TerminalApp[None]
-):
+class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _ConnectMixin, TerminalApp[None]):
     TITLE = "MossCode"
     SUB_TITLE = ""
     muted_color = MUTED_COLOR
@@ -236,16 +226,18 @@ class MossCodeApp(
     .message-marker { width: 2; height: 1; text-style: bold; }
     .user-message, .response-content { width: 1fr; height: auto; }
     .thinking, .answer { height: auto; padding: 0; margin: 0; background: $background; }
-    .thinking { height: auto; padding: 0 0 0 2; margin-bottom: 1; }
-    .thinking-label { height: auto; margin-bottom: 1; color: MUTED_COLOR !important; }
+    .thinking { height: auto; padding: 0 0 0 2; color: MUTED_COLOR !important; }
+    .thinking-label { height: auto; color: MUTED_COLOR !important; }
+    .entry.has-thinking .message-row { margin-top: 1; }
     .turn-summary { height: auto; margin-top: 1; color: MUTED_COLOR !important; }
     #status { height: auto; margin-top: 0; color: $text-muted; }
     #queue { height: auto; margin-bottom: 1; padding: 0 1; }
     #todo-panel { height: auto; max-height: 6; margin-bottom: 1; padding: 0 1; }
     #attachments { height: auto; margin-bottom: 1; padding: 0 1; color: MUTED_COLOR !important; }
     .image-notes { height: auto; }
-    #activity { height: 1; padding: 0 1; }
-    #activity.idle { height: 0; }
+    #activity { height: 1; padding: 0; }
+    #activity.spaced { margin-bottom: 1; }
+    #activity.idle { height: 0; margin-bottom: 0; }
     #input-row { height: auto; padding: 0 1; border-top: solid RULE_COLOR; border-bottom: solid RULE_COLOR; }
     #input-row.mode-plan { border-top: solid OPERATION_COLOR; border-bottom: solid OPERATION_COLOR; }
     #input-row.mode-acceptEdits { border-top: solid TOOL_SUCCESS_COLOR; border-bottom: solid TOOL_SUCCESS_COLOR; }
@@ -263,7 +255,7 @@ class MossCodeApp(
     #model-title, #model-help { height: 1; }
     #model-filter { height: 1; border: none; padding: 0; background: $background; margin: 0; }
     #model-filter:focus { border: none; background-tint: transparent; }
-    #model-help, #approval-help, #question-help, #member-help, #connect-help { color: MUTED_COLOR !important; }
+    #model-help, #approval-help, #question-help, #connect-help { color: MUTED_COLOR !important; }
     #models { height: auto; max-height: 8; border: none; padding: 0; }
     #models > .option-list--option-highlighted { color: COMMAND_HIGHLIGHT_COLOR !important; text-style: bold; }
     #connect-panel {
@@ -292,16 +284,6 @@ class MossCodeApp(
     .local-note { height: auto; margin: 0 0 1 2; color: $text-muted; }
     .resumed-entry { height: auto; margin-bottom: 1; }
     .tool-entry { height: auto; margin-bottom: 1; }
-    #member-panel { height: auto; padding: 0 1; }
-    #member-compact { height: auto; }
-    #member-list { height: auto; max-height: 8; border: none; padding: 0; }
-    #member-list > .option-list--option-highlighted { color: COMMAND_HIGHLIGHT_COLOR !important; text-style: bold; }
-    #member-help { height: 1; }
-    #member-view { height: auto; padding: 0 1; }
-    #member-head { height: 1; }
-    #member-log { height: 1fr; scrollbar-size: 1 0; background: $background; }
-    #member-running { height: auto; max-height: 6; }
-    #member-view-help { height: 1; }
     /* A long list scrolls with a thin bar in the rules' grey; the theme's would be a block of near-black that
        stands out against the terminal's own background. */
     OptionList {
@@ -329,10 +311,10 @@ class MossCodeApp(
         Binding("shift+tab", "cycle_mode", priority=True, show=False),
         Binding("ctrl+b", "background", priority=True, show=False),
         Binding("ctrl+o", "toggle_details", "展开详情", priority=True, show=False),
-        Binding("ctrl+t", "members", priority=True, show=False),
         Binding("alt+m", "open_models", priority=True, show=False),
         Binding("ctrl+d", "model_set_default", priority=True, show=False),
         Binding("ctrl+f", "model_toggle_favorite", priority=True, show=False),
+        Binding("ctrl+r", "model_refresh_live", priority=True, show=False),
         Binding("ctrl+n", "model_open_connect", priority=True, show=False),
         Binding("enter", "complete_hint(False)", priority=True, show=False),
     ]
@@ -351,13 +333,11 @@ class MossCodeApp(
     ) -> None:
         super().__init__()
         self.conversation = conversation
-        # --resume ID / --continue restore at startup; "" opens the session list once started.
         self._resume = resume
-        # `moss "..."` sends this once startup is done, as if typed.
         self._initial_prompt = initial_prompt
         self._panel_rows = 0
-        self._pick = None  # The open picker's on_pick (CommandUI.choose).
-        self._on_cancel = None  # Its on_cancel, run by Esc.
+        self._pick = None
+        self._on_cancel = None
         self._model_picker_active = False
         self._model_picker_choices = []
         self._model_picker_filtered = []
@@ -366,19 +346,17 @@ class MossCodeApp(
         self._connect_choices = []
         self._connect_status_text = Text("")
         self._model_switch_lock = asyncio.Lock()
-        self._hooks_confirmed = False  # Asked once at startup, before session_start.
-        # A table of this run's own: skill commands are added here and replaced by /skills reload.
+        self._hooks_confirmed = False
         self.commands = commands if commands is not None else BUILTIN.with_skills(conversation.skills)[0]
-        if conversation.mcp_manager is not None:
-            register_mcp_prompts_from_manager(self.commands, conversation.mcp_manager)
         self.provider_name = self._banner_provider = provider_name
         self.settings, self.model = settings, model
-        # As configured: /model <name>/<model> replaces a provider for this session, /model <name> brings it back.
         self._configured_providers = settings.providers if settings is not None else ()
-        # Track the exact ProviderConfig installed in the active client separately from reloaded config entries.
         self._installed_provider_config: ProviderConfig | None = conversation.provider_config or next(
             (item for item in self._configured_providers if item.name == provider_name),
             None,
+        )
+        self._banner_model: str = model or (
+            self._installed_provider_config.model if self._installed_provider_config is not None else ""
         )
         if provider_factory is None:
             from .providers import create_provider as provider_factory
@@ -388,71 +366,79 @@ class MossCodeApp(
         self._active_reply: ChatEntry | None = None
         self._closing = False
         self.started = 0.0
+        self._round_started = 0.0
         self._iteration = 0
         self._iteration_limit = 25
         self._usage = conversation.total_usage
         self._status_note = ""
-        self._stage_note = ""  # What the running task is doing, shown on the line above the prompt.
+        self._stage_note = ""
         self._activity_shown: tuple | None = None
-        # The rows of the latest main-conversation tool calls, oldest first; each knows how its call ended.
         self._recent_tools: dict[ToolEntry, None] = {}
-        self._mcp_notices: list[str] = []  # MCP servers that settled while a task was running.
-        self._retry_notice = ""  # Held until the next event so the ticker does not hide it.
-        self._hint_until = 0.0  # Short notes shown over the running status until this time.
-        self._escape_at = 0.0  # The last Esc on an empty, idle prompt: a second one soon after opens /rewind.
+        self._mcp_notices: list[str] = []
+        self._retry_notice = ""
+        self._hint_until = 0.0
+        self._escape_at = 0.0
         self._hint_choices: list[Hint] = []
         self._hint_value = ""
-        # Per @ mention hint: where the cursor goes after it, as an index into the prompt's text.
         self._mention_cursors: list[int] = []
         self._file_index: FileIndex | None = None
         self._indexing = False
         self._dismissed_prompt: str | None = None
         self._scrollback_lock = asyncio.Lock()
-        self._history: list = []  # Everything committed to scrollback, re-rendered after a width change.
+        self._history: list = []
         self._width: int | None = None
         self._redraw_timer = None
         self._approval_request: ApprovalRequest | None = None
-        self._approval_text = Text()  # What the card on screen says above its choices.
-        self._approval_queue: list[ApprovalRequest] = []  # Shown one at a time, in arrival order.
-        self._question: QuestionRequest | None = None  # ask_user's questions on screen.
-        self._question_waiting: QuestionRequest | None = None  # Arrived while a member's approval card was up.
+        self._approval_text = Text()
+        self._approval_queue: list[ApprovalRequest] = []
+        self._question: QuestionRequest | None = None
+        self._question_waiting: QuestionRequest | None = None
         self._question_step = 0
         self._question_answers: list[Answer | None] = []
         self._question_checked: set[int] = set()
-        self._question_typing = False  # The answer is being typed in the prompt ("其他").
-        self._question_draft = ""  # The prompt's text before typing an answer; put back afterwards.
-        self._todo_shown: tuple | None = None  # The checklist the panel shows; None when hidden.
-        self._todo_dismissed: tuple = ()  # A finished list the user has moved on from (sent a message since).
+        self._question_typing = False
+        self._question_draft = ""
+        self._todo_shown: tuple | None = None
+        self._todo_dismissed: tuple = ()
         self._startup_task = None
-        self._compacting: float | None = None  # Start time while a compaction runs.
+        self._compacting: float | None = None
         self._compact_row: CompactRow | None = None
-        self._shell_row: ShellRow | None = None  # While a ! command runs.
-        # (estimate, window, percent of the effective window, near the compaction threshold)
+        self._shell_row: ShellRow | None = None
         self._context_share: tuple[str, str, int, bool] | None = None
-        self._agent_rows: dict[str, ToolEntry] = {}  # Agent tool rows by call id.
-        self._notify_waiting = False  # A notification turn waits for the running task.
-        self._goal_checking = False  # The /goal evaluation after a turn is running as _reply_task.
+        self._agent_rows: dict[str, ToolEntry] = {}
+        self._notify_waiting = False
+        self._goal_checking = False
         self._announce = Announcer(self._task_note)
-        # The member panel's rows, read off the loop, and the member view.
-        self._member_rows: list[MemberRow] = []
-        self._members_task: asyncio.Task | None = None
-        self._members_again = False
-        self._member_ticks = 0
-        self._stop_armed: tuple[str, str, float] | None = None  # (team, member, deadline) for x-twice stop.
-        self._view_lock = asyncio.Lock()
-        self._show_details = False  # Ctrl+O expands thinking blocks and full tool outputs/diffs.
+        self._show_details = False
         self._last_turn_entries: list[ChatEntry | ToolEntry] = []
-        if getattr(self.conversation, "loops", None) is None and callable(
-            getattr(self.conversation, "attach_loops", None)
-        ):
-            self.conversation.attach_loops(is_busy=self._is_loop_busy, trigger=self._trigger_loop)
+        self._settings_stamp: tuple[str, int, int] | None = None
+        self._disk_config_snapshot: tuple[str | None, dict[str, str]] = (
+            self.settings.default_provider if self.settings is not None else None,
+            {p.name: p.model for p in self._configured_providers},
+        )
+        self._last_config_poll = 0.0
+        source_init = getattr(self.settings, "source", None) if self.settings is not None else None
+        if source_init is not None:
+            with suppress(OSError):
+                st = Path(source_init).stat()
+                self._settings_stamp = (str(Path(source_init)), st.st_mtime_ns, st.st_size)
+
+    def _banner_label(self) -> str:
+        """Human-facing `<provider> · <model>` subtitle for the top banner when backed by settings."""
+        if self.settings is None:
+            return self.provider_name
+        cfg = getattr(self, "_installed_provider_config", None) or next(
+            (item for item in self.settings.providers if item.name == self.provider_name),
+            None,
+        )
+        label = provider_display_name(cfg) if cfg is not None else provider_display_name(self.provider_name)
+        active_model = self.model or (cfg.model if cfg is not None else "")
+        return f"{label} · {active_model}" if active_model else label
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="chat"):
-            yield SessionInfo(startup_banner(self.provider_name), id="banner")
-        view = MemberView(id="member-view")
-        view.display = False
-        yield view
+            yield SessionInfo(startup_banner(self._banner_label()), id="banner")
+        yield Static("", id="activity", classes="idle", markup=False)
         todo = Static("", id="todo-panel", markup=False)
         todo.display = False
         yield todo
@@ -462,9 +448,6 @@ class MossCodeApp(
         attachments = Static("", id="attachments", markup=False)
         attachments.display = False
         yield attachments
-        # The running stage, on the row above the prompt; it takes no row while idle, where the blank row that
-        # ends the scrollback already sits above the prompt.
-        yield Static("", id="activity", classes="idle", markup=False)
         with Horizontal(id="input-row"):
             yield Static("❯", id="input-prefix")
             prompt = PromptArea(placeholder="输入消息，或 / 查看命令；Shift+Enter 换行", id="prompt")
@@ -494,9 +477,6 @@ class MossCodeApp(
         help_line = Static("", id="command-help", markup=False)
         help_line.display = False
         yield help_line
-        members = MemberPanel(id="member-panel")
-        members.display = False
-        yield members
         yield SessionInfo(Text(""), id="status")
 
     def on_mount(self) -> None:
@@ -510,13 +490,6 @@ class MossCodeApp(
         if subagents is not None:
             subagents.on_approval = self._member_approval
             subagents.on_approval_settled = self._withdraw_approval
-        teams = getattr(self.conversation, "teams", None)
-        if teams is not None:  # Members ask and report while the lead runs or waits.
-            teams.on_approval = self._member_approval
-            teams.on_note = lambda text: self._closing or self.call_later(self._local_note, "└ " + text)
-            teams.on_change = lambda: self._closing or self.call_later(self._members_changed)
-            teams.on_withdraw = lambda request_id: self._closing or self.call_later(self._withdraw_approval, request_id)
-            teams.on_commit = self._member_committed
         if self.conversation.context_root is not None:
             self.conversation.start_worktree_cleanup(
                 lambda report: self.conversation._hook_notice(clean_text(report, automatic=True))
@@ -525,14 +498,10 @@ class MossCodeApp(
         self._width = self.size.width
         self._status("")
         self.set_interval(0.2, self._tick)
-        self.set_interval(0.5, self._member_tick)
         self.set_interval(0.5, self._refresh_todos)
         self.call_later(self._refresh_layout)
         self.call_after_refresh(self._commit_ready_transcript)
-        # The prompt stays usable: a first task waits only for project context, and MCP
-        # servers join in the background as each one becomes ready.
         if self._resume:
-            # Restoring loads the project context itself; MCP and the other notices follow.
             self._start_resume(self._resume, startup=True)
         elif self.conversation.mcp_manager is not None or self.conversation.context_root is not None:
             self._startup_task = asyncio.create_task(self._initialize())
@@ -578,32 +547,14 @@ class MossCodeApp(
             self._resume = None
             await open_sessions(self._command_context())
 
-    def _refresh_mcp_hints(self) -> None:
-        if self._closing or not self.query("#prompt"):
-            return
-        value = self.query_one("#prompt", PromptArea).text
-        if value.lstrip().startswith("/") or "@" in value:
-            self._refresh_hints(value)
-
     def _on_mcp_update(self, status) -> None:
         if self._closing:
             return
-        if status.state == "ready":
-            # Like Claude Code: only problems are announced; /mcp lists connected servers.
-            skipped: list[str] = []
-            added = register_mcp_prompts(self.commands, status, self.conversation.mcp_manager, skipped=skipped)
-            if added:
-                self.call_later(self._refresh_mcp_hints)
-            for note in skipped:
-                if self._task_running:
-                    self._mcp_notices.append(note)
-                else:
-                    self.call_later(self._local_note, "└ " + note)
-        elif self._task_running:
-            # Keep the running reply contiguous; report once the task ends.
-            self._mcp_notices.append(status.notice())
-        else:
-            self.call_later(self._local_note, "└ " + status.notice())
+        if status.state != "ready":
+            if self._task_running:
+                self._mcp_notices.append(status.notice())
+            else:
+                self.call_later(self._local_note, "└ " + status.notice())
         if not self._generating:
             self._status(self._status_note)
 
@@ -621,11 +572,9 @@ class MossCodeApp(
             )
         else:
             self.call_later(self._local_note, text, style)
-        self._usage = self.conversation.total_usage  # Extraction requests are a real cost.
+        self._usage = self.conversation.total_usage
         if not self._generating:
             self._status(self._status_note)
-
-    # Sub-agents -------------------------------------------------------------------
 
     def _on_task_change(self, task) -> None:
         if self._closing:
@@ -645,72 +594,39 @@ class MossCodeApp(
         if not self._generating:
             self._status(self._status_note)
 
-    def _is_loop_busy(self) -> bool:
-        return bool(
-            self._closing
-            or self._generating
-            or self._task_running
-            or self.conversation.busy
-            or self._approval_request is not None
-            or self._question is not None
-            or (self.query("#connect-panel") and self.query_one("#connect-panel").display)
-            or (self.conversation.goal is not None and self.conversation.goal.active)
-            or self.conversation.notifications
+    def _refresh_todos(self) -> None:
+        """The main conversation's checklist above the prompt; updated only when it changes."""
+        if self._closing or not self.query("#todo-panel"):
+            return
+        items = self.conversation.todos
+        shown = items if items and items != self._todo_dismissed else None
+        if shown == self._todo_shown:
+            return
+        self._todo_shown = shown
+        panel = self.query_one("#todo-panel", Static)
+        panel.display = shown is not None
+        if shown is not None:
+            panel.update(todo_panel(shown))
+        self.call_later(self._fit_chat)
+
+    def _place_prompt(self) -> None:
+        """A card waiting for an answer stands where the prompt was; the prompt returns when typing '其他'."""
+        if not self.query("#input-row"):
+            return
+        card = (
+            self.query_one("#model-panel").display
+            or self.query_one("#connect-panel").display
+            or self.query_one("#approval-panel").display
+            or (self.query_one("#question-panel").display and not self._question_typing)
         )
+        shown = not card
+        self.query_one("#input-row").display = shown
+        if not shown:
+            self.query_one("#command-hints").display = self.query_one("#command-help").display = False
 
-    def _notify_loops_idle(self) -> None:
-        if self._closing:
-            return
-        loops = getattr(self.conversation, "loops", None)
-        if loops is not None and not self._is_loop_busy():
-            loops.notify_idle()
-
-    async def _await_loop_reply(self, task, reply_task: asyncio.Task | None) -> None:
-        if reply_task is None or reply_task.done():
-            return
-        try:
-            await asyncio.shield(reply_task)
-        except asyncio.CancelledError:
-            job = getattr(task, "job", None)
-            if getattr(task, "stopped", False) or self._closing or (job is not None and job.cancelling()):
-                raise
-        except Exception:
-            pass
-
-    async def _trigger_loop(self, task, prompt: str) -> None:
-        if self._closing:
-            return
-        before = self._reply_task
-        runs = getattr(getattr(task, "loop", None), "runs", 1)
-        first = next((line.strip() for line in prompt.splitlines() if line.strip()), prompt.strip())
-        await self._local_note(f"⏰ 定时巡检 {task.id}（第 {runs} 次）：{first[:100]}", PARAMETER_COLOR)
-        if prompt.lstrip().startswith("/"):
-            parsed = parse_input(prompt, self.commands)
-            if parsed.kind == "unknown":
-                await self._local_note(unknown_note(parsed, self.commands), OPERATION_COLOR)
-                self._status(self._status_note)
-                return
-            if parsed.kind == "command":
-                try:
-                    await dispatch(self._command_context(), parsed)
-                except ProviderError as exc:
-                    await self._local_note(f"! {exc}", OPERATION_COLOR)
-                self._status(self._status_note)
-                if self._reply_task is not before:
-                    await self._await_loop_reply(task, self._reply_task)
-                return
-        try:
-            from .loop_schedule import LOOP_SYNTHETIC, format_loop_prompt
-
-            rendered = format_loop_prompt(task)
-            synthetic = LOOP_SYNTHETIC
-        except ImportError:
-            rendered = f"[定时任务 {task.id} · 第 {runs} 次]\n{prompt}"
-            synthetic = "loop"
-        await self.submit(rendered, synthetic=synthetic)
-        self._status(self._status_note)
-        if self._reply_task is not before:
-            await self._await_loop_reply(task, self._reply_task)
+    def _focus_home(self) -> None:
+        """Return keyboard focus to the prompt input."""
+        self.query_one("#prompt", PromptArea).focus()
 
     def _task_note(self, text: str) -> None:
         """Like memory notes, a running task's output stays contiguous."""
@@ -753,7 +669,6 @@ class MossCodeApp(
         self._hint_until = monotonic() + 2
         if moved or count:
             moved_text = "和".join(part for part in parts if part)
-            # A space only after a Latin word: "1 个子 Agent 转入后台" but "1 个命令转入后台".
             self._status(f"已把 {moved_text}{' ' if moved_text[-1].isascii() else ''}转入后台")
         else:
             self._status("没有在前台运行的命令或子 Agent")
@@ -787,7 +702,6 @@ class MossCodeApp(
         self.call_later(self._refresh_layout)
         width, self._width = self._width, event.size.width
         if self.is_inline and width is not None and width != event.size.width:
-            # A drag sends many resizes; repaint once the width settles.
             if self._redraw_timer is not None:
                 self._redraw_timer.stop()
             self._redraw_timer = self.set_timer(0.2, self._redraw_after_resize)
@@ -805,7 +719,7 @@ class MossCodeApp(
 
     def _refresh_layout(self) -> None:
         if self.query("#banner"):
-            self.query_one("#banner", Static).update(startup_banner(self.provider_name))
+            self.query_one("#banner", Static).update(startup_banner(self._banner_label()))
         self._status(self._status_note)
         self._fit_chat()
         if self._hint_choices:
@@ -814,20 +728,19 @@ class MossCodeApp(
     def _fit_chat(self) -> None:
         if not self.is_running or not self.query("#chat") or not self.query("#status"):
             return
-        # Reserve the actual controls, rather than a percentage or spare rows.
         input_row = self.query_one("#input-row")
-        # The prompt grows with its text; its region may still hold the previous height.
         prompt_rows = min(8, max(1, self.query_one("#prompt", PromptArea).wrapped_document.height))
         reserved = self.screen.styles.gutter.height + max(1, self.query_one("#status").outer_size.height)
-        if input_row.display:  # Hidden while a member view is open or a card stands in its place.
-            # Its two rules and the prompt.
+        if input_row.display:
             reserved += max(2 + prompt_rows, input_row.region.height) + input_row.styles.margin.height
-        activity = self.query_one("#activity")
-        if activity.display and not activity.has_class("idle"):  # The running stage, above prompt or card.
-            reserved += 1
-        members = self.query_one("#member-panel", MemberPanel)
-        if members.display:
-            reserved += members.lines
+        has_lower_panels = any(
+            panel.display for selector in ("#todo-panel", "#queue", "#attachments") for panel in self.query(selector)
+        )
+        for activity in self.query("#activity"):
+            active = activity.display and not activity.has_class("idle")
+            activity.set_class(active and has_lower_panels, "spaced")
+            if active:
+                reserved += 2 if has_lower_panels else 1
         queue = self.query_one("#queue")
         if queue.display:
             reserved += 1 + min(4, len(self.conversation.queued))
@@ -845,7 +758,6 @@ class MossCodeApp(
                 if self.query_one("#connect-options").display
                 else (1 if self.query_one("#connect-input").display else 0)
             )
-            # Two rules, title, help, plus options/input rows; cap #connect-status so choices never clip.
             fixed = 4 + opt_rows
             limit = max(fixed, self.size.height - reserved - 1)
             self.query_one("#connect-panel").styles.max_height = limit
@@ -860,40 +772,27 @@ class MossCodeApp(
                 status_widget.styles.max_height = None
             reserved += min(limit, fixed + status_rows)
         if self.query_one("#approval-panel").display:
-            # Keep the choices and status reachable in a short terminal; only
-            # the preview shrinks. Completed history already lives in scrollback.
-            # Two rules, the blank row above the choices, one row per choice and up to two rows of help.
             fixed = 5 + (len(self._approval_request.choices) if self._approval_request else 4)
             limit = max(fixed, self.size.height - reserved - 1)
             self.query_one("#approval-panel").styles.max_height = limit
             self.query_one("#approval-detail").styles.max_height = min(20, max(1, limit - fixed))
-            # Its current size may predate the new preview, so its rows are counted from the text. Only what it
-            # needs is reserved: the tool row it asks about stays in sight above it.
             width = max(10, self.size.width - self.screen.styles.gutter.width - 2)
             preview = len(self._approval_text.wrap(self.console, width))
             reserved += min(limit, fixed + min(20, preview))
         if self.query_one("#question-panel").display and self._question is not None:
             question = self._question.questions[self._question_step]
             width = max(10, self.size.width - 2)
-            # Two rules, heading, the wrapped question, one row per option and "其他", help.
             reserved += 4 + -(-cell_len(question.question) // width) + len(question.options) + 1
         hints = self.query_one("#command-hints")
         hint_limit = min(8, max(1, self.size.height - reserved - 3))
         if hints.styles.max_height is None or hints.styles.max_height.value != hint_limit:
             hints.styles.max_height = hint_limit
-        # Reserve hints before layout: their old size may still be zero on show.
         hint_rows = min(len(self._hint_choices), hint_limit)
         hints.styles.height = max(1, hint_rows)
-        if hints.display:  # The list, its key help and the blank row below that.
+        if hints.display:
             reserved += hint_rows + 2
         chat = self.query_one("#chat")
         available = max(1, self.size.height - reserved)
-        view = self.query_one("#member-view", MemberView)
-        if view.display:  # The whole height but the status line (and a card).
-            height = max(3, int(available * VIEW_SHARE))
-            if view.styles.height is None or view.styles.height.value != height:
-                view.styles.height = height
-            return
         if chat.styles.max_height is None or chat.styles.max_height.value != available:
             chat.styles.max_height = available
 
@@ -917,7 +816,7 @@ class MossCodeApp(
                         break
                     rendered = widget.transcript
                 elif widget.id == "banner":
-                    rendered = startup_banner(self.provider_name)
+                    rendered = startup_banner(self._banner_label())
                 elif hasattr(widget, "transcript"):
                     rendered = widget.transcript
                 else:
@@ -948,17 +847,23 @@ class MossCodeApp(
             return
         if not self._generating:
             self._stage_note = ""
-        if activity.first().has_class("idle") == self._generating:
-            activity.set_class(not self._generating, "idle")
-            self.call_later(self._fit_chat)  # One row more or less above the prompt.
-        now = monotonic()
+        active = bool(self._generating and self._stage_note)
         line = activity.first(Static)
+        has_lower_panels = any(
+            panel.display for selector in ("#todo-panel", "#queue", "#attachments") for panel in self.query(selector)
+        )
+        spaced = active and has_lower_panels
+        if (line.has_class("idle") == active) or (line.has_class("spaced") != spaced):
+            line.set_class(not active, "idle")
+            line.set_class(spaced, "spaced")
+            self.call_later(self._fit_chat)
+        now = monotonic()
         width = line.content_size.width
         states = tuple(row.state for row in self._recent_tools)
-        shown = (self._stage_note, int(now * 5) if self._stage_note else 0, states, width)
+        shown = (self._stage_note, int(now * 5) if active else 0, states, width)
         if shown != self._activity_shown:
             self._activity_shown = shown
-            line.update(activity_row(self._stage_note, now, states, width) if self._stage_note else Text(""))
+            line.update(activity_row(self._stage_note, now, states, width) if active else Text(""))
 
     def _record_tool(self, row: ToolEntry) -> None:
         """Keep a finished call's row for the activity line; a call reported twice keeps its place."""
@@ -981,18 +886,17 @@ class MossCodeApp(
         else:
             color = MODE_COLORS.get(mode)
             text.append(MODE_BADGES[mode], style=f"bold {color}" if color else "bold")
-            if getattr(self.conversation, "coordinator_mode", getattr(self.conversation, "coordinator", False)):
-                text.append(" " + COORDINATOR_BADGE, style=f"bold {OPERATION_COLOR}")
             if badge := sandbox_badge():
                 text.append(" · ", style=muted)
-                # Partial confines writes only: amber, like an operation still awaiting approval.
                 colors = {"沙箱": TOOL_SUCCESS_COLOR, "沙箱·部分": OPERATION_COLOR}
                 text.append(badge, style=colors.get(badge, ERROR_COLOR))
             if not self._generating and self.size.width >= 80:
                 text.append(" (Shift+Tab 切换)", style=muted)
-        if self.provider_name != self._banner_provider:
-            # The banner names the model; after /model it is stale, so the status bar names the new one.
-            text.append(" · " + self.provider_name, style=muted)
+        active_model = self.model or (
+            self._installed_provider_config.model if self._installed_provider_config is not None else ""
+        )
+        if self.provider_name != self._banner_provider or active_model != self._banner_model:
+            text.append(" · " + self._banner_label(), style=muted)
         if (thinking := getattr(self.conversation, "thinking", None)) is not None:
             unsupported = self.conversation.thinking_problem() is not None
             text.append(f" · 思考 {thinking}" + ("（不支持）" if unsupported else ""), style=muted)
@@ -1022,49 +926,32 @@ class MossCodeApp(
         if queued:
             text.append(f" · 已排队 {queued} 条", style=OPERATION_COLOR)
         tasks = self.conversation.tasks
-        loops = getattr(self.conversation, "loops", None)
-        active_loops = (
-            loops.active()
-            if loops is not None and callable(getattr(loops, "active", None))
-            else [t for t in tasks.running() if getattr(t, "loop", None) is not None]
-        )
-        background = len([t for t in tasks.background() if getattr(t, "loop", None) is None])
+        background = len(tasks.background())
         if background:
             text.append(f" · 后台任务 {background}", style=OPERATION_COLOR)
-        if active_loops:
-            text.append(f" · 定时 {len(active_loops)}", style=TOOL_SUCCESS_COLOR)
         commands = getattr(self.conversation, "commands", None)
         if any(not task.background and task.origin == "agent" for task in tasks.running()) or (
             commands is not None and commands.foreground_count()
         ):
             text.append(" · Ctrl+B 转入后台", style=OPERATION_COLOR)
-        teams = getattr(self.conversation, "teams", None)
-        if teams is not None and teams.current is not None:
-            running, idle = teams.counts()
-            text.append(f" · 团队 {teams.current.name} 运行 {running} / 空闲 {idle}", style=muted)
-            asking = sum(self._asking().values())  # Pane members' too.
-            if asking:
-                text.append(f" · 成员审批 {asking}", style=OPERATION_COLOR)
-            if (
-                self.query("#member-panel")
-                and self.query_one("#member-panel").display
-                and not self.query_one("#member-panel", MemberPanel).expanded
-            ):
-                text.append(" · Ctrl+T 成员", style=muted)
         usage = Text()
         if self._usage.requests:
             if self._context_share is not None:
                 used, window, percent, near = self._context_share
                 usage.append(f"上下文 约 {used} / {window}（{percent}%）", style=OPERATION_COLOR if near else muted)
-            if (rate := cache_hit_rate(self._usage)) is not None:
-                usage.append((" · " if usage else "") + f"缓存命中 {rate}%", style=muted)
+            active_reqs = self._usage.active_model_requests
+            if active_reqs != 0 and (rate := last_cache_hit_rate(self._usage)) is not None:
+                conv_requests = (
+                    active_reqs if active_reqs is not None else (self._usage.requests - self._usage.side_requests)
+                )
+                cache_label = "缓存预热" if (conv_requests == 1 and rate == 0) else f"缓存命中 {rate}%"
+                usage.append((" · " if usage else "") + cache_label, style=muted)
         if usage:
-            # The numbers sit at the right edge when the line has room, and follow the rest when it does not.
             gap = self.size.width - self.screen.styles.gutter.width - text.cell_len - usage.cell_len
             text.append(" " * gap if gap >= 2 else " · ", style=muted)
             text.append_text(usage)
         status = self.query("#status")
-        if not status:  # Timers and MCP callbacks can fire while the screen is torn down.
+        if not status:
             return
         status.first(Static).update(text)
         self.call_later(self._fit_chat)
@@ -1085,20 +972,26 @@ class MossCodeApp(
 
     def _tick(self) -> None:
         if not self.is_running:
-            return  # Textual stops running before it unmounts the screen widgets.
-        self._paint_activity()  # Keeps the spinner turning in stages that have nothing else to refresh.
-        loops = getattr(self.conversation, "loops", None)
-        if loops is not None and any(getattr(t.loop, "pending_fire", False) for t in loops.active()):
-            # A turn's end can race the reply task's completion; the ticker retries a coalesced wakeup.
-            self._notify_loops_idle()
+            return
+        self._paint_activity()
+        now = monotonic()
+        if (
+            not self._closing
+            and not self._generating
+            and not self._task_running
+            and self._approval_request is None
+            and self._question is None
+            and (now - getattr(self, "_last_config_poll", 0.0)) >= 1.0
+        ):
+            self._last_config_poll = now
+            self._poll_external_config_change()
         if self._approval_request is not None and not self._waiting(self._approval_request):
-            # Withdrawn without an answer, e.g. a sandboxed command ended while asking to connect.
             self._hide_approval()
         if self._question is not None and not self._waiting(self._question):
-            self._hide_question()  # The turn was cancelled while it waited.
+            self._hide_question()
         if self._generating and self._shell_row is not None:
             self._shell_row.tick()
-            if self._approval_request is not None:  # A sandboxed command asking to connect.
+            if self._approval_request is not None:
                 self._stage("等待授权 · Esc 拒绝本次 · Ctrl+C 取消任务")
                 return
             self._stage(f"执行命令中 · {monotonic() - self._shell_row.started:.1f}s · Esc 取消")
@@ -1129,9 +1022,19 @@ class MossCodeApp(
             for row in self._agent_rows.values():
                 if row.subagent is not None:
                     row.progress(row.subagent)
-            label = {"waiting": "连接中", "thinking": "思考中", "streaming": "输出中", "tools": "执行工具中"}.get(
-                self._active_reply.phase, "处理中"
-            )
+            if self._active_reply.phase == "waiting":
+                label = "连接中" if (monotonic() - self._round_started) < 2.0 else "思考中"
+            elif self._active_reply.phase == "parsing":
+                tool_name = (
+                    tool_display_name(self._active_reply.parsing_tool, shell_label(self.conversation.registry))
+                    if self._active_reply.parsing_tool
+                    else ""
+                )
+                label = f"生成工具参数（{tool_name}）" if tool_name else "生成工具参数中"
+            else:
+                label = {"thinking": "思考中", "streaming": "输出中", "tools": "执行工具中"}.get(
+                    self._active_reply.phase, "处理中"
+                )
             self._stage(
                 f"{label} · {self._iteration}/{self._iteration_limit} 轮 · {monotonic() - self.started:.1f}s · Esc 取消"
             )
@@ -1167,7 +1070,6 @@ class MossCodeApp(
                 self._status("运行中不能执行 ! 命令，请在完成后发送 · Esc 取消")
                 return
             if parsed.kind != "message":
-                # Commands change state the running task depends on; keep the text for later.
                 self._hint_until = monotonic() + 2
                 self._status(
                     "运行中只能排队消息和使用 /tasks、/todo、/goal、/status、/worktree list，其他命令请在完成后发送 · Esc 取消"
@@ -1202,6 +1104,9 @@ class MossCodeApp(
         images: dict[str, ProcessedImage] | None = None,
         synthetic: str | None = None,
     ) -> None:
+        if isinstance(self.conversation.provider, _UnconfiguredProvider):
+            await self._local_note("! 尚未配置模型提供方，请输入 /connect 或 /config 完成配置。", OPERATION_COLOR)
+            return
         chat = self.query_one("#chat", VerticalScroll)
         reply = ChatEntry("MossCode", show_details=self._show_details)
         self._active_reply = reply
@@ -1212,6 +1117,7 @@ class MossCodeApp(
         await chat.mount(reply)
         chat.anchor()
         self.started = monotonic()
+        self._round_started = self.started
         self._iteration = 0
         self._generating = True
         self._stage("连接中…")
@@ -1233,7 +1139,6 @@ class MossCodeApp(
         continuation = False
         completed = False
         if not notify:
-            # A finished checklist stays until the user moves on to the next request.
             items = self.conversation.todos
             if items and todos_completed(items) == len(items):
                 self._todo_dismissed = items
@@ -1251,6 +1156,7 @@ class MossCodeApp(
                         self._retry_notice = ""
                     if isinstance(event, IterationProgress):
                         self._iteration, self._iteration_limit = event.iteration, event.max_iterations
+                        self._round_started = monotonic()
                         reply.phase = "waiting"
                         self._tick()
                     elif isinstance(event, UsageUpdate):
@@ -1258,7 +1164,6 @@ class MossCodeApp(
                         self._refresh_context()
                         self._tick()
                     elif isinstance(event, CompactStarted):
-                        # Before a reply that has not started yet, so the row reads in time order.
                         await self._show_compact(event.manual, None if continuation else reply)
                     elif isinstance(event, (CompactFinished, CompactFailed, ResultsCleared, ContextCollapsed)):
                         await self._end_compact(
@@ -1278,11 +1183,10 @@ class MossCodeApp(
                         self._retry_notice = f"{event.reason} · {event.delay:.0f} 秒后重试（{event.attempt}/{event.max_attempts}）· Esc 取消"
                         self._stage(self._retry_notice)
                     elif isinstance(event, ReplyRetry):
-                        if not continuation:  # Deltas of the dropped reply already went into this entry.
+                        if not continuation:
                             reply.discard()
                         self._hint(f"{event.reason}，重新请求（{event.attempt}/{event.max_attempts}）")
                     elif isinstance(event, AutoContinue):
-                        # The cut reply is finished; the next piece gets its own entry, after this note.
                         await self._local_note("↻ " + event.text, PARAMETER_COLOR)
                         continuation = True
                         self._generating = True
@@ -1308,7 +1212,15 @@ class MossCodeApp(
                         continuation = True
                     elif isinstance(event, ToolProgress):
                         if event.phase == "parsing":
-                            self._stage("解析工具参数… · Esc 取消")
+                            if continuation:
+                                reply = ChatEntry("MossCode", show_details=self._show_details)
+                                reply.started = self.started
+                                await chat.mount(reply)
+                                self._active_reply = reply
+                                self._last_turn_entries.append(reply)
+                                continuation = False
+                            reply.begin_tool_parsing(event.call.name)
+                            self._tick()
                         else:
                             if event.phase == "running":
                                 reply.phase = "tools"
@@ -1336,13 +1248,14 @@ class MossCodeApp(
                                 reply.phase = (
                                     "tools" if any(r.elapsed is None for r in tool_rows.values()) else "waiting"
                                 )
+                                if reply.phase == "waiting":
+                                    self._round_started = monotonic()
                             self._tick()
                     elif isinstance(event, Notice):
                         await self._local_note("! " + event.text, OPERATION_COLOR)
                     elif isinstance(event, FilesAttached):
                         await chat.mount(self._note(attached_line(event.entries), PARAMETER_COLOR), before=reply)
                     elif isinstance(event, UserInput):
-                        # Queued messages joined the context at this iteration boundary.
                         for text in event.texts:
                             await chat.mount(ChatEntry("You", text, self._image_notes(text)))
                         chat.anchor()
@@ -1393,15 +1306,13 @@ class MossCodeApp(
                 await self._commit_ready_transcript()
                 field = self.query_one("#prompt", PromptArea)
                 field.disabled = False
-                if self._approval_request is None:  # A member's card still waiting keeps the keys.
-                    self._focus_home()  # A member view or the open panel keeps them too.
+                if self._approval_request is None:
+                    self._focus_home()
                 queued = self.conversation.take_queued()
                 if queued and completed:
-                    # The model answered before the queue could join; send it as the next task.
                     text = "\n\n".join(queued)
                     self.call_later(self._start_request, text, shown=queued, images=field.images_in(text))
                 elif queued:
-                    # Stopped, cancelled or failed: never resend automatically.
                     field.value = "\n\n".join((*queued, field.value) if field.value.strip() else queued)
                 if getattr(self.conversation, "goal", None) is not None and not (queued and completed):
                     self.call_later(self._start_goal_check)
@@ -1409,7 +1320,6 @@ class MossCodeApp(
                 notices, self._mcp_notices = self._mcp_notices, []
                 for notice in notices:
                     await self._local_note("└ " + notice)
-                self.call_later(self._notify_loops_idle)
 
     async def _start_goal_check(self) -> None:
         """After a turn while a goal is set: judge it, then continue, end or pause."""
@@ -1441,14 +1351,11 @@ class MossCodeApp(
         field = self.query_one("#prompt", PromptArea)
         queued = self.conversation.take_queued()
         if queued:
-            # Typed while the goal was judged: the user's message goes first and resumes a paused goal.
             text = "\n\n".join(queued)
             self.call_later(self._start_request, text, shown=queued, images=field.images_in(text))
             self._refresh_queue()
         elif step.action == "continue" and not self.conversation.notifications:
             self.call_later(self._start_request, step.prompt, show_user=False, synthetic=GOAL)
-        else:
-            self.call_later(self._notify_loops_idle)
 
     def action_cycle_mode(self) -> None:
         registry = self.conversation.registry
@@ -1469,22 +1376,16 @@ class MossCodeApp(
 
     def action_cancel(self) -> None:
         if self._question is not None:
-            if self._question_typing:  # Back to the options.
+            if self._question_typing:
                 self._question_typing = False
                 self.query_one("#prompt", PromptArea).value = self._question_draft
                 other = len(self._question.questions[self._question_step].options)
-                self._render_question(other)  # Still on "其他".
+                self._render_question(other)
             else:
-                self._finish_question()  # The rest stay unanswered.
+                self._finish_question()
             return
         if self._approval_request:
             self._answer_approval("deny")
-            return
-        if self.query_one("#member-view").display:  # Back to the panel.
-            self._close_view()
-            return
-        if self.query_one("#member-panel", MemberPanel).expanded:
-            self._collapse_members()
             return
         if self.query_one("#connect-panel").display:
             self._connect_back()
@@ -1501,7 +1402,6 @@ class MossCodeApp(
             return
         queued = self._take_back_queued()
         if queued:
-            # The first Esc only withdraws queued messages; the next one cancels the task.
             self.query_one("#prompt", PromptArea).restore_queued(queued)
             self._hint_until = monotonic() + 2
             self._status("已取回排队消息，任务继续 · 再按 Esc 取消任务")
@@ -1523,8 +1423,6 @@ class MossCodeApp(
 
     async def on_unmount(self) -> None:
         self._closing = True
-        if self._members_task is not None and not self._members_task.done():
-            self._members_task.cancel()
         if self.conversation.registry:
             self.conversation.registry.permissions.interactive = False
         if self._startup_task and not self._startup_task.done():

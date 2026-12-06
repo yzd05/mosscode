@@ -14,24 +14,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TOO_LARGE = 10 * 1024 * 1024
-DIGITS = 32  # Of the SHA-256, as for images: short enough to keep blob paths under Windows' limit.
+DIGITS = 32
 
 
 @dataclass(frozen=True)
 class Snapshot:
-    message: str  # The id of the latest typed message when the file was first written.
-    path: str  # Relative to the workspace (with /), or absolute outside it.
-    blob: str | None  # SHA-256 prefix naming the content's blob; None: the file did not exist.
-    too_large: bool = False  # Over TOO_LARGE: nothing was saved and it cannot be restored.
-    active_skills: tuple[tuple[str, str], ...] = ()  # (skill_name, arguments) active when the turn started.
+    message: str
+    path: str
+    blob: str | None
+    too_large: bool = False
+    active_skills: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
 class Restoration:
     restored: list[str] = field(default_factory=list)
     deleted: list[str] = field(default_factory=list)
-    skipped: list[tuple[str, str]] = field(default_factory=list)  # (path, why)
-    failed: list[tuple[str, str]] = field(default_factory=list)  # (path, error)
+    skipped: list[tuple[str, str]] = field(default_factory=list)
+    failed: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def paths(self) -> list[str]:
@@ -71,18 +71,18 @@ class Checkpoints:
         skills: Callable[[], tuple[tuple[str, str], ...]] | None = None,
     ):
         self.root = root.resolve()
-        self.session = session  # Blobs go in <session directory>/checkpoints.
+        self.session = session
         self.blobs = session.directory / "checkpoints"
-        self.record = record  # Appends the snapshot to the transcript.
+        self.record = record
         self.on_notice = on_notice
         self._skills = skills
         self.turn: str | None = None
         self.snapshots: list[Snapshot] = []
         self.marks: dict[str, int] = {}
         self.skill_marks: dict[str, tuple[tuple[str, str], ...]] = {}
-        self._seen: set[str] = set()  # Paths already saved this turn.
+        self._seen: set[str] = set()
         self._failed = False
-        self._lock = threading.Lock()  # Sub-agents write from their own tool threads.
+        self._lock = threading.Lock()
 
     def load(self, snapshots, marks, skill_marks=None) -> None:
         """A resumed session's checkpoints; the next typed message starts a new turn."""
@@ -123,7 +123,7 @@ class Checkpoints:
             return str(path)
 
     def _target(self, name: str) -> Path:
-        return self.root / name  # An absolute name stays itself.
+        return self.root / name
 
     def before_write(self, path: Path) -> None:
         """Called in the tool's thread after its checks pass and right before it writes path."""
@@ -157,7 +157,7 @@ class Checkpoints:
         digest = hashlib.sha256(data).hexdigest()[:DIGITS]
         blob = self.blobs / digest
         if not blob.is_file():
-            self.session.ensure()  # Marks the directory as ours, so pruning removes it with the transcript.
+            self.session.ensure()
             self.blobs.mkdir(exist_ok=True)
             partial = self.blobs / f".{secrets.token_hex(4)}.tmp"
             try:

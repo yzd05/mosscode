@@ -27,7 +27,6 @@ def test_ids_are_assigned_kept_and_items_left_out_are_removed():
     todos.replace(entries((None, "读代码", "in_progress"), (None, "写测试", "pending"), (None, "改文档", "pending")))
     assert [(i.id, i.status) for i in todos.items] == [("1", "in_progress"), ("2", "pending"), ("3", "pending")]
     todos.replace(entries(("1", "读代码", "completed"), ("3", "改文档", "in_progress"), (None, "运行测试", "pending")))
-    # The removed id 2 is not reused, so a stale id from the model never hits a new item.
     assert [(i.id, i.content, i.status) for i in todos.items] == [
         ("1", "读代码", "completed"),
         ("3", "改文档", "in_progress"),
@@ -53,7 +52,6 @@ def test_an_item_resent_without_its_id_keeps_its_number():
         ("3", "pending"),
         ("4", "pending"),
     ]
-    # An id named in the same call is not taken by another entry with the same text.
     todos.replace(entries((None, "读代码", "completed"), ("1", "读代码", "completed")))
     assert [i.id for i in todos.items] == ["5", "1"]
 
@@ -76,7 +74,7 @@ def test_an_invalid_list_changes_nothing(bad):
     with pytest.raises(TodoError):
         todos.replace(bad)
     assert todos.items == before
-    assert todos.replace(entries((None, "乙", "pending")))[0].id == "2"  # The failed call used no ids.
+    assert todos.replace(entries((None, "乙", "pending")))[0].id == "2"
 
 
 def test_the_reminder_is_sent_only_while_something_is_unfinished():
@@ -96,7 +94,6 @@ async def test_the_tool_replaces_the_registry_list_and_reports_errors(tmp_path):
     )
     assert not result.is_error and "[>] 1. 读代码" in result.output and "已完成 0/2" in result.output
     assert result.details["total"] == 2 and [i.content for i in reg.todos.items] == ["读代码", "写测试"]
-    # A model may send ids as numbers.
     result = await reg.execute(todo_call("b", {"id": 1, "content": "读代码", "status": "completed"}))
     assert not result.is_error and [(i.id, i.status) for i in reg.todos.items] == [("1", "completed")]
     result = await reg.execute(todo_call("c", {"id": "7", "content": "乱写", "status": "pending"}))
@@ -148,13 +145,9 @@ async def test_snapshot_is_appended_once_when_the_list_changes_and_never_rewrite
     assert await conv.ask("开始") == "完成"
     first, second, third, fourth = (request[0] for request in provider.requests)
     assert not any(m.synthetic == REMINDER for m in first)
-    # The snapshot follows the todo_write result as the last message of the next request.
     assert second[-1].synthetic == REMINDER and "[>] 1. 甲" in second[-1].text and second[-2].role == "tool"
-    # The same list is not told again; with every item done there is nothing left to tell.
     assert [m.text for m in fourth if m.synthetic == REMINDER] == [second[-1].text]
-    # Each request starts with the whole of the one before it, so a cache of that request is reused.
     assert second[: len(first)] == first and third[: len(second)] == second and fourth[: len(third)] == third
-    # The stable prompt, the supplements and the tools are the same in every request.
     assert len({request[1].stable for request in provider.requests}) == 1
     assert len({request[1].supplements for request in provider.requests}) == 1
     assert len({tuple(d.name for d in request[2]) for request in provider.requests}) == 1
@@ -184,7 +177,7 @@ async def test_the_list_is_recorded_restored_on_resume_and_emptied_by_clear(tmp_
     await drain(other.resume(session_id))
     assert [(i.id, i.status) for i in other.registry.todos.items] == [("1", "completed"), ("2", "pending")]
     other.registry.todos.replace(entries((None, "丙", "pending")))
-    assert other.registry.todos.items[0].id == "3"  # Numbering goes on after the restored ids.
+    assert other.registry.todos.items[0].id == "3"
     await other.clear()
     assert other.registry.todos.items == ()
     await other.close()
@@ -206,7 +199,6 @@ async def test_rewinding_the_conversation_steps_the_list_back(tmp_path):
     assert [(i.content, i.status) for i in conv.registry.todos.items] == [("甲", "in_progress")]
     session_id = conv.session_id
     await conv.close()
-    # The transcript replays to the same list.
     other = make(tmp_path, SequenceProvider())
     await drain(other.resume(session_id))
     assert [(i.content, i.status) for i in other.registry.todos.items] == [("甲", "in_progress")]
@@ -230,7 +222,7 @@ def test_loading_follows_rewinds_and_compactions(tmp_path):
         message_record(user("二")),
         message_record(assistant("改", [])),
         todo_line(4, second),
-        rewind_record(3, "id"),  # Back to before the second change.
+        rewind_record(3, "id"),
     ]
     for line in lines:
         assert transcript.append(line) is None
@@ -242,7 +234,6 @@ def test_loading_follows_rewinds_and_compactions(tmp_path):
     for line in [todo_line(4, second), compact_record(user("摘要"), 0, None), rewind_record(1, "id")]:
         assert transcript.append(line) is None
     transcript.close()
-    # A compaction keeps the latest list; indexes from before it no longer count.
     assert load_session(session.transcript_path).todos == (second,)
 
 
@@ -314,7 +305,6 @@ async def test_the_panel_above_the_prompt_follows_the_list_and_goes_after_the_ne
 
         await send("继续")
         assert panel.display and str(panel.render()) == "✓ 清单已完成 2 项"
-        # The finished list stays until the user moves on.
         await send("下一件事")
         assert not panel.display
 

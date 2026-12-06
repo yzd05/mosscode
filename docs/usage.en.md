@@ -8,13 +8,12 @@ The README covers the essentials. This page has the installation details, the co
 
 This installs two identical commands, `moss` and `mosscode`, usable from any directory. If uv warns that `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) is not on PATH, run `uv tool update-shell` and open a new terminal. `moss doctor` checks the installation, PATH, configuration and helper tools offline; pass `--ping` (optionally `--provider <name>`) to send one minimal probe and verify model connectivity.
 
-Upgrade with `uv tool upgrade mosscode` and uninstall with `uv tool uninstall mosscode`. `pipx install mosscode` also works.
+Upgrade with `uv tool upgrade mosscode` and uninstall with `uv tool uninstall mosscode`. `pipx install mosscode` also works. To enable `moss acp` for IDEs, install the optional extra: `uv tool install "mosscode[acp]"`.
 
 MossCode runs on Windows, Linux and macOS. Day-to-day development happens on Windows (Windows Terminal), and CI runs the full test suite on all three systems.
 
 - **Search**: ripgrep (`rg`) on PATH is used when present, with a built-in fallback.
 - **Commands on Windows**: Git for Windows is recommended, because commands run in Git Bash when it is available.
-- **Agent teams**: split panes need Windows Terminal or tmux; otherwise members run in-process.
 
 It can also run in a Docker container, so that commands only reach the mounted project directory ([running in a container](reference/container.md)).
 
@@ -30,7 +29,7 @@ Installing from source, development and tests: [contributing](../CONTRIBUTING.md
 
 ### Models
 
-On first run without a configuration, `moss` guides you in the terminal: it can follow an existing Claude Code or Codex setup directly, start from a built-in provider preset (DeepSeek, Kimi, GLM, Qwen, OpenRouter, Anthropic, OpenAI), or prompt for custom endpoint settings, writing `~/.mosscode/config.yaml` before opening the interface. `moss setup` runs the same wizard at any time without overwriting an existing file, and `moss setup --add` appends a new provider while preserving existing settings and comments.
+If a standard API key environment variable is set (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, etc., with optional `MOSSCODE_MODEL`), MossCode starts immediately without a config file. Otherwise, on first run without a configuration, `moss` guides you in the terminal: it can follow an existing Claude Code or Codex setup directly, detect local Ollama / LM Studio servers, start from a built-in provider preset, or prompt for custom endpoint settings, writing `~/.mosscode/config.yaml` before opening the interface. Use `/connect` in-session, `moss setup`, or `moss setup --add` (appends a new provider while preserving comments), and `moss config` to inspect the active configuration summary.
 
 Credentials go to the system credential store by default (Windows Credential Manager, macOS Keychain, Linux Secret Service), and the configuration only stores their name. You can also reference an environment variable, or put the key in the file in plain text.
 
@@ -88,9 +87,6 @@ Common top-level options:
 | `run_budget` | off | Shared per-run cap on model `requests` and `tokens` ([model providers](reference/providers.md)) |
 | `worktree_links` | `[]` | Paths (relative to the repository root) linked into every git worktree, such as `node_modules` or `.venv` |
 | `worktree_stale_hours` | `24` | Hours after which unchanged worktrees left by sub-agents are removed; `0` turns this off |
-| `teammate_mode` | `auto` | Where team members run: `auto`, `in-process`, `windows-terminal`, `tmux` |
-| `team_max_members` | `4` | Members per team, 1–8 |
-| `coordinator_mode` | `false` | Coordinator mode switch; also needs `MOSSCODE_COORDINATOR_MODE=1` |
 | `todo_tool` | `true` | Offer `todo_write`, the task list the model keeps during multi-step work, shown above the prompt |
 | `goal_max_turns` | `30` | Turns `/goal` runs on its own before pausing, 1–1000 |
 | `goal_provider` | `memory_provider` or the current provider | Provider that judges whether a `/goal` is met |
@@ -100,7 +96,7 @@ Common top-level options:
 
 ### Configuration files
 
-Permissions, MCP, project instructions, skills, hooks, sub-agents, plugins and worktrees each have their own files:
+Permissions, MCP, project instructions, skills, hooks, sub-agents and worktrees each have their own files:
 
 | File | Purpose | Details |
 | --- | --- | --- |
@@ -110,7 +106,6 @@ Permissions, MCP, project instructions, skills, hooks, sub-agents, plugins and w
 | `~/.mosscode/skills/<name>/`, `.mosscode/skills/<name>/`, shared `.agents/skills/` | Skills: a `SKILL.md` procedure and optional `tool.json` script tools | [skills](reference/skills.md) |
 | `~/.mosscode/hooks.yaml`, `.mosscode/hooks.yaml`, `.mosscode/hooks.local.yaml` | Hooks around sessions, turns, requests and tool calls; project hooks need confirmation | [hooks](reference/hooks.md) |
 | `~/.mosscode/agents/<name>.md`, `.mosscode/agents/<name>.md` | Sub-agent definitions: name, description, tools, model, turns and permission mode in the front matter, the system prompt in the body | [sub-agents](reference/subagents.md) |
-| `~/.mosscode/plugins.yaml`, `.mosscode/plugins.yaml` | Plugins bundling skills, commands, sub-agents, MCP and hooks; compatible with Claude Code plugins | [plugins](reference/plugins.md) |
 | `.worktreeinclude` (repository root) | Ignored files, in `.gitignore` syntax, to copy into new worktrees, such as `.env` | [git worktrees](reference/worktree.md) |
 
 ## Starting MossCode
@@ -144,7 +139,7 @@ Describe the task in plain language, for example "read README.md and explain the
 | Shift+Tab | Cycle permission modes default → acceptEdits → plan |
 | Ctrl+O | Expand or collapse thinking blocks and full tool outputs / diffs |
 | Ctrl+B | Move the running foreground command or sub-agent to the background |
-| Ctrl+T | Toggle the agent team member panel |
+| Alt+M | Open the searchable model picker |
 | Esc / Ctrl+C | Cancel generation; with queued messages, the first Esc only brings them back to the prompt; during an approval, Esc refuses the call |
 | Esc Esc | When idle with an empty prompt, open `/rewind` |
 | Ctrl+Q | Quit |
@@ -160,7 +155,8 @@ Describe the task in plain language, for example "read README.md and explain the
 | `/rename <title>` | Rename the current session title |
 | `/fork [title]` | Branch the current session into a new session copy and switch to it, keeping the original intact |
 | `/memory [name]` | Loaded project instruction files and memory notes; with a name, that note in full |
-| `/model [name\|model]` | Switch provider or model (`/model <provider>`, `/model <provider>/<model>`, or `:<model>`); conversation is kept |
+| `/connect [preset]` (alias `/setup`) | Connect a local model, follow an external setup, or add a provider preset and reload immediately |
+| `/model [name\|model]` | Search and switch provider or model (`/model <provider>`, `/model <provider>/<model>`, or `:<model>`); conversation is kept |
 | `/thinking [level]` | Thinking effort for this session (off, low, medium, high, or `default`) |
 | `/plan [task]` | Read-only investigation and planning; the plan runs after you approve it |
 | `/do [task]` | Leave plan mode |
@@ -168,14 +164,11 @@ Describe the task in plain language, for example "read README.md and explain the
 | `/sandbox [on\|off]` | Sandbox boundaries and recent blocks; switch it for this session |
 | `/mcp [name]` | MCP server status, or one server's tools |
 | `/status` | Model, mode, context, usage and estimated cost, session, MCP, memory, hooks and sub-agents |
-| `/skills`, `/hooks`, `/agents`, `/plugins` | List and inspect skills, hooks, sub-agent definitions and plugins |
+| `/skills`, `/hooks`, `/agents` | List and inspect skills, hooks and sub-agent definitions |
 | `/tasks [id\|stop id]` | Background sub-agents and commands |
 | `/worktree` | MossCode's git worktrees: list, create, remove, clean |
-| `/team` | Agent teams of this project |
-| `/swarm [on\|off\|task]` | Toggle multi-agent coordinator mode, or start a coordinated team run immediately with `task` |
 | `/todo` | The model's current task list |
 | `/goal [condition\|clear]` | Set a completion condition the session keeps working towards |
-| `/loop [interval] <prompt>` | Repeat a prompt or slash command on a schedule whenever the session is idle (`list`, `stop <id\|all>`) |
 | `/<skill> [arguments]` | Run a skill, such as the built-in `/commit`, `/init`, `/review`, `/test` |
 | `/exit` | Quit and clean up |
 
@@ -207,13 +200,6 @@ Path checks are an application-level limit, not a sandbox.
 
 **Plan mode**: enter with `/plan task` or Shift+Tab. The model may only read and run read-only commands, then submits a plan with `exit_plan_mode`; once approved, the same task continues with all tools.
 
-**Agent teams**: for larger tasks that split into parallel parts, the model can lead a team.
-
-- Shared tasks record their dependencies.
-- Up to four members each work in their own git worktree and report by message.
-- When all are done, their branches are merged one by one after you confirm.
-- In Windows Terminal, members appear in split panes.
-
 ## Web tools
 
 `web_fetch` reads a web page (HTML turned into Markdown, long pages in parts). `web_search` is available when a search service is configured (`web_search` in `config.yaml`; Tavily for now).
@@ -224,7 +210,7 @@ Both send addresses or queries outside, so each new domain and each search needs
 
 - By default, path checks are an application-level limit and approved commands run with your permissions. For operating-system isolation, enable the built-in command sandbox (`sandbox.mode: on` or `--sandbox`; see [command sandbox](reference/sandbox.md)) or run MossCode in Docker / a dev container ([running in a container](reference/container.md)).
 - Web pages and search results are untrusted data, and the model is told not to follow instructions in them; still read its answers with care after it visits an unfamiliar site.
-- Hooks, MCP configuration, project configurations and plugin declarations in a project can start programs or redirect requests: project-level files need your confirmation before they take effect, and `.mcp.json` is not read by default. Look at the files under `.mosscode/` before opening an unfamiliar repository.
+- Hooks, MCP configuration and project configurations in a project can start programs or redirect requests: project-level files need your confirmation before they take effect, and `.mcp.json` is not read by default. Look at the files under `.mosscode/` before opening an unfamiliar repository.
 - Per-run model request and token quotas can be bounded via `run_budget`; external audit logging can be wired through lifecycle hooks.
 
 ## Headless mode
@@ -238,4 +224,4 @@ Get-Content error.log | moss -p "explain this error"
 
 `-p` (`--prompt`) runs one task and exits; piped input is appended to the task. It never waits for approval: calls that need one return `approval_required` and the model adjusts.
 
-`--output-format` is `text`, `json` or `stream-json`. Unconfirmed project hooks and plugins are not loaded unless trusted with `--trust-project-hooks` or `--trust-project-plugins`.
+`--output-format` is `text`, `json` or `stream-json`. Unconfirmed project hooks and MCP servers are not loaded unless trusted with `--trust-project-hooks` or `--trust-project-mcp`.

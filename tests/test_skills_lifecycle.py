@@ -70,11 +70,10 @@ async def _run_slash(conv, text: str, ui: FakeUI | None = None) -> FakeUI:
 async def test_sixty_kb_valid_skill_activates_under_64_kib_active_limit(tmp_path: Path):
     assert ACTIVE_LIMIT == 65536
     skills_dir = tmp_path / "project" / ".mosscode" / "skills"
-    body_60k = "规程内容 ABCDEF1234567890\n" + ("x" * 60_000)  # ~60 KB UTF-8 bytes (< 64 KiB FILE_LIMIT)
+    body_60k = "规程内容 ABCDEF1234567890\n" + ("x" * 60_000)
     skill_path = _write_skill(skills_dir, "heavy-sop", body_60k, with_tool=True) / "SKILL.md"
     assert 60_000 <= len(skill_path.read_bytes()) <= 65_536
 
-    # Also create a skill whose $ARGUMENTS expansion exceeds 65,536 chars when invoked with long args.
     _write_skill(skills_dir, "over-limit", " ".join(["$ARGUMENTS"] * 20))
 
     provider, conv, _ = _make_conv(
@@ -90,7 +89,6 @@ async def test_sixty_kb_valid_skill_activates_under_64_kib_active_limit(tmp_path
     assert [s.kind for s in supplements[:2]] == ["environment", "active-skills"]
     assert "规程内容 ABCDEF1234567890" in supplements[1].text
 
-    # Single skill whose rendered SOP exceeds ACTIVE_LIMIT is refused without evicting heavy-sop.
     with pytest.raises(ToolFailure) as exc:
         conv._load_skill("over-limit", "z" * 3500)
     assert exc.value.code == "skill_too_large"
@@ -106,21 +104,17 @@ async def test_multiple_skills_exceeding_limit_lru_evict_oldest_and_unregister_t
 
     _, conv, _ = _make_conv(tmp_path, skills_dir)
 
-    # Load alpha (~24 KB) then beta (~24 KB) -> ~48 KB <= 65,536, both fit.
     conv._load_skill("alpha", "v1")
     conv._load_skill("beta", "v1")
     assert conv.active_skills == ("alpha", "beta")
     assert {"skill__alpha__run", "skill__beta__run"} <= set(conv.registry.names())
 
-    # Refresh alpha so alpha becomes MRU and beta becomes LRU!
     refreshed_msg, refreshed_details = conv._load_skill("alpha", "v2")
     assert refreshed_msg.startswith("已刷新 Skill alpha")
     assert refreshed_details == {"skill": "alpha", "arguments": "v2", "refreshed": True}
-    # Prompt order stays ("alpha", "beta") for cache stability, while LRU order is ("beta", "alpha").
     assert conv.active_skills == ("alpha", "beta")
     assert conv._agent.active_skills.lru_names == ("beta", "alpha")
 
-    # Loading gamma (~24 KB -> total ~72 KB > 65,536) must evict LRU "beta" (NOT recently refreshed "alpha"!).
     out, details = conv._load_skill("gamma", "v1")
     assert details["evicted"] == ["beta"]
     assert "自动卸载：beta" in out
@@ -128,7 +122,6 @@ async def test_multiple_skills_exceeding_limit_lru_evict_oldest_and_unregister_t
     assert "skill__beta__run" not in conv.registry.names()
     assert {"skill__alpha__run", "skill__gamma__run"} <= set(conv.registry.names())
 
-    # Loading delta (~24 KB) now evicts "alpha" (older than "gamma").
     out2, details2 = conv._load_skill("delta", "v1")
     assert details2["evicted"] == ["alpha"]
     assert "自动卸载：alpha" in out2
@@ -157,7 +150,6 @@ async def test_load_skill_unload_param_and_slash_skills_unload(tmp_path: Path):
     assert conv.active_skills == ("alpha", "beta")
     assert {"skill__alpha__run", "skill__beta__run"} <= set(conv.registry.names())
 
-    # Model unloads alpha via load_skill(name="alpha", unload=True) during a turn.
     await drain(conv.reply("卸载 alpha"))
     assert conv.active_skills == ("beta",)
     assert "skill__alpha__run" not in conv.registry.names()
@@ -165,24 +157,20 @@ async def test_load_skill_unload_param_and_slash_skills_unload(tmp_path: Path):
     unload_result = conv.history[-2].tool_results[0]
     assert not unload_result.is_error and "已卸载 Skill alpha" in unload_result.output
 
-    # Autocomplete offers "unload beta" while beta is active.
     commands, _ = BUILTIN.with_skills(conv.skills)
     hints = [h.value for h in commands.matches(CommandContext(conv, FakeUI(), commands), "/skills unload ")]
     assert hints == ["/skills unload beta"]
 
-    # User unloads beta manually via `/skills unload beta`.
     ui = await _run_slash(conv, "/skills unload beta")
     assert ui.notes == ["└ 已卸载 Skill beta。"]
     assert ("refresh",) in ui.calls
     assert conv.active_skills == ()
     assert "skill__beta__run" not in conv.registry.names()
 
-    # Subsequent request has no <active-skills> supplement at all.
     await drain(conv.reply("继续"))
     last_supplements = [s.kind for s in provider.requests[-1][1].supplements]
     assert "active-skills" not in last_supplements
 
-    # Unloading an inactive known skill or unknown skill via /skills unload reports clearly.
     assert (await _run_slash(conv, "/skills unload beta")).notes == ["Skill beta 当前未激活。"]
     assert (await _run_slash(conv, "/skills unload missing")).notes == ["未找到已激活的 Skill missing。"]
     assert (await _run_slash(conv, "/skills unload")).notes == ["用法：/skills unload <名称>"]
@@ -198,16 +186,13 @@ async def test_rewind_restores_active_skills_tools_meter_and_persisted_checkpoin
     _, conv, project = _make_conv(
         tmp_path,
         skills_dir,
-        # Turn 1: load alpha("v1")
         response(calls=[_load_call("l1", "alpha", "v1")], usage=Usage(2_000, 100)),
         response("第一轮完", usage=Usage(2_500, 100)),
-        # Turn 2: load beta("v2") + write file note.txt
         response(
             calls=[_load_call("l2", "beta", "v2"), call("write_file", "w1", path="note.txt", content="t2")],
             usage=Usage(3_500, 100),
         ),
         response("第二轮完", usage=Usage(4_000, 100)),
-        # Turn 3: load gamma("v3") -> LRU-evicts alpha!
         response(calls=[_load_call("l3", "gamma", "v3")], usage=Usage(5_000, 100)),
         response("第三轮完", usage=Usage(5_500, 100)),
     )
@@ -222,16 +207,14 @@ async def test_rewind_restores_active_skills_tools_meter_and_persisted_checkpoin
     assert {"skill__beta__run", "skill__gamma__run"} <= set(conv.registry.names())
     assert conv._agent.meter.anchor is not None
 
-    # Check persisted Snapshot carries active_skills and old records default to ().
     assert parse_active_skills(None) == ()
     assert parse_active_skills([["alpha", "v1"]]) == (("alpha", "v1"),)
     assert Snapshot("m", "note.txt", None).active_skills == ()
     assert conv.checkpoints.snapshots[0].active_skills == (("alpha", "v1"),)
 
-    points = conv.rewind_points()  # [Turn 3, Turn 2, Turn 1]
+    points = conv.rewind_points()
     assert [p.message.text for p in points] == ["第三轮", "第二轮", "第一轮"]
 
-    # Rewind before Turn 3: restores ("alpha", "beta") (re-registering evicted alpha's tool & dropping gamma's!).
     await conv.rewind(points[0].message.id, code=False, conversation=True)
     assert conv.active_skills == ("alpha", "beta")
     assert [item.arguments for item in conv._agent.active_skills.items()] == ["v1", "v2"]
@@ -239,14 +222,12 @@ async def test_rewind_restores_active_skills_tools_meter_and_persisted_checkpoin
     assert {"skill__alpha__run", "skill__beta__run"} <= set(conv.registry.names())
     assert conv._agent.meter.anchor is None
 
-    # Rewind before Turn 2 (code + conversation): restores ("alpha",), removes beta's tool & deletes note.txt.
     await conv.rewind(points[1].message.id, code=True, conversation=True)
     assert conv.active_skills == ("alpha",)
     assert not (project / "note.txt").exists()
     assert "skill__alpha__run" in conv.registry.names()
     assert "skill__beta__run" not in conv.registry.names()
 
-    # Resume from transcript preserves post-rewind skill state (only alpha, NOT beta/gamma).
     session_id = conv.session_id
     await conv.close()
     _, resumed_conv, _ = _make_conv(tmp_path, skills_dir)
@@ -255,7 +236,6 @@ async def test_rewind_restores_active_skills_tools_meter_and_persisted_checkpoin
     assert "skill__alpha__run" in resumed_conv.registry.names()
     assert "skill__beta__run" not in resumed_conv.registry.names()
 
-    # Rewind before Turn 1 on resumed conversation: clears alpha and its tool too.
     first_point = resumed_conv.rewind_points()[0]
     await resumed_conv.rewind(first_point.message.id, code=False, conversation=True)
     assert resumed_conv.active_skills == ()
@@ -268,7 +248,6 @@ async def test_lru_eviction_and_refresh_recency_persist_accurately_across_resume
     for name in ("alpha", "beta", "gamma", "delta"):
         _write_skill(skills_dir, name, f"{name}: $ARGUMENTS\n" + ("x" * 24_000), with_tool=True)
 
-    # Case 1: load alpha -> load beta -> refresh alpha (MRU) -> load gamma (evicts beta) -> /resume
     _, conv1, _ = _make_conv(
         tmp_path,
         skills_dir,
@@ -291,7 +270,6 @@ async def test_lru_eviction_and_refresh_recency_persist_accurately_across_resume
     assert "skill__beta__run" not in resumed1.registry.names()
     assert {"skill__alpha__run", "skill__gamma__run"} <= set(resumed1.registry.names())
 
-    # Post-resume rewind before Turn 2 restores ("alpha", "beta") with alpha="v1"!
     turn2_pt = resumed1.rewind_points()[0]
     await resumed1.rewind(turn2_pt.message.id, code=False, conversation=True)
     assert resumed1.active_skills == ("alpha", "beta")
@@ -300,7 +278,6 @@ async def test_lru_eviction_and_refresh_recency_persist_accurately_across_resume
     assert {"skill__alpha__run", "skill__beta__run"} <= set(resumed1.registry.names())
     await resumed1.close()
 
-    # Case 2: load alpha -> load beta -> load gamma (evicts alpha) -> unload gamma -> /resume (only beta stays!)
     tmp_case2 = tmp_path / "case2"
     skills_dir2 = tmp_case2 / "project" / ".mosscode" / "skills"
     for name in ("alpha", "beta", "gamma"):
@@ -332,7 +309,6 @@ async def test_lru_eviction_and_refresh_recency_persist_accurately_across_resume
     assert "skill__beta__run" in resumed2.registry.names()
     await resumed2.close()
 
-    # Case 3: load alpha -> load beta -> refresh alpha (no eviction yet) -> /resume -> load delta evicts beta (LRU)!
     tmp_case3 = tmp_path / "case3"
     skills_dir3 = tmp_case3 / "project" / ".mosscode" / "skills"
     for name in ("alpha", "beta", "delta"):
@@ -377,8 +353,8 @@ def test_checkpoints_load_defaults_missing_active_skills_on_legacy_snapshots(tmp
 
 async def test_status_context_line_formats_reported_mixed_and_estimated_sources(tmp_path: Path):
     skills_dir = tmp_path / "project" / ".mosscode" / "skills"
-    _write_skill(skills_dir, "note-sop", "简短规程" * 100)  # No exclusive tools -> anchor kept on load/unload!
-    budget = ContextBudget.for_provider(100_000, 20_000)  # effective = 80,000, auto_threshold = 67,000
+    _write_skill(skills_dir, "note-sop", "简短规程" * 100)
+    budget = ContextBudget.for_provider(100_000, 20_000)
 
     _, conv, _ = _make_conv(
         tmp_path,
@@ -387,16 +363,13 @@ async def test_status_context_line_formats_reported_mixed_and_estimated_sources(
     )
     conv._agent.budget = budget
 
-    # 1. Before any request: "尚未发送请求"
     assert _context_line(conv) == "尚未发送请求"
 
-    # 2. Right after server-reported usage with no subsequent changes: "服务端返回" (no "约 ")
     await conv.ask("你好")
     snap_reported = conv.context_snapshot()
     assert snap_reported.source == "reported" and snap_reported.tokens == 16_000
     assert _context_line(conv) == "16,000 / 80,000 Token（20%，服务端返回），自动压缩阈值 67,000；已压缩 0 次"
 
-    # 3. Loading a tool-less skill adds <active-skills> supplement tokens -> "mixed" (+delta)
     conv._load_skill("note-sop", "")
     snap_mixed = conv.context_snapshot()
     assert snap_mixed.source == "mixed"
@@ -409,7 +382,6 @@ async def test_status_context_line_formats_reported_mixed_and_estimated_sources(
     assert _context_line(conv) == expected_mixed
     assert expected_mixed in status_report(CommandContext(conv, FakeUI(), BUILTIN))
 
-    # 4. Entering plan mode changes tool definitions, invalidating anchor -> "estimated"
     conv.set_mode("plan")
     snap_est = conv.context_snapshot()
     assert snap_est.source == "estimated"

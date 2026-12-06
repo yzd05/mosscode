@@ -298,9 +298,6 @@ def _java_sig_start_byte(node) -> int:
     return node.start_byte
 
 
-# Language-specific Tree-sitter symbol extractors ------------------------------------------
-
-
 def _extract_python_ts(source: bytes, root_node) -> tuple[list[SymbolDef], set[tuple[int, int]]]:
     defs: list[SymbolDef] = []
     def_spans: set[tuple[int, int]] = set()
@@ -1332,7 +1329,7 @@ def _extract_c_cpp(source: bytes, root_node) -> tuple[list[SymbolDef], set[tuple
                 if name_node is None:
                     continue
                 if inner.type == "preproc_def" and (val_node is None or not _node_text(source, val_node).strip()):
-                    continue  # Skip empty include-guard #define FOO_H.
+                    continue
                 name = _node_text(source, name_node)
                 def_spans.add((name_node.start_byte, name_node.end_byte))
                 end_line = max(inner.start_point[0] + 1, inner.end_point[0] + (1 if inner.end_point[1] > 0 else 0))
@@ -1481,9 +1478,6 @@ def parse_file_symbols(path: Path) -> tuple[tuple[SymbolDef, ...], frozenset[str
     return defs, refs
 
 
-# Workspace discovery (.gitignore + boundary + permission filter) --------------------------
-
-
 class _Ignore:
     """Layered .gitignore evaluation matching tools/search_worker.py."""
 
@@ -1622,9 +1616,6 @@ def collect_repo_files(
         if _is_non_binary_source(resolved_file):
             selected.append(resolved_file)
     return selected
-
-
-# Personalized PageRank & Token-Budget Map Packing -----------------------------------------
 
 
 def _subtokens(identifier: str) -> set[str]:
@@ -1812,7 +1803,6 @@ def build_repo_map(
     exact_q, all_q = tokenize_query(query)
     focus_set = _resolve_focus_keys(focus_files, root_resolved, target_resolved, indexed_by_norm, all_files)
 
-    # Directed dependency graph edges[src][dst] and per-symbol edge weights for symbol-level attribution.
     edges: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     sym_edge_weights: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
 
@@ -1837,7 +1827,6 @@ def build_repo_map(
                     edges[src][dst] += w
                     sym_edge_weights[src].append((dst, sym, w))
 
-    # Personalization vector.
     pers: dict[str, float] = {}
     for rel in all_files:
         score = 1.0
@@ -1856,7 +1845,6 @@ def build_repo_map(
 
     file_rank = personalized_pagerank(all_files, edges, pers)
 
-    # Attribute inbound PageRank flow to individual (dst, sym_name) targets.
     sym_inbound_flow: dict[tuple[str, str], float] = defaultdict(float)
     for src, triples in sym_edge_weights.items():
         out_total = sum(edges[src].values())
@@ -1866,7 +1854,6 @@ def build_repo_map(
         for dst, sym_name, w in triples:
             sym_inbound_flow[(dst, sym_name)] += src_flow * w
 
-    # Score every symbol and find enclosing depth-0 parent index per file so nested methods keep their header.
     parent_index: dict[tuple[str, int], int] = {}
     scored_symbols: list[tuple[float, float, int, str, int]] = []
 
@@ -1949,7 +1936,6 @@ def build_repo_map(
         text, f_cnt, s_cnt, tok_cnt = best
         return RepoMapResult(text, len(all_files), f_cnt, total_symbols, s_cnt, tok_cnt, True)
 
-    # Ultra-tight fallback if even a single symbol + footer exceeded max_tokens.
     minimal_text, f_cnt, s_cnt = render_prefix(1, with_footer=False)
     while len(minimal_text) > 32 and estimate_text(minimal_text) > max_tokens:
         minimal_text = minimal_text[: len(minimal_text) - 16].rstrip() + "…"

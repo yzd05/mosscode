@@ -33,7 +33,7 @@ def create_default_registry(
     """
     root = Path.cwd() if root is None else root
     policy = permissions or PermissionPolicy(root, mode=permission_mode, load=load_permissions)
-    state = FileState()  # Shared so edits can see what read_file returned.
+    state = FileState()
     tools = (
         ReadFile(root, state),
         WriteFile(root, state),
@@ -75,6 +75,5 @@ def web_tools(registry: ToolRegistry, root: Path) -> tuple:
 def shell_label(registry: ToolRegistry | None) -> str | None:
     """The execute_command shell's name, e.g. "Git Bash", for prompts and the UI."""
     tool = registry.get("execute_command") if registry is not None else None
-    # With the sandbox on, the model's commands may run in another shell than the user's ! commands.
     shell = getattr(tool, "command_shell", None) or getattr(tool, "shell", None)
     return shell.label if isinstance(shell, Shell) else None

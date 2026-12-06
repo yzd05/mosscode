@@ -20,7 +20,6 @@ class TodoParams(Params):
 
 class TodoWrite(Tool):
     name = "todo_write"
-    # It changes only this agent's in-memory checklist: no approval, plan mode included.
     read_only = True
     description = (
         "更新本次任务的清单（整表替换）：传入完整的新清单，省略的项即被删除，传入空列表清空清单。"

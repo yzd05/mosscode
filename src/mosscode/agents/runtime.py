@@ -26,31 +26,17 @@ if TYPE_CHECKING:
     from ..worktree import Created, WorktreeManager
 
 AGENT_TOOL = "agent"
-# Never for a sub-agent. Removed from a definition's tools; a fork keeps them offered (cache) but refused.
-# The team tools too (tools/team.py TEAM_TOOLS); a member gets its own versions as extra tools.
 GLOBAL_BAN = frozenset(
     {
         AGENT_TOOL,
-        "ask_user",  # Only the main conversation asks the user.
+        "ask_user",
         "load_skill",
         "memory",
         "exit_plan_mode",
         "task_output",
         "task_stop",
-        "team_create",
-        "team_spawn",
-        "team_merge",
-        "team_delete",
-        "team_task_create",
-        "team_task_get",
-        "team_task_list",
-        "team_task_update",
-        "send_message",
-        "post_board",
-        "read_board",
     }
 )
-# What an isolated sub-agent can have (create_default_registry, rooted in its worktree).
 WORKSPACE_TOOLS = frozenset(
     {
         "read_file",
@@ -63,12 +49,12 @@ WORKSPACE_TOOLS = frozenset(
         "exit_plan_mode",
         "web_fetch",
         "web_search",
-        "todo_write",  # Its list lives on the sub-agent's own registry, not in the main directory.
+        "todo_write",
     }
 )
 AUTO_BACKGROUND = 120.0
 MAX_BACKGROUND = 4
-FORK_PLACEHOLDER = "已在后台分出 Fork 处理。"  # The same for every call, so sibling forks share a prefix.
+FORK_PLACEHOLDER = "已在后台分出 Fork 处理。"
 FORK_DIRECTIVE = """<fork-directive>
 你是从上面的对话中分出的 Fork 子 Agent，在后台独立完成下面的任务，你的回复不会直接给用户看。
 - 不要再创建子 Agent（agent 工具对你不可用），不要调用 memory、load_skill；
@@ -123,25 +109,16 @@ def describe_call(call, root: Path | None = None) -> str:
         args = {}
     value, key = "", ""
     if isinstance(args, dict):
-        if call.name == "post_board":
-            value = str(args.get("summary") or args.get("body") or "")
-        elif call.name == "read_board":
-            seqs = args.get("seqs")
-            if isinstance(seqs, list) and seqs:
-                value = " ".join(f"#{item}" for item in seqs[:8])
-            elif args.get("since") is not None:
-                value = f"since #{args['since']}"
+        if call.name == "repo_map":
+            keys = ("query", "path")
+        elif call.name in {"glob", "grep"}:
+            keys = ("pattern", "path")
         else:
-            if call.name == "repo_map":
-                keys = ("query", "path")
-            elif call.name in {"glob", "grep"}:
-                keys = ("pattern", "path")
-            else:
-                keys = ("path", "pattern", "command", "name")
-            key = next((key for key in keys if args.get(key)), "")
-            value = str(args[key]) if key else ""
+            keys = ("path", "pattern", "command", "name")
+        key = next((key for key in keys if args.get(key)), "")
+        value = str(args[key]) if key else ""
     if key == "path":
-        try:  # Paths inside the project read as relative, so the file name survives the width limit.
+        try:
             value = str(Path(value).relative_to(root or Path.cwd()))
         except ValueError:
             pass
@@ -152,11 +129,6 @@ def describe_call(call, root: Path | None = None) -> str:
 
 
 def stats(task: Task) -> str:
-    if task.loop is not None:
-        return (
-            f"每 {task.loop.interval_text}，已运行 {task.loop.runs}/{task.loop.max_runs} 次，"
-            f"已持续 {task.elapsed:.0f} 秒"
-        )
     if task.command is not None:
         from ..tools.background import size_text
 
@@ -246,8 +218,6 @@ class SubAgents:
     def main(self) -> AgentLoop:
         return self.conversation._agent
 
-    # Building ------------------------------------------------------------------------------
-
     def model_for(self, model: str | None) -> str | None:
         """A Claude Code model name (sonnet, claude-...) with no provider of that name means the current model."""
         conversation = self.conversation
@@ -310,7 +280,7 @@ class SubAgents:
 
         loop.on_usage = counted
         loop.run_budget = main.run_budget
-        loop.registry.task_id = task.id  # Its background commands end with it.
+        loop.registry.task_id = task.id
         conversation = self.conversation
         session = conversation.session
         if conversation.persist and session is not None:
@@ -371,7 +341,7 @@ class SubAgents:
             from ..tools.background import share
 
             shell = getattr(main.registry.get("execute_command"), "shell", None)
-            todo = main.registry.get("todo_write") is not None  # Only when the main conversation has it.
+            todo = main.registry.get("todo_write") is not None
             fresh = create_default_registry(
                 root, permissions=policy, shell=shell if shell is not None else "auto", todo=todo
             )
@@ -445,11 +415,9 @@ class SubAgents:
         loop._sent = dict(main._sent)
         loop.budget, loop.auto_compact, loop.session = main.budget, main.auto_compact, main.session
         loop.context_collapse = main.context_collapse
-        loop.history = fork_history(main.projected())  # Collapsed turns as the main conversation sends them.
+        loop.history = fork_history(main.projected())
         self.attach(task, loop)
         return loop
-
-    # Running -------------------------------------------------------------------------------
 
     async def start_hooks(self, task: Task, prompt: str) -> str:
         """subagent_start; its prompt and feedback go before the sub-agent's first message."""
@@ -521,7 +489,7 @@ class SubAgents:
                 parent.respond(event.id, "deny")
                 self._prune_approvals(task)
         else:
-            parent.requests.put_nowait(event)  # The main tool batch shows it.
+            parent.requests.put_nowait(event)
 
     def _settle_approvals(self, task: Task) -> None:
         if self.main.registry is None:
@@ -671,13 +639,13 @@ class SubAgents:
             except asyncio.CancelledError:
                 report = f"[工作树] 结束处理被中断；{meta.name} 留在磁盘上，用 /worktree 查看。"
                 task.worktree["outcome"] = "已保留"
-            except Exception as exc:  # A broken repository: keep everything and say so.
+            except Exception as exc:
                 report = f"[工作树] 结束处理失败（{exc}）；{meta.name} 留在磁盘上，用 /worktree 查看。"
                 task.worktree["outcome"] = "已保留"
             if created.warnings:
                 report = "[工作树] 初始化提示：" + "；".join(created.warnings) + "\n" + report
             task.worktree["report"] = report
-            if text is None:  # Cancelled: TaskManager keeps task.result.
+            if text is None:
                 task.result = (task.result or "[子 Agent 未完成：已取消]") + "\n\n" + report
             self.tasks.changed(task)
         return text + "\n\n" + report
@@ -688,7 +656,6 @@ class SubAgents:
         record = {"type": "task", "time": _now(), "id": task.id, "event": "end", "status": task.status}
         if task.command is not None:
             conversation._record({**record, "exit_code": task.command.exit_code})
-            # A sub-agent's or member's commands end with it and are its own business.
             if task.command.owner or task.notified:
                 return
             from ..tools.background import notification
@@ -731,8 +698,6 @@ class SubAgents:
             f"{usage.cached_input_tokens}），输出 {usage.output_tokens} Token，用时 {task.elapsed:.0f} 秒\n"
             f"结果：\n{result}\n</task-notification>\n以上是后台任务的结果；根据需要继续处理，或向用户报告。"
         )
-
-    # Entry points --------------------------------------------------------------------------
 
     async def call(
         self,
@@ -816,7 +781,7 @@ class SubAgents:
             )
         except asyncio.CancelledError:
             self._settle_approvals(task)
-            job.cancel()  # Cancelling the turn cancels its foreground sub-agents.
+            job.cancel()
             await asyncio.gather(job, return_exceptions=True)
             return task.result or unfinished("已取消", loop), {"task": task.id, "cancelled": True}
         finally:
@@ -826,7 +791,7 @@ class SubAgents:
             if task.worktree:
                 details["worktree"] = task.worktree["outcome"]
             return job.result(), details
-        self.move_to_background(task)  # ctrl+b or the timer.
+        self.move_to_background(task)
         return (
             f"已转入后台：任务 {task.id}，子 Agent {agent.name} 继续运行，完成后你会收到 <task-notification>；"
             "在此之前可以继续其他工作，不要重复做同一件事。"

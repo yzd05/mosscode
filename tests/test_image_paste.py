@@ -150,7 +150,6 @@ async def test_recalled_history_and_queued_messages_keep_their_images(monkeypatc
         assert app.conversation.queued == ("[图片 #2] ",)
         provider.release.set()
         await asyncio.wait_for(app._reply_task, timeout=5)
-        # The model finished before the queue could join, so it went out as the next request.
         await pilot.pause()
         await asyncio.wait_for(app._reply_task, timeout=5)
         steered = [m for m in app.conversation.history if m.role == "user"][-1]
@@ -181,7 +180,6 @@ async def test_pasted_image_paths_become_placeholders_but_other_pastes_stay_text
         app.post_message(events.Paste("notes.txt"))
         await settle(app, pilot)
         assert field.text == "notes.txt"
-        # A path typed by hand is just text.
         await send(app, pilot, "shot.png")
         assert layout(last_user(provider)) == ["shot.png"]
 

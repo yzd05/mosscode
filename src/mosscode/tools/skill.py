@@ -14,7 +14,7 @@ from ..messages import ToolDefinition
 from .base import Params, Tool, ToolFailure
 from .process import COMMAND_HEAD, COMMAND_TAIL, run_process
 
-FAILURE_TAIL = 2000  # Characters of stdout and stderr kept in a failure message.
+FAILURE_TAIL = 2000
 
 
 class LoadSkillParams(Params):
@@ -25,8 +25,8 @@ class LoadSkillParams(Params):
 
 class LoadSkill(Tool):
     name = "load_skill"
-    permission_kind = "load_skill"  # No approval; it only reads the skill's own files.
-    read_only = True  # Offered in plan mode as well.
+    permission_kind = "load_skill"
+    read_only = True
     description = (
         "加载或卸载一个 Skill（可复用的操作规程）。系统提示的 Skill 一节列出了可加载的名称和描述；"
         "用户的请求与某个描述相符时，先调用本工具，再按加载后的规程执行。"
@@ -81,7 +81,6 @@ class SkillTool(Tool):
         self.validator = check_schema(self.schema)
         self.command = spec.command
         self.timeout = spec.timeout
-        self.plugin = skill.plugin  # A plugin's skill: its ${CLAUDE_PLUGIN_ROOT} and friends, and their variables.
 
     def definition(self) -> ToolDefinition:
         return ToolDefinition(self.name, self.description, deepcopy(self.schema), self.prompt_summary)
@@ -92,19 +91,11 @@ class SkillTool(Tool):
         return json_arguments(self.validator, raw, "Skill 工具")
 
     def argv(self) -> list[str]:
-        """${SKILL_DIR} and ${PYTHON} substituted, and a plugin's variables."""
-        argv = [
+        """${SKILL_DIR} and ${PYTHON} substituted."""
+        return [
             part.replace("${SKILL_DIR}", str(self.directory)).replace("${PYTHON}", sys.executable)
             for part in self.command
         ]
-        if self.plugin is None:
-            return argv
-        from ..plugins import PluginError
-
-        try:
-            return [self.plugin.substitute(part, self.root) for part in argv]
-        except PluginError as exc:
-            raise ToolFailure("plugin_config", f"{exc}。未执行。") from None
 
     def _executable(self, first: str) -> str:
         if os.sep in first or "/" in first:
@@ -123,7 +114,6 @@ class SkillTool(Tool):
             "MOSSCODE_PROJECT_ROOT": str(self.root),
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
-            **(self.plugin.env(self.root) if self.plugin is not None else {}),
         }
         data = json.dumps(params.model_dump(), ensure_ascii=False).encode("utf-8")
         from ..sandbox import UNAVAILABLE_HINT, current

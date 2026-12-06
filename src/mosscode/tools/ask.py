@@ -45,7 +45,6 @@ def answers_text(questions: tuple[Question, ...], answers: tuple[Answer | None, 
         lines.append(f"{number}. {question.header}：{question.question}")
         lines.append(f"   回答：{describe_answer(answer)}")
     if any(answer is not None and answer.other for answer in answers):
-        # Free text may be "wait" or "explain first"; the model should follow it rather than the options.
         lines.append("\n“用户自己输入”的内容是用户的原话，照着做。")
     if any(answer is None for answer in answers):
         lines.append("\n未回答的问题按你的判断处理，并在最终回复中说明你的选择。")
@@ -54,7 +53,6 @@ def answers_text(questions: tuple[Question, ...], answers: tuple[Answer | None, 
 
 class AskUser(Tool):
     name = "ask_user"
-    # It changes nothing; the user's answer is the result. No approval, plan mode included.
     read_only = True
     description = (
         "向用户提出 1–4 个选择题并等待回答，本轮在回答后继续。每题 2–4 个选项，界面另外提供“其他”"

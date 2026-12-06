@@ -127,8 +127,6 @@ class MossCodeAcpAgent:
 
     def _schedule_initial_updates(self, session: AcpSession) -> None:
         async def _send_after_response() -> None:
-            # Yield enough event-loop turns so acp.Connection._run_request wakes from
-            # asyncio.wait({handler}) and writes the JSON-RPC response onto the transport first.
             await asyncio.sleep(0)
             await asyncio.sleep(0)
             if session._closed or self.sessions.get(session.session_id) is not session:

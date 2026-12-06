@@ -14,7 +14,6 @@ LIMIT = 30
 
 
 def download(url: str = SOURCE, *, transport: httpx.BaseTransport | None = None) -> bytes:
-    # httpx reads HTTPS_PROXY and friends from the environment.
     with httpx.Client(transport=transport, timeout=60, follow_redirects=True) as client:
         response = client.get(url)
         response.raise_for_status()
@@ -64,7 +63,6 @@ OFFICIAL = {provider for providers in HOST_PROVIDERS.values() for provider in pr
 
 
 def _rank(info: ModelInfo) -> tuple:
-    # The model makers' own services first; resellers and cloud regions list the same models many times over.
     return info.provider not in OFFICIAL, info.name.count("/"), info.name
 
 
@@ -146,6 +144,6 @@ def main(argv: list[str] | None = None) -> int:
         text = "\n".join(filter(None, [catalog.problem, text, _origin(catalog)]))
     try:
         print(text)
-    except UnicodeEncodeError:  # A console that cannot show every character.
+    except UnicodeEncodeError:
         print(text.encode(sys.stdout.encoding or "ascii", "replace").decode(sys.stdout.encoding or "ascii"))
     return code

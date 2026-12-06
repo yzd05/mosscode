@@ -7,9 +7,6 @@ from ..tool_core import (
     CURRENT_REGISTRY as CURRENT_REGISTRY,
 )
 from ..tool_core import (
-    DEFAULT_WITHHELD_MESSAGE as DEFAULT_WITHHELD_MESSAGE,
-)
-from ..tool_core import (
     HOOK_NOTE_LIMIT as HOOK_NOTE_LIMIT,
 )
 from ..tool_core import (
@@ -73,7 +70,6 @@ from ..tool_core import (
 __all__ = [
     "CURRENT_CALL",
     "CURRENT_REGISTRY",
-    "DEFAULT_WITHHELD_MESSAGE",
     "HOOK_NOTE_LIMIT",
     "IMAGES",
     "AllowAllPermissions",

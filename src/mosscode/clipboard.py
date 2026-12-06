@@ -13,10 +13,8 @@ from urllib.parse import unquote, urlsplit
 from .images import sniff
 
 TIMEOUT = 5.0
-# Asked for in this order: lossless first, BMP last because it is converted anyway.
 IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp")
 MISSING_TOOL = "读取剪贴板中的图片需要 wl-paste（Wayland）或 xclip（X11），请先安装。"
-# A quoted path, or a bare one where "\ " is an escaped space (macOS Terminal drags files in that way).
 TOKEN = re.compile(r'"([^"]+)"|\'([^\']+)\'|((?:\\ |\S)+)')
 
 
@@ -59,7 +57,6 @@ def _grab() -> Clipboard:
 
 
 def _linux() -> Clipboard:
-    # Pillow runs these same programs on Linux; calling them here gives a clearer error when neither exists.
     if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
         types = _run(["wl-paste", "--list-types"])
 
@@ -100,7 +97,7 @@ def _uri_files(text: str) -> list[Path]:
         parts = urlsplit(line.strip())
         if parts.scheme == "file":
             path = unquote(parts.path)
-            if re.match(r"/[A-Za-z]:", path):  # file:///C:/x on Windows
+            if re.match(r"/[A-Za-z]:", path):
                 path = path[1:]
             files.append(Path(path))
     return files

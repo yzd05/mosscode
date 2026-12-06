@@ -41,7 +41,7 @@ async def test_tool_rows_and_final_markdown_preserve_prompt_and_history(tmp_path
         entries = list(app.query(ChatEntry))
         assert entries[-1].body == "结果完成"
         assert answer_rows(app, entries[-1]) == ["结果完成"]
-        assert not entries[1].query_one(".message-row").display  # No empty assistant heading before tools.
+        assert not entries[1].query_one(".message-row").display
         assert app.focused is field and not field.disabled
         assert "⏵⏵ 跳过审批" in str(app.query_one("#status", Static).render())
         text = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
@@ -54,7 +54,6 @@ async def test_tool_rows_and_final_markdown_preserve_prompt_and_history(tmp_path
             spans = [s for s in segments if s.text == label]
             assert spans and all(s.style.color.name == color for s in spans)
         outputs = [s for s in segments if "已创建 result.txt" in s.text or "1\tone" in s.text]
-        # A result summary is secondary text: the fixed grey, never the dim attribute.
         assert outputs and all(s.style.color.name == MUTED_COLOR and not s.style.dim for s in outputs)
 
 
@@ -113,9 +112,8 @@ async def test_activity_line_keeps_the_outcome_of_the_latest_tool_calls(tmp_path
         await pilot.press("escape")
         await app._reply_task
         await pilot.pause()
-        assert activity.region.height == 0  # Idle, the line and its marks take no row.
+        assert activity.region.height == 0
         assert [row.state for row in app._recent_tools] == ["success", "error"]
-        # They follow the conversation on screen: gone with it on /clear.
         await app.clear_screen()
         assert not app._recent_tools
 

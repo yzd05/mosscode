@@ -29,14 +29,11 @@ def text(role, value):
     return Message(role, (ContentBlock("text", value),))
 
 
-# Estimation and budget
-
-
 def test_estimate_counts_ascii_by_four_and_every_cjk_character_as_a_token():
     assert estimate_text("") == 0
     assert estimate_text("abcd" * 10) == 10
     assert estimate_text("上下文管理") == 5
-    assert estimate_text("中文" * 1000) >= 2000  # Never below the character count.
+    assert estimate_text("中文" * 1000) >= 2000
     message = Message("assistant", (ContentBlock("text", "abcd"),), tool_calls=(ToolCall("1", "read_file", '{"p":1}'),))
     assert estimate_message(message) == 4 + 1 + 3 + 2
     tool = Message("tool", (), tool_results=(ToolResult("1", "bash", "x", True, "failed"),))
@@ -77,7 +74,7 @@ def test_meter_anchors_on_reported_usage_and_estimates_only_the_increment():
     assert meter.anchor is None
     full = meter.estimate(history, fixed=lambda: "abcd" * 50)
     assert full == 50 + sum(estimate_message(m) for m in history)
-    meter.record(Usage(input_tokens=100, output_tokens=1), 99)  # Anchor past the history: fall back.
+    meter.record(Usage(input_tokens=100, output_tokens=1), 99)
     assert meter.estimate(history, fixed=lambda: "") == sum(estimate_message(m) for m in history)
 
 
@@ -110,9 +107,6 @@ def test_context_fields_are_validated_when_loading(tmp_path):
     path.write_text(yaml.safe_dump({**raw, "auto_compact": "no"}), encoding="utf-8")
     with pytest.raises(ConfigError, match="auto_compact"):
         load_settings(path)
-
-
-# Layer 1
 
 
 class DumpParams(Params):
@@ -154,12 +148,10 @@ async def test_oversized_result_is_stored_once_with_a_head_and_tail_preview(tmp_
     assert stored in result.output and "read_file" in result.output
     assert "\nHEAD" in result.output and result.output.endswith("TAIL") and "中间省略" in result.output
     assert estimate_text(result.output) < 2_000
-    # Same call ID again: the first file is kept.
     again = await reg.execute(dump("call/1", 60_000, "y"))
     assert open(again.details["persisted"], encoding="utf-8").read() == original
     small = await reg.execute(dump("call-2", RESULT_TOKENS * 4))
     assert "budgeted" not in small.details and small.output.endswith("TAIL")
-    # Chinese counts one token per character: 20,000 characters is over the limit.
     chinese = await reg.execute(dump("call-3", 20_000, "中"))
     assert chinese.details["budgeted"]
 
@@ -167,7 +159,7 @@ async def test_oversized_result_is_stored_once_with_a_head_and_tail_preview(tmp_
 async def test_batch_over_the_combined_budget_stores_the_largest_first(tmp_path):
     (tmp_path / "project").mkdir()
     reg = dump_registry(tmp_path)
-    sizes = [44_000, 42_000, 48_000, 46_000, 40_000]  # 11K–12K tokens each, 55K together.
+    sizes = [44_000, 42_000, 48_000, 46_000, 40_000]
     calls = tuple(dump(f"c{i}", size) for i, size in enumerate(sizes))
     history = []
     async for _ in execute_batch(Message("assistant", (), tool_calls=calls), reg, history):
@@ -175,7 +167,6 @@ async def test_batch_over_the_combined_budget_stores_the_largest_first(tmp_path)
     results = history[-1].tool_results
     assert [bool(r.details.get("persisted")) for r in results] == [False, False, True, False, False]
     assert sum(estimate_text(r.model_text()) for r in results) <= MESSAGE_TOKENS
-    # Already decided: applying the budget again changes nothing.
     assert bound_message(history[-1], reg.session) == history[-1]
 
 
@@ -197,8 +188,8 @@ def tokens(results):
 
 
 def test_a_fair_share_keeps_small_items_whole_and_cuts_the_large_ones_alike():
-    assert share([10, 20, 30], 100) == 30  # Everything fits.
-    assert share([10, 100, 100], 90) == 40  # 10 whole, the other two share the remaining 80.
+    assert share([10, 20, 30], 100) == 30
+    assert share([10, 100, 100], 90) == 40
     assert share([50, 50], 60) == 30 and share([50], -5) == 0 and share([], 10) == 0
 
 
@@ -212,22 +203,20 @@ async def test_reads_of_one_batch_over_the_budget_become_shorter_pages(tmp_path)
     message = await batch(reg, calls)
     results = message.tool_results
     assert tokens(results) <= MESSAGE_TOKENS and not any(r.details.get("persisted") for r in results)
-    assert results[3].output.endswith("短文件") and not results[3].details["truncated"]  # Under its share: whole.
+    assert results[3].output.endswith("短文件") and not results[3].details["truncated"]
     cut = [r for i, r in enumerate(results) if i != 3]
-    assert all(4_000 < estimate_text(r.output) <= 5_000 for r in cut)  # About a tenth of the budget each.
+    assert all(4_000 < estimate_text(r.output) <= 5_000 for r in cut)
     for result in cut:
         details = result.details
         last = details["next_offset"] - 1
         body = result.output.split("\n")
         assert details["truncated"] and details["lines"] == last == len(body) - 1
-        assert body[-2] == f"{last:>6}\tline {last:05d} {'x' * 30}"  # Cut at a line boundary.
+        assert body[-2] == f"{last:>6}\tline {last:05d} {'x' * 30}"
         assert "合计超出上下文预算" in body[-1] and f"请从 offset={last + 1} 继续读取" in body[-1]
-        assert "共 3000 行" in body[-1] and body[-1].count("继续读取") == 1  # The page's own note is replaced.
-    # The offset in the note continues exactly where the shortened page stopped.
+        assert "共 3000 行" in body[-1] and body[-1].count("继续读取") == 1
     offset = cut[0].details["next_offset"]
     following = await reg.execute(ToolCall("next", "read_file", json.dumps({"path": "f0.txt", "offset": offset})))
     assert following.output.startswith(f"{offset:>6}\tline {offset:05d} ")
-    # Already decided: applying the budget again changes nothing.
     assert bound_message(message, reg.session) == message
 
 
@@ -235,12 +224,10 @@ async def test_reads_are_shortened_before_other_results_are_stored(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     reg = dump_registry(tmp_path)
-    # Four results of 11K tokens and two reads of about 14K: the reads share what is left, nothing is stored.
     calls = [dump(f"c{i}", 44_000) for i in range(4)] + [long_file(project, f"f{i}.txt") for i in range(2)]
     results = (await batch(reg, calls)).tool_results
     assert tokens(results) <= MESSAGE_TOKENS and not any(r.details.get("persisted") for r in results)
     assert all(r.details["truncated"] and 2_000 < estimate_text(r.output) <= 3_000 for r in results[4:])
-    # The other results alone are over the budget: the read keeps its floor and the largest of them is stored.
     calls = [dump(f"d{i}", size) for i, size in enumerate([44_000, 42_000, 48_000, 46_000, 40_000])]
     results = (await batch(reg, [*calls, long_file(project, "g.txt")])).tool_results
     assert [bool(r.details.get("persisted")) for r in results] == [False, False, True, False, False, False]
@@ -252,10 +239,9 @@ async def test_every_read_keeps_a_floor_and_small_batches_stay_whole(tmp_path):
     project.mkdir()
     reg = dump_registry(tmp_path)
     results = (await batch(reg, [long_file(project, f"f{i}.txt") for i in range(30)])).tool_results
-    assert all(1_500 < estimate_text(r.output) <= READ_FLOOR for r in results)  # 30 × 2,000: over, by design.
+    assert all(1_500 < estimate_text(r.output) <= READ_FLOOR for r in results)
     whole = (await batch(reg, [long_file(project, f"w{i}.txt") for i in range(3)])).tool_results
     assert all("合计超出" not in r.output and "budgeted" not in r.details for r in whole)
-    # Failed reads and files that fit their share are left as they are.
     missing = ToolCall("missing", "read_file", json.dumps({"path": "nowhere.txt"}))
     results = (await batch(reg, [missing, *[long_file(project, f"m{i}.txt") for i in range(5)]])).tool_results
     assert results[0].is_error and "budgeted" not in results[0].details and tokens(results) <= MESSAGE_TOKENS
@@ -298,9 +284,6 @@ def test_old_marked_session_directories_are_pruned(tmp_path):
     assert not old.directory.exists() and recent.directory.exists() and foreign.exists()
 
 
-# Context overflow is recognized, other 400s are not
-
-
 def status_error(module, status, message, body):
     request = httpx.Request("POST", "https://gateway.example/v1")
     return (
@@ -335,8 +318,6 @@ def test_other_bad_requests_are_not_overflow():
     assert error.code is None and "请求不被服务接受" in str(error)
 
 
-# Layer 2 building blocks
-
 from mosscode.compaction import (
     BOUNDARY,
     CLIPPED,
@@ -350,7 +331,7 @@ from mosscode.compaction import (
 from mosscode.messages import Completed, ProviderError
 from test_agent import SequenceProvider, response
 
-BLOCK = "abcd" * 2000  # 2,000 tokens.
+BLOCK = "abcd" * 2000
 
 
 def chat(pairs):
@@ -369,15 +350,14 @@ def summary_reply(body="1. 主要请求和意图：测试", stop="stop"):
 def test_split_keeps_ten_thousand_tokens_and_five_messages_within_the_share():
     history = chat(10)
     assert split_point(history, 100_000) == 15
-    assert split_point(history, 20_000) == 17  # 40% cap = 8,000: only three messages fit.
+    assert split_point(history, 20_000) == 17
     assert split_point(chat(2), 100_000) == 0
-    # Never start the tail on tool results; a single oversized group is still kept whole.
     calls = (ToolCall("t", "dump", "{}"),)
     tooled = chat(3) + [
         Message("assistant", (), tool_calls=calls),
         Message("tool", (), tool_results=(ToolResult("t", "dump", BLOCK * 25),)),
     ]
-    assert split_point(tooled, 100_000) == 6  # 50K tokens exceed the 40K share: only the last group stays.
+    assert split_point(tooled, 100_000) == 6
     mixed = tooled[:-1] + [Message("tool", (), tool_results=(ToolResult("t", "dump", "ok"),))] + chat(4)
     for threshold in range(20_000, 120_000, 5_000):
         assert mixed[split_point(mixed, threshold)].role != "tool"
@@ -393,7 +373,7 @@ def test_manual_cut_keeps_only_the_last_group_when_the_tail_covers_everything():
         Message("assistant", (), tool_calls=calls),
         Message("tool", (), tool_results=(ToolResult("t", "dump", "ok"),)),
     ]
-    assert cut_point(tooled, 100_000, manual=True) == 2  # The call stays with its result.
+    assert cut_point(tooled, 100_000, manual=True) == 2
     lone = [Message("user", (ContentBlock("text", "摘要"),), synthetic=BOUNDARY)] + chat(1)[1:]
     assert cut_point(lone, 100_000, manual=True) == 0 and cut_point([], 100_000, manual=True) == 0
 
@@ -410,7 +390,7 @@ async def test_summary_request_has_no_tools_and_the_boundary_keeps_user_words(tm
     provider = SequenceProvider(summary_reply())
     budget = ContextBudget.for_provider(200_000, 8_000)
     done = await compact_history(provider, history, budget, session=session, instructions="侧重接口变化")
-    assert history == original  # The input list is never touched.
+    assert history == original
     messages, system, tools, allow_tools = provider.requests[0]
     prompt = messages[0].text
     assert tools == () and allow_tools is False and "禁止调用任何工具" in system
@@ -462,12 +442,10 @@ async def test_oversized_summary_requests_shrink_results_then_drop_the_oldest():
             Message("tool", (), tool_results=(ToolResult("t", "dump", "x" * 40_000),)),
         ]
     history += chat(3)
-    # manual limit 37,000: ten 10K-token results only fit once each is cut to 2,000 characters.
     provider = SequenceProvider(summary_reply())
     await compact_history(provider, history, ContextBudget.for_provider(60_000, 4_096))
     prompt = provider.requests[0][0][0].text
     assert "已缩短，原文 40000 字符" in prompt and "第 0 步" in prompt
-    # The service still says too long: drop the earliest 20% next.
     overflow = ProviderError("请求超出模型的上下文窗口（HTTP 400）。", code="context_overflow")
     provider = SequenceProvider(overflow, summary_reply())
     await compact_history(provider, history, ContextBudget.for_provider(60_000, 4_096))
@@ -486,7 +464,7 @@ async def test_user_words_are_carried_across_compactions_within_the_budget():
     )
     later = first.history + chat(8)
     quotes = collect_quotes(later[:1])
-    assert quotes[0] == "最初的需求" and quotes[1].endswith(CLIPPED)  # Older words over 8K are clipped.
+    assert quotes[0] == "最初的需求" and quotes[1].endswith(CLIPPED)
     second = await compact_history(SequenceProvider(summary_reply()), later, ContextBudget.for_provider(200_000, 8_000))
     assert "最初的需求" in second.history[0].text
     kept, omitted = fit_quotes(["早" * 9_000, "中" * 3_000, "新" * 4_000], budget=8_000)
@@ -494,12 +472,10 @@ async def test_user_words_are_carried_across_compactions_within_the_budget():
     assert fit_quotes(["x"] * 3, budget=0) == ([], 3)
 
 
-# The agent compacts before requests, rescues overflows and trips a breaker
-
 from mosscode.conversation import Conversation
 from mosscode.messages import CompactFailed, CompactFinished, CompactStarted
 
-SMALL = ContextBudget.for_provider(60_000, 4_096)  # auto threshold 27,000; summary input up to 37,000.
+SMALL = ContextBudget.for_provider(60_000, 4_096)
 NO_SUMMARY = Completed(Message("assistant", (ContentBlock("text", "忘了写摘要"),)), "stop")
 OVERFLOW = ProviderError("请求超出模型的上下文窗口（HTTP 400）。", code="context_overflow")
 
@@ -522,7 +498,7 @@ async def test_summary_requests_count_in_usage_but_not_in_the_hit_rate():
     usage = conv.total_usage
     assert usage.requests == 3 and usage.input_tokens == 5_200 and usage.output_tokens == 220
     assert (usage.side_requests, usage.side_input_tokens) == (1, 3_000)
-    assert cache_hit_rate(usage) == 86  # 1,900 of the conversation's 2,200, the summary left out.
+    assert cache_hit_rate(usage) == 86
     line = _usage_line(conv)
     assert "对话缓存命中率 86%" in line and "其中摘要、目标判断和记忆整理 1 次，输入 3,000" in line
 
@@ -535,7 +511,7 @@ def seeded(provider, history, **options):
 
 async def test_threshold_reached_compacts_before_the_request():
     provider = SequenceProvider(summary_reply(), response("好"))
-    conv = seeded(provider, chat(8), context_collapse=False)  # About 32K tokens, estimated in full: over 27K.
+    conv = seeded(provider, chat(8), context_collapse=False)
     events = [e async for e in conv.reply("继续")]
     started = [e for e in events if isinstance(e, CompactStarted)]
     finished = [e for e in events if isinstance(e, CompactFinished)]
@@ -549,7 +525,7 @@ async def test_threshold_reached_compacts_before_the_request():
 
 async def test_estimate_is_anchored_on_the_reported_usage():
     provider = SequenceProvider(response("一", usage=Usage(27_000, 0)), summary_reply(), response("二"))
-    conv = seeded(provider, chat(4))  # About 16K: no compaction on the first request.
+    conv = seeded(provider, chat(4))
     await conv.ask("第一问")
     assert conv.compactions == 0 and conv.context_estimate() >= 27_000
     await conv.ask("第二问")
@@ -589,7 +565,7 @@ async def test_three_failures_pause_automatic_compaction_until_a_manual_success(
         events = [e async for e in conv.reply(prompt)]
         failed = [e for e in events if isinstance(e, CompactFailed)]
         seen.append((failed[0].consecutive, failed[0].paused))
-        assert len(conv.history) == before + 2  # History unchanged by the failure; the task went on.
+        assert len(conv.history) == before + 2
     assert seen == [(1, False), (2, False), (3, True)] and conv.auto_compact_paused
     events = [e async for e in conv.reply("d")]
     assert not any(isinstance(e, CompactStarted) for e in events)
@@ -604,7 +580,7 @@ async def test_threshold_reached_with_nothing_older_skips_silently():
     provider = SequenceProvider(response("一", usage=Usage(27_000, 0)), response("二"))
     conv = seeded(provider, chat(2))
     await conv.ask("第一问")
-    events = [e async for e in conv.reply("第二问")]  # Over the threshold, but the tail is the whole history.
+    events = [e async for e in conv.reply("第二问")]
     assert not any(isinstance(e, (CompactStarted, CompactFailed)) for e in events)
     assert conv._agent.compact_failures == 0 and len(provider.requests) == 2
 
@@ -636,7 +612,6 @@ async def test_compaction_forgets_reads_and_repeats_the_mode_reminder(tmp_path):
     [e async for e in conv.compact()]
     await conv.ask("二")
     await conv.ask("三")
-    # Told at the end of the first request and again once the summary replaced it, not after that.
     told = [r[0][-1].synthetic == REMINDER and "计划模式" in r[0][-1].text for r in provider.requests if r[3]]
     assert told == [True, True, False]
     assert all(s.kind != "system-reminder" for r in provider.requests if r[3] for s in r[1].supplements)
@@ -654,8 +629,6 @@ def test_clear_and_model_switch_reset_the_breaker():
     conv._agent.set_provider(SequenceProvider(), ContextBudget.for_provider(1_000_000, 8_000))
     assert not conv.auto_compact_paused and conv.budget.window == 1_000_000
 
-
-# Application wiring — TUI, headless output, startup notices, lazy session directory
 
 from textual.widgets import Static
 
@@ -696,7 +669,7 @@ async def test_tui_compact_command_runs_idle_with_instructions():
         await pilot.pause()
         assert any("已压缩上下文" in n for n in notes(app)) and "侧重测试" in provider.requests[0][0][0].text
         assert app.conversation.history[0].synthetic == "compact" and not app._generating
-        for _ in range(2):  # Right after a compaction, /compact still folds all but the last reply.
+        for _ in range(2):
             app.query_one("#prompt", PromptArea).value = "/compact"
             await pilot.press("enter")
             await app._reply_task
@@ -722,7 +695,7 @@ async def test_tui_shows_a_live_row_while_compacting_and_turns_it_into_the_resul
         await pilot.pause()
         row = app.query_one(CompactRow)
         assert "上下文接近上限，正在压缩" in str(row.render()) and row.transcript is None
-        await until(lambda: "压缩上下文中" in str(app.query_one("#activity", Static).render()))  # The next tick.
+        await until(lambda: "压缩上下文中" in str(app.query_one("#activity", Static).render()))
         gate.set()
         await app._reply_task
         await pilot.pause()
@@ -793,8 +766,6 @@ async def test_startup_notices_are_reported_once_and_the_session_directory_is_la
     assert session.write_record("一").name == "compact-1.md" and session.write_record("二").name == "compact-2.md"
 
 
-# A compacted history is a valid request in all three protocols; compaction also happens mid-task
-
 from test_providers import CASES, SSEBody, adapter
 
 
@@ -839,15 +810,11 @@ async def test_compaction_also_happens_between_iterations_of_one_task(tmp_path):
     provider = SequenceProvider(
         response("先看", [dump("d1", 40_000)], Usage(26_000, 100)), summary_reply(), response("完成")
     )
-    conv = seeded(provider, chat(4), registry=reg)  # About 16K at the start: no compaction yet.
+    conv = seeded(provider, chat(4), registry=reg)
     events = [e async for e in conv.reply("开始")]
     kinds = [type(e).__name__ for e in events]
-    assert kinds.index("CompactStarted") > kinds.index("ToolProgress")  # After the tool round, before request two.
+    assert kinds.index("CompactStarted") > kinds.index("ToolProgress")
     assert provider.requests[2][0][0].synthetic == "compact" and provider.requests[2][0][-1].role == "tool"
-
-
-# Stored results keep later requests byte-identical prefixes; A failed rescue reports the overflow;
-# Cancelling a compaction leaves the history unchanged
 
 
 async def test_requests_keep_the_previous_request_as_a_prefix(tmp_path):
@@ -894,8 +861,6 @@ async def test_cancelled_compaction_leaves_the_history_unchanged():
     assert conv.history == before and not conv._busy
 
 
-# Due compaction clears older tool results first, when that alone frees enough
-
 from mosscode.compaction import CLEAR_MINIMUM, clear_results, clearable_tokens
 from mosscode.messages import ResultsCleared
 
@@ -929,7 +894,7 @@ def test_clearing_stores_what_cannot_be_read_again_and_leaves_the_rest(tmp_path)
         *step(0),
         *step(1, "read_file", details={"path": "/p/a.py", "lines": 10}),
         *step(2, "ask_user"),
-        *step(3, "grep", size=400),  # 100 tokens: under the minimum.
+        *step(3, "grep", size=400),
         *step(4, "mcp__db__query"),
         *step(5, "execute_command", details={"persisted": str(stored), "budgeted": True}),
         *step(6, "read_file", details={"path": "/p/b.py", "lines": 10}),
@@ -937,7 +902,7 @@ def test_clearing_stores_what_cannot_be_read_again_and_leaves_the_rest(tmp_path)
         *step(8),
     ]
     original = list(history)
-    cut = 32  # Everything but the last step.
+    cut = 32
     assert clearable_tokens(history, cut) > 5 * 3_800
     done = clear_results(history, cut, session)
     assert history == original and len(done.history) == len(history)
@@ -950,10 +915,9 @@ def test_clearing_stores_what_cannot_be_read_again_and_leaves_the_rest(tmp_path)
     read = result_of(done.history, "c1")
     assert "重新读取这个文件" in read.output and "persisted" not in read.details and read.details["path"] == "/p/a.py"
     assert Path(result_of(done.history, "c4").details["persisted"]).name == "c4.txt"
-    assert str(stored) in result_of(done.history, "c5").output  # A stored preview keeps its file.
+    assert str(stored) in result_of(done.history, "c5").output
     for kept in ("c2", "c3", "c7", "c8"):
         assert result_of(done.history, kept) == result_of(history, kept)
-    # b.py still has a read the model can see; a.py has none.
     assert done.paths == ("/p/a.py",)
     assert 5 * 3_800 < done.tokens <= clearable_tokens(history, cut) + 5 * 100
     for result in done.results.values():
@@ -973,7 +937,7 @@ def test_without_a_place_to_store_them_only_reads_are_cleared(tmp_path):
 
 async def test_due_compaction_clears_results_and_sends_no_summary_request(tmp_path):
     provider = SequenceProvider(response("好"), response("再好"))
-    history = steps(8)  # About 32K tokens, nearly all tool results: over 27K.
+    history = steps(8)
     conv = seeded(provider, history, session=Session.create(tmp_path))
     events = [e async for e in conv.reply("继续")]
     cleared = [e for e in events if isinstance(e, ResultsCleared)]
@@ -985,7 +949,6 @@ async def test_due_compaction_clears_results_and_sends_no_summary_request(tmp_pa
     assert [m.text for m in sent[: len(history)] if m.role != "tool"] == [m.text for m in history if m.role != "tool"]
     assert "已清理" in result_of(sent, "c0").output and result_of(sent, "c7") == result_of(history, "c7")
     assert conv.compactions == 0 and conv.context_estimate() < SMALL.auto_threshold // 2
-    # Nothing is due on the next turn, and a cleared result is never touched again.
     events = [e async for e in conv.reply("再继续")]
     assert not any(isinstance(e, (ResultsCleared, CompactStarted)) for e in events)
     assert provider.requests[1][0][: len(sent)] == sent
@@ -994,18 +957,18 @@ async def test_due_compaction_clears_results_and_sends_no_summary_request(tmp_pa
 async def test_a_history_that_clearing_cannot_bring_down_is_summarized_untouched(tmp_path):
     session = Session.create(tmp_path)
     provider = SequenceProvider(summary_reply(), response("好"))
-    history = steps(2) + chat(6)  # 8K of results in 32K: clearing leaves about 24K, over half the threshold.
+    history = steps(2) + chat(6)
     conv = seeded(provider, history, session=session, context_collapse=False)
     events = [e async for e in conv.reply("继续")]
     assert not any(isinstance(e, ResultsCleared) for e in events)
     assert any(isinstance(e, CompactFinished) for e in events) and conv.compactions == 1
-    assert "out0 xxxx" in provider.requests[0][0][0].text  # The summary read the results as they were.
+    assert "out0 xxxx" in provider.requests[0][0][0].text
     assert not (session.directory / "tool-results").exists()
 
 
 async def test_overflow_rescue_and_manual_compaction_always_summarize(tmp_path):
     provider = SequenceProvider(OVERFLOW, summary_reply(), response("好"))
-    conv = seeded(provider, steps(5), session=Session.create(tmp_path / "a"))  # About 20K: under the threshold.
+    conv = seeded(provider, steps(5), session=Session.create(tmp_path / "a"))
     events = [e async for e in conv.reply("继续")]
     assert not any(isinstance(e, ResultsCleared) for e in events) and conv.compactions == 1
     conv = seeded(SequenceProvider(summary_reply()), steps(8), session=Session.create(tmp_path / "b"))
@@ -1035,7 +998,6 @@ async def test_a_file_whose_read_was_cleared_needs_a_fresh_read_before_an_edit(t
         ]
 
     history = [text("user", "看两个文件"), *read(big, "a.txt"), *read(small, "b.txt"), *steps(6), *chat(2)]
-    # The real tool definitions count too: a threshold of 47,000 leaves room for them under the clearing target.
     conv = Conversation(
         SequenceProvider(response("好")),
         budget=ContextBudget.for_provider(80_000, 4_096),
@@ -1119,9 +1081,7 @@ async def test_anchored_estimate_does_not_double_count_active_skills_and_invalid
     conv = seeded(provider, [], registry=registry, auto_compact=False)
     conv._agent.hook_context = Supplement("session-hook", "规程正文" * 3000)
     await conv.ask("先看计划")
-    # Supplement tokens were already part of input_tokens=12_000; status estimate must not add 12K again.
     assert conv._agent.estimate() == 12_300
-    # Leaving plan mode exposes write/edit/team tools, invalidating the smaller plan-mode anchor.
     conv.set_mode("normal")
     assert conv._agent.meter.anchor is None
     assert conv._agent.estimate() > 12_300

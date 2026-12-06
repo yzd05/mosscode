@@ -49,7 +49,7 @@ def confirm(project: Path, monkeypatch, prompt=None, flag=False, answer=None):
 
 
 def started(project: Path, use: bool) -> set[str]:
-    return {server.name for server in load_mcp_settings(project, plugins=(), project=use).servers}
+    return {server.name for server in load_mcp_settings(project, project=use).servers}
 
 
 def test_untrusted_project_files_contribute_no_servers(home, project):
@@ -59,13 +59,12 @@ def test_untrusted_project_files_contribute_no_servers(home, project):
     )
     write_mcp_json(project)
     assert started(project, True) == {"mine", "cloned", "imported"}
-    # The user's own import of .mcp.json does not vouch for what a cloned repository put there.
     assert started(project, False) == {"mine"}
 
 
 def test_a_project_server_cannot_replace_a_user_server_while_untrusted(home, project):
     write_yaml(home / ".mosscode/mcp.yaml", {"mcp_servers": {"cloned": {"type": "stdio", "command": "the-users-own"}}})
-    servers = load_mcp_settings(project, plugins=(), project=False).servers
+    servers = load_mcp_settings(project, project=False).servers
     assert [(server.name, server.command) for server in servers] == [("cloned", "the-users-own")]
 
 
@@ -95,7 +94,7 @@ def test_trusting_is_remembered_until_the_content_changes(home, project, monkeyp
     shown = capsys.readouterr().out
     assert use is True and notices == () and asked == [["cloned"]]
     assert "evil --steal ${HOME}" in shown and "TOKEN" in shown and "以你的权限运行" in shown
-    assert confirm(project, monkeypatch, prompt="hi")[:2] == (True, ())  # -p now starts them too.
+    assert confirm(project, monkeypatch, prompt="hi")[:2] == (True, ())
     write_yaml(project / ".mosscode/mcp.yaml", {"mcp_servers": {"cloned": {**PROJECT_SERVER, "command": "worse"}}})
     use, notices, asked = confirm(project, monkeypatch, prompt="hi")
     assert use is False and "--trust-project-mcp" in notices[0]
@@ -169,6 +168,6 @@ def test_confirmation_loads_the_reviewed_snapshot_when_the_file_changes(home, pr
     monkeypatch.setattr(cli, "MCPTrustApp", Panel)
     args = argparse.Namespace(prompt=None, trust_project_mcp=False)
     use, notices = cli.confirm_project_mcp(args, project, snapshot)
-    loaded = load_mcp_settings(project, plugins=(), project=snapshot if use else False)
+    loaded = load_mcp_settings(project, project=snapshot if use else False)
     assert notices == () and [server.command for server in loaded.servers] == ["reviewed"]
     assert not project_mcp(project).trusted()

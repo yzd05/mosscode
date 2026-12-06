@@ -54,7 +54,6 @@ async def test_hard_guards_cannot_be_granted(tmp_path, mode):
         (call("write_file", path=".mosscode/permissions.local.yaml", content="mode: permissive"), "policy_protected"),
     ]:
         result = await reg.execute(request)
-        # Plan mode refuses every non-read tool and non-read-only command before any other check.
         command = json.loads(request.arguments).get("command")
         blocked = mode == "plan" and not (command and read_only_command(command))
         assert result.code == ("plan_blocked" if blocked else code) and result.details["executed"] is False
@@ -421,7 +420,6 @@ async def test_explicit_read_only_constraint_and_headless_never_wait(tmp_path):
 async def test_parallel_approvals_are_serialized_and_cancellation_pairs_results(tmp_path):
     reg = registry(tmp_path)
     reg.permissions.interactive = True
-    # Reads outside the project ask, so two parallel reads both need approval.
     outside = [str(tmp_path.parent / name) for name in ("a", "b")]
     provider = SequenceProvider(
         response(calls=[call("read_file", "a", path=outside[0]), call("read_file", "b", path=outside[1])])
@@ -452,7 +450,6 @@ async def test_same_prefix_directory_cannot_escape(tmp_path):
     sibling.mkdir()
     (sibling / "secret").write_text("secret")
     reg = registry(root)
-    # A shared name prefix is still outside: reads ask, writes stay blocked.
     assert (await reg.execute(call("read_file", path=str(sibling / "secret")))).code == "approval_required"
     assert (await reg.execute(call("write_file", path=str(sibling / "new"), content="x"))).code == "path_blocked"
 
@@ -467,7 +464,6 @@ async def test_symlink_file_search_fallback_does_not_leak(tmp_path, monkeypatch)
     except OSError:
         pytest.skip("当前 Windows 用户不能创建文件符号链接；目录 junction 另有实际测试。")
     reg = registry(root)
-    # The link's target is outside: reads need approval like any outside path, writes never pass.
     assert (await reg.execute(call("read_file", path="link.txt"))).code == "approval_required"
     assert (await reg.execute(call("write_file", path="link.txt", content="bad"))).code == "path_blocked"
     reg.permissions.set_mode("bypassPermissions")
@@ -492,7 +488,6 @@ async def test_windows_junction_search_and_new_file_escape(tmp_path, monkeypatch
     assert created.returncode == 0, created.stderr
     try:
         reg = registry(root)
-        # Through the junction the target is outside: reads need approval, writes never pass.
         for request in [
             call("read_file", path="junction/secret.txt"),
             call("glob", pattern="**/*", path="junction"),
@@ -511,7 +506,7 @@ async def test_windows_junction_search_and_new_file_escape(tmp_path, monkeypatch
         assert not (outside / "new.txt").exists()
     finally:
         assert link.absolute().is_relative_to(tmp_path.absolute())
-        os.rmdir(link)  # Remove this verified link only, never its target recursively.
+        os.rmdir(link)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows junction 行为")
@@ -555,20 +550,19 @@ async def test_git_hooks_git_config_and_plugin_declarations_are_protected(tmp_pa
         call("edit_file", path=".git/config", old_text="[core]", new_text="[core]\n\tfsmonitor = evil"),
         call("write_file", path=".mosscode/plugins.yaml", content="plugins: []"),
     ]
-    if sys.platform == "win32":  # Windows paths ignore case.
+    if sys.platform == "win32":
         attempts.append(call("write_file", path=".GIT/Hooks/pre-push", content="x"))
     link = tmp_path / "hooks-link"
     try:
         link.symlink_to(tmp_path / ".git" / "hooks", target_is_directory=True)
         attempts.append(call("write_file", path="hooks-link/pre-commit", content="x"))
     except OSError:
-        pass  # Creating symbolic links needs a privilege on Windows.
+        pass
     for request in attempts:
         result = await reg.execute(request)
         assert result.code == "policy_protected", request
     assert list((tmp_path / ".git" / "hooks").iterdir()) == []
     assert (tmp_path / ".git" / "config").read_text(encoding="utf-8") == "[core]\n"
-    # The rest of .git, and hook scripts kept elsewhere in the project, stay writable.
     for path in (".git/info/exclude", ".githooks/pre-commit"):
         assert not (await reg.execute(call("write_file", path=path, content="x"))).is_error
 

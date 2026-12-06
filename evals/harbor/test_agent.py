@@ -123,7 +123,6 @@ async def test_native_job_builds_the_declared_trial_plan_without_starting_enviro
 
     monkeypatch.setattr(run_harbor_evals, "prepare", prepare)
 
-    # Use native Job.create and trial identities while replacing only external task downloads.
     configs = []
 
     async def tasks(config):

@@ -27,15 +27,16 @@ from .model_discovery import (
     config_lock_path,
     keyring_lock_path,
     rollback_keyring_entry,
+    suggested_models_for_preset,
     write_private_backup,
     write_temp_file,
 )
 from .model_discovery import insert_provider_text as _insert_provider_text
 
 PROTOCOLS = (
-    ("anthropic-messages", "Anthropic Messages（Claude，或兼容 Messages 的服务）"),
+    ("anthropic-messages", "Anthropic Messages（Claude 或兼容 Messages 的中转站）"),
     ("openai-responses", "OpenAI Responses"),
-    ("openai-chat-completions", "OpenAI Chat Completions（DeepSeek、Qwen 等兼容服务）"),
+    ("openai-chat-completions", "OpenAI Chat Completions（通用兼容服务与中转站）"),
 )
 NAMES = {"anthropic-messages": "claude", "openai-responses": "openai", "openai-chat-completions": "compat"}
 KEYS = {
@@ -140,7 +141,7 @@ class Wizard:
         self.read, self.secret, self.write = read, secret, write
         self.environ = os.environ if environ is None else environ
         self.vault = SystemVault() if vault is None else vault
-        self.pending_key: str | None = None  # For the credential manager, saved only once the user confirms.
+        self.pending_key: str | None = None
 
     def ask(self, question: str, default: str = "") -> str:
         try:
@@ -149,14 +150,29 @@ class Wizard:
             raise Cancelled from None
         return answer.strip() or default
 
-    def choose(self, question: str, options: list[str], default: int = 1) -> int:
+    def choose(self, question: str, options: list[str], default: int | None = 1) -> int:
         for index, option in enumerate(options, 1):
             self.write(f"  {index}. {option}")
+        return self._prompt_choice(question, len(options), default=default)
+
+    def _prompt_choice(
+        self,
+        question: str,
+        total: int,
+        *,
+        default: int | None = 1,
+        allow_back: bool = False,
+    ) -> int:
         while True:
-            answer = self.ask(question, str(default))
-            if answer.isdigit() and 1 <= int(answer) <= len(options):
+            answer = self.ask(question, str(default) if default is not None else "")
+            if allow_back and answer == "0":
+                return 0
+            if answer.isdigit() and 1 <= int(answer) <= total:
                 return int(answer)
-            self.write(f"  请输入 1–{len(options)} 之间的数字。")
+            hint = (
+                f"  请输入 0–{total} 之间的数字（0 返回上一步）。" if allow_back else f"  请输入 1–{total} 之间的数字。"
+            )
+            self.write(hint)
 
     def collect(
         self,
@@ -165,24 +181,83 @@ class Wizard:
         existing_names: Collection[str] = (),
         default: bool = True,
     ) -> dict | None:
-        """The provider entry, or None when the user did not confirm. Raises Cancelled on Ctrl+D."""
-        from .follow import SOURCES, detected
-        from .presets import PRESETS
+        """Two-step category-first provider picker with no default vendor and no follow clutter."""
+        from .follow import SOURCES as FOLLOWED
+        from .follow import detected as detect_followed
+        from .presets import PRESET_CATEGORIES, PRESET_DISPLAY_ORDER, PRESETS
 
-        # Claude Code's or Codex's settings that already work (CC Switch and Magpie write them) come first.
-        choices = [
-            ("follow", source, f"跟随 {SOURCES[source]} 的设置（在 CC Switch、Magpie 中切换后随之切换）")
-            for source in detected(home, self.environ)
-        ]
-        choices += [("preset", key, preset.label) for key, preset in PRESETS.items()]
-        choices.append(("custom", "", "其他服务（手动填写协议、地址和模型）"))
+        ordered_keys = [k for k in PRESET_DISPLAY_ORDER if k in PRESETS]
+        detected_follows = detect_followed(home, self.environ)
+
+        while True:
+            self.write("")
+            self.write("第 1 步 / 共 2 步 · 选择模型接入方式：")
+            for idx, (_, cat_label, cat_desc) in enumerate(PRESET_CATEGORIES, 1):
+                self.write(f"  {idx}. {cat_label}  —  {cat_desc}")
+            self.write("")
+            cat_idx = self._prompt_choice("请输入分类编号", len(PRESET_CATEGORIES), default=None)
+            cat_key, cat_label, _ = PRESET_CATEGORIES[cat_idx - 1]
+
+            choices: list[tuple[str, str, str]] = []
+            if cat_key == "relay":
+                for src in detected_follows:
+                    choices.append(("follow", src, f"跟随 {FOLLOWED[src]} 的现有设置（已检测，无需重复填密钥）"))
+            for key in ordered_keys:
+                preset = PRESETS[key]
+                if preset.category != cat_key:
+                    continue
+                choices.append(("preset", key, preset.label))
+            if cat_key == "relay":
+                choices.append(("custom", "", "自定义中转站 / 兼容服务（手动填写协议、地址与模型）"))
+            elif cat_key == "local":
+                choices.append(("custom_local", "", "自定义本机服务（vLLM / SGLang / localhost，免密钥）"))
+
+            self.write("")
+            self.write(f"第 2 步 / 共 2 步 · {cat_label}（输入 0 返回上一步）：")
+            for idx, (_, _, label) in enumerate(choices, 1):
+                self.write(f"  {idx}. {label}")
+            self.write("")
+            picked = self._prompt_choice("请输入服务编号", len(choices), default=None, allow_back=True)
+            if picked == 0:
+                continue
+            kind, key, _ = choices[picked - 1]
+            if kind == "follow":
+                return self._follow(key, home, existing_names=existing_names, default=default)
+            if kind == "preset":
+                return self._preset(PRESETS[key], existing_names=existing_names, default=default)
+            if kind == "custom_local":
+                return self._custom_local(existing_names=existing_names, default=default)
+            return self._custom(existing_names=existing_names, default=default)
+
+    def _custom_local(self, *, existing_names: Collection[str] = (), default: bool = True) -> dict | None:
+        from .config import is_loopback_url
+
+        self.write("  本机服务免 API 密钥，仅允许本机回环地址（127.0.0.1 / localhost / ::1）。")
+        while True:
+            base_url = self.ask("1/2 本机服务地址 base_url", "http://127.0.0.1:8000/v1")
+            problem = _url_problem(base_url)
+            if problem is not None:
+                self.write("  " + problem)
+                continue
+            if not is_loopback_url(base_url):
+                self.write("  免密钥模式仅允许本机回环地址（127.0.0.1 / localhost / ::1）。")
+                continue
+            break
+        while not (model := self.ask("2/2 模型名")):
+            self.write("  模型名不能为空。")
+        name = _unique_name("local", existing_names)
+        provider: dict = {
+            "name": name,
+            "protocol": "openai-chat-completions",
+            "base_url": base_url,
+            "model": model,
+            "auth_type": "none",
+        }
         self.write("")
-        kind, key, _ = choices[self.choose("选择模型服务", [label for *_, label in choices]) - 1]
-        if kind == "follow":
-            return self._follow(key, home, existing_names=existing_names, default=default)
-        if kind == "preset":
-            return self._preset(PRESETS[key], existing_names=existing_names, default=default)
-        return self._custom(existing_names=existing_names, default=default)
+        self.write("将写入：")
+        for line in summary(provider, default=default):
+            self.write("  " + line)
+        return provider if self._confirmed() else None
 
     def _follow(
         self,
@@ -212,35 +287,36 @@ class Wizard:
 
     def _preset(self, preset, *, existing_names: Collection[str] = (), default: bool = True) -> dict | None:
         from .catalog import lookup
-        from .cli_providers import CLI_BINARIES, CLI_INSTALL_HINTS, CLI_PROTOCOLS
 
-        if preset.protocol in CLI_PROTOCOLS:
-            from .cli_providers import resolve_cli_executable
+        self.write(f"  {preset.label}：{preset.protocol} · {preset.base_url or OFFICIAL[preset.protocol]}")
+        discovered_models = suggested_models_for_preset(preset)
 
-            binary = CLI_BINARIES[preset.protocol]
-            self.write(f"  {preset.label}：{preset.protocol} · 本机官方 CLI（{binary}）")
-            if found := resolve_cli_executable(binary):
-                self.write(f"  已检测到本机命令：{found}（复用官方 CLI 登录态，不读取凭据）。")
-            else:
-                self.write(f"  提示：当前 PATH 绝对目录中未找到 {binary}；{CLI_INSTALL_HINTS[preset.protocol]}。")
+        if discovered_models:
+            shown = discovered_models[:10]
+            default_id = preset.model
+            self.write("")
+            self.write(f"可选模型（输入编号选择，回车使用 {default_id}，或直接输入自定义模型 ID）：")
+            for idx, item in enumerate(shown, 1):
+                ctx = f"  [{item['context']}]" if item.get("context") else ""
+                label = item["name"] if item["name"] != item["id"] else item["id"]
+                slug = f" ({item['id']})" if label != item["id"] else ""
+                self.write(f"  {idx}. {label}{slug}{ctx}")
+            ans = self.ask("模型", default_id)
+            model = shown[int(ans) - 1]["id"] if (ans.isdigit() and 1 <= int(ans) <= len(shown)) else ans
         else:
-            self.write(f"  {preset.label}：{preset.protocol} · {preset.base_url or OFFICIAL[preset.protocol]}")
-        model = self.ask("模型名", preset.model)
+            model = self.ask("模型名", preset.model)
+
         alias = preset.catalog_model if model == preset.model else None
-        if lookup(model, base_url=preset.base_url, protocol=preset.protocol, alias=alias) is None:
+        known_in_catalog = lookup(model, base_url=preset.base_url, protocol=preset.protocol, alias=alias) is not None
+        if not known_in_catalog:
             self.write(
                 f"  模型目录中没有 {model}，按 128K 估算上下文；可以在配置中填写 context_window，"
                 "或用 catalog_model 指定目录中的条目（moss models <关键词> 查找）。"
             )
         name = _unique_name(preset.key, existing_names)
         provider = {"name": name, "preset": preset.key, "model": model}
-        if preset.auth_type == "cli":
-            self.write("  复用本机官方 CLI 的登录状态（auth_type: cli），无需填写 API 密钥。")
-        elif preset.auth_type == "none":
-            self.write("  本地回环服务免 API 密钥（auth_type: none）。")
-        elif preset.auth_type == "github-copilot":
-            self.write("  提示：推荐使用 moss login copilot 完成 GitHub 设备码登录；此处可继续配置环境变量或凭据条目。")
-            self._credential(provider, "凭据", preset.api_key_env)
+        if preset.auth_type == "none":
+            self.write("  本机服务无需 API 密钥。")
         else:
             self._credential(provider, "凭据", preset.api_key_env)
         self.write("")
@@ -258,7 +334,7 @@ class Wizard:
 
         protocol = PROTOCOLS[self.choose("1/5 协议", [label for _, label in PROTOCOLS]) - 1][0]
         if protocol == "openai-chat-completions":
-            self.write("  DeepSeek、Qwen 等兼容服务请填写它的地址，例如 https://api.deepseek.com")
+            self.write("  兼容服务与中转站请填写服务地址，例如 https://your-gateway.example/v1")
         while True:
             base_url = self.ask(f"2/5 服务地址 base_url（回车使用官方地址 {OFFICIAL[protocol]}）")
             problem = _url_problem(base_url) if base_url else None
@@ -270,7 +346,6 @@ class Wizard:
         info = lookup(model, base_url=base_url or None, protocol=protocol)
         known = catalog_window(info) if info else None
         if known:
-            # Not written to the file, so a later catalog update can correct it.
             hint = f"回车采用模型目录中的 {tokens_label(known)}"
         else:
             self.write(
@@ -358,13 +433,8 @@ def summary(provider: dict, catalog_window: int | None = None, *, default: bool 
         )
         size = known(info) if info else None
         window = f"按模型目录 {tokens_label(size)}" if size else "按 128K 估算"
-    from .cli_providers import CLI_BINARIES, CLI_PROTOCOLS
-
     role = "默认 Provider" if default else f"追加，可用 /model {provider['name']} 切换"
-    if provider["protocol"] in CLI_PROTOCOLS:
-        endpoint_line = f"服务地址 本机官方 CLI（{CLI_BINARIES[provider['protocol']]}）"
-    else:
-        endpoint_line = f"服务地址 {provider.get('base_url') or '官方地址 ' + OFFICIAL[provider['protocol']]}"
+    endpoint_line = f"服务地址 {provider.get('base_url') or '官方地址 ' + OFFICIAL[provider['protocol']]}"
     lines = [
         f"名称 {provider['name']}（{role}）" + (f"，预设 {preset.label}" if "preset" in provider else ""),
         f"协议 {provider['protocol']}",
@@ -372,9 +442,7 @@ def summary(provider: dict, catalog_window: int | None = None, *, default: bool 
         endpoint_line,
         f"上下文窗口 {provider.get('context_window') or window}",
     ]
-    if provider.get("auth_type") == "cli" or provider["protocol"] in CLI_PROTOCOLS:
-        lines.append("凭据 复用本机官方 CLI 登录态（不读取凭据）")
-    elif provider.get("auth_type") == "none":
+    if provider.get("auth_type") == "none":
         lines.append("凭据 免密钥（仅本机回环地址）")
     elif "api_key_env" in provider:
         lines.append(f"凭据 环境变量 {provider['api_key_env']}")
@@ -473,7 +541,7 @@ def setup(
         )
     else:
         if first_run:
-            wizard.write("MossCode 还没有配置。下面创建用户级配置，之后在任何目录都能使用。")
+            wizard.write("MossCode 还没有配置。可按下面步骤在终端完成配置。")
         wizard.write(f"将写入 {path}。按 Ctrl+C 随时退出，不写入任何文件。")
     try:
         provider = wizard.collect(home, existing_names=existing_names, default=existing_raw is None)
@@ -488,8 +556,6 @@ def setup(
     except OSError as exc:
         wizard.write(f"无法创建配置目录 {path.parent}：{exc.strerror or exc}。")
         return "failed"
-    # Lock the shared config transaction after user input completes, re-reading the latest file on disk so
-    # concurrent TUI updates (e.g. Ctrl+D default changes or /connect) are never overwritten by a stale snapshot.
     with ExitStack() as stack:
         try:
             stack.enter_context(FileLock(str(config_lock_path(path)), timeout=CONFIG_LOCK_TIMEOUT))
@@ -675,14 +741,14 @@ def setup(
 
 
 def run_setup(home: Path | None = None, wizard: Wizard | None = None) -> Path | None:
-    """The first interactive run: the configuration to start with, or None to stop there."""
+    """First interactive run without a config: run the terminal setup wizard."""
     return user_config(home) if setup(home, wizard) == "ready" else None
 
 
 def main(argv: list[str] | None = None) -> int:
     command = argparse.ArgumentParser(
         prog="moss setup",
-        description="创建用户级配置 ~/.mosscode/config.yaml：支持跟随 Claude Code / Codex、选择厂商预设或自定义配置。"
+        description="创建用户级配置 ~/.mosscode/config.yaml（按供应商 / 中转 / 本机引导）。"
         "已有配置时不修改它；加 --add 可在已有配置中追加 Provider。",
     )
     command.add_argument("--add", action="store_true", help="在已有配置的 providers 中追加一项，保留原有设置")

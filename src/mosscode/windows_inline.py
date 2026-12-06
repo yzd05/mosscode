@@ -17,8 +17,7 @@ from textual.drivers.windows_driver import WindowsDriver
 KEY_EVENT, WINDOW_BUFFER_SIZE_EVENT = 0x0001, 0x0004
 VK_RETURN, VK_SHIFT = 0x0D, 0x10
 SHIFT_PRESSED = 0x0010
-CTRL_OR_ALT = 0x000F  # Right/left Alt and Ctrl.
-# Kitty keyboard protocol encoding, which Textual's parser reads as "shift+enter".
+CTRL_OR_ALT = 0x000F
 SHIFT_ENTER = "\x1b[13;2u"
 
 
@@ -30,10 +29,6 @@ def _shift_enter(records, index: int, shift_down) -> bool:
     event = records[index].Event.KeyEvent
     state = event.dwControlKeyState
     if event.wVirtualKeyCode != VK_RETURN:
-        # With VT input enabled the console replaces Enter's key-down record by a
-        # bare "\r" without key code or modifiers, so Shift+Enter would submit.
-        # conhost keeps the modifiers on the key-up record when it follows in the
-        # same batch; Windows Terminal leaves them out there too.
         following = records[index + 1] if index + 1 < len(records) else None
         if (
             following is not None
@@ -42,8 +37,6 @@ def _shift_enter(records, index: int, shift_down) -> bool:
             and following.Event.KeyEvent.wVirtualKeyCode == VK_RETURN
         ):
             state = following.Event.KeyEvent.dwControlKeyState
-    # A record may omit Shift; the keyboard state read right after the key press
-    # covers that, so either source is enough.
     return (bool(state & SHIFT_PRESSED) or shift_down()) and not state & CTRL_OR_ALT
 
 
@@ -58,7 +51,6 @@ def key_text(records, shift_down=physical_shift_down) -> str:
             continue
         key = event.uChar.UnicodeChar
         keys.append(SHIFT_ENTER if key == "\r" and _shift_enter(records, index, shift_down) else key)
-    # Textual issue 3178: join surrogate pairs typed as two records.
     return "".join(keys).encode("utf-16", "surrogatepass").decode("utf-16")
 
 
@@ -100,7 +92,6 @@ class WindowsInlineDriver(WindowsDriver):
         return True
 
     def start_application_mode(self) -> None:
-        # Same sequence as WindowsDriver, with the input thread replaced.
         loop = asyncio.get_running_loop()
         self._restore_console = win32.enable_application_mode()
         self._writer_thread = WriterThread(self._file)
@@ -116,31 +107,20 @@ class WindowsInlineDriver(WindowsDriver):
         self._event_thread.start()
 
     def write(self, data: str) -> None:
-        # WindowsDriver emits these only at startup / shutdown. Do not enter or
-        # leave the alternate screen: inline rendering uses relative cursor moves.
         data = data.replace("\x1b[?1049h", "\r\n" * self._app.INLINE_PADDING)
-        # On exit Textual has already placed the cursor after retained output,
-        # or at the top of a temporary picker. Clear only below that cursor.
         data = data.replace("\x1b[?1049l", "\x1b[J")
         if data:
-            # Textual prints the retained screen directly on inline exit. Keep
-            # cursor updates synchronous so queued writes cannot race that print.
             self._file.write(data)
 
     def flush(self) -> None:
         self._file.flush()
 
     def _enable_mouse_support(self) -> None:
-        # Inline transcript uses the terminal's scrollback, even if a caller
-        # supplied mouse=True or an interrupted older app left tracking enabled.
         self.write("\x1b[?1000l\x1b[?1003l\x1b[?1015l\x1b[?1006l")
         self.flush()
 
     def process_message(self, message) -> None:
         if isinstance(message, events.MouseEvent):
-            # This interface is keyboard-operated: mouse clicks cannot execute
-            # commands or shift focus away from the prompt. Native wheel input
-            # belongs to the terminal; ignore any stale mouse reports.
             return
         elif isinstance(message, events.CursorPosition):
             self.cursor_origin = (message.x, message.y)

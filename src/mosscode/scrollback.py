@@ -27,8 +27,6 @@ from .appearance import (
     TOOL_SUCCESS_COLOR,
 )
 
-# Code is colored with the accents the interface already has, foreground only; everything else in
-# a block keeps the terminal's own color.
 CODE_COLORS = (
     (Comment, MUTED_COLOR),
     (Keyword, BRAND_COLOR),
@@ -51,7 +49,6 @@ def highlighted_code(code: str, language: str) -> Text:
     text = Text()
     for kind, value in lexer.get_tokens(code):
         text.append(value, style=next((color for token, color in CODE_COLORS if kind in token), None))
-    # A lexer may normalize what it reads; the code shown must be the code written.
     return text if text.plain == code else Text(code)
 
 
@@ -62,11 +59,10 @@ class TranscriptCode(CodeBlock):
 
 
 class LeftHeading(Heading):
-    LEVEL_ALIGN = {}  # Rich centers a first-level heading; the live view starts every heading at the left.
+    LEVEL_ALIGN = {}
 
 
 class TranscriptRule(HorizontalRule):
-    # Rich follows its rule with a blank line of its own, which doubles before a table or a list.
     new_line = True
 
     def __rich_console__(self, console, options):
@@ -76,13 +72,12 @@ class TranscriptRule(HorizontalRule):
 class TranscriptTable(TableElement):
     def __rich_console__(self, console, options):
         for table in super().__rich_console__(console, options):
-            table.show_edge = False  # The edge of Rich's box is a blank row above and below the table.
+            table.show_edge = False
             yield table
 
 
 class TranscriptListItem(ListItem):
     def render_number(self, console, options, number, last_number):
-        # Rich writes "1 item"; the dot the text was written with reads as a list, not as a quantity.
         number_width = len(str(last_number)) + 3
         lines = console.render_lines(
             self.elements, options.update(width=options.max_width - number_width), style=self.style
@@ -108,8 +103,6 @@ class TranscriptMarkdown(Markdown):
     }
 
 
-# Rich's defaults have backgrounds and dim styles; replies use the same foreground-only look as the rest of the
-# interface, live and in the scrollback alike.
 MARKDOWN_STYLES = {
     name: "none"
     for name in (
@@ -133,9 +126,7 @@ MARKDOWN_STYLES["markdown.h1"] = "bold underline"
 MARKDOWN_STYLES["markdown.code"] = f"bold {PARAMETER_COLOR}"
 MARKDOWN_THEME = Theme(MARKDOWN_STYLES)
 
-_PARSER = MarkdownIt().enable("strikethrough").enable("table")  # How rich.markdown.Markdown parses.
-# Rich separates blocks by the element that closed last. Inside a list, a quote or a table that is one of their own
-# children, so these blocks begin with a blank row of their own, even at the top of a reply.
+_PARSER = MarkdownIt().enable("strikethrough").enable("table")
 _OWN_GAP = frozenset({"bullet_list_open", "ordered_list_open", "blockquote_open", "table_open"})
 
 
@@ -159,20 +150,18 @@ class StreamingMarkdown:
     def __init__(self, source: str = "") -> None:
         self.source = ""
         self.complete = False
-        self.tail_seconds = 0.0  # What rendering the open block cost last time.
-        self._settled_lines = 0  # Source lines covered by the settled blocks.
-        self._settled: list[tuple[bool, str]] = []  # Each settled block: (begins with its own blank row, source).
+        self.tail_seconds = 0.0
+        self._settled_lines = 0
+        self._settled: list[tuple[bool, str]] = []
         self._tail_own_gap = False
-        self._rows: dict[int, list[list[list[Segment]]]] = {}  # The settled blocks' rows, by width.
-        self._last: tuple[int, str, list[list[Segment]]] | None = None  # The latest rendering of the rest.
+        self._rows: dict[int, list[list[list[Segment]]]] = {}
+        self._last: tuple[int, str, list[list[Segment]]] | None = None
         self.feed(source)
 
     def feed(self, text: str) -> None:
         self.source += text
         lines = self.source.splitlines(keepends=True)
         if lines and not lines[-1].endswith(("\n", "\r")):
-            # A line is only settled once it is complete: "2" is a paragraph until "2." makes it the next item of
-            # the list above it, so an unfinished line never settles the block before it.
             lines.pop()
         open_lines = lines[self._settled_lines :]
         starts = _block_starts("".join(open_lines))
@@ -180,7 +169,6 @@ class StreamingMarkdown:
             self._settled.append((own_gap, "".join(open_lines[begin:end])))
         if len(starts) > 1:
             self._settled_lines += starts[-1][0]
-        # The unfinished line counts here: it can turn the paragraph above it into a table.
         tail = _block_starts(self.tail)
         self._tail_own_gap = bool(tail) and tail[0][1]
 
@@ -196,7 +184,7 @@ class StreamingMarkdown:
 
     def _render(self, console, options, source: str) -> list[list[Segment]]:
         if self._last is not None and self._last[:2] == (options.max_width, source):
-            return self._last[2]  # Textual renders once to measure the height and again to paint.
+            return self._last[2]
         started = perf_counter()
         rows = console.render_lines(TranscriptMarkdown(source), options, pad=False)
         self.tail_seconds = perf_counter() - started
@@ -218,7 +206,7 @@ class StreamingMarkdown:
         new_line = Segment.line()
         for index, (own_gap, block) in enumerate(blocks):
             if index and not own_gap:
-                yield new_line  # One blank row between two blocks, as Rich puts it.
+                yield new_line
             for row in block:
                 yield from row
                 yield new_line
@@ -237,7 +225,6 @@ def message_row(marker, body):
 
     row = Table.grid(expand=True)
     row.add_column(width=2)
-    # Rich breaks lines only at spaces; a table column would cut a long CJK run with "…".
     row.add_column(ratio=1, overflow="fold")
     row.add_row(Text(marker, style="bold"), body)
     return row
@@ -248,6 +235,7 @@ def render_transcript(renderables, width: int) -> str:
     console = Console(
         file=stream,
         width=max(8, width),
+        _environ={},
         force_terminal=True,
         color_system="truecolor",
         no_color=False,
@@ -284,8 +272,6 @@ def redraw_transcript(app, renderables) -> None:
 
 
 def _write_above(app, sequence: str) -> None:
-    # Match Textual's bounded writes; Windows console writes can reject large
-    # strings. Chunking is transport-only, never truncates the transcript.
     for start in range(0, len(sequence), 8192):
         app._driver.write(sequence[start : start + 8192])
     app._driver.flush()

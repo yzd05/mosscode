@@ -1,18 +1,13 @@
-"""Goal, recurring loop, and git worktree slash commands."""
+"""Goal and git worktree slash commands."""
 
 from __future__ import annotations
 
-import inspect
 from datetime import datetime
 
-from ..agents.tasks import STATUS_LABELS
 from ..commands import CommandContext
 from ..goal import GOAL, MAX_CONDITION, continue_prompt, elapsed_text
 from ..messages import ProviderError
 from ..usage import approx_tokens
-from .common import _first_line, dispatch, format_loop_timing
-
-# Goal --------------------------------------------------------------------------------
 
 GOAL_CLEAR_WORDS = frozenset({"clear", "stop", "off", "cancel", "清除"})
 GOAL_ENDED = {"achieved": "已达成", "impossible": "无法达成", "cleared": "已清除"}
@@ -77,163 +72,6 @@ async def _goal(ctx: CommandContext, argument: str) -> None:
     )
     await ctx.ui.submit(argument, command=f"/goal {argument}")
 
-
-# Loop --------------------------------------------------------------------------------
-
-LOOP_HEADLESS_NOTICE = "定时巡检 /loop 仅在交互会话（TUI 或 ACP）中可用。"
-LOOP_DETAILS = (
-    "用法：\n"
-    "  /loop [间隔] <提示词>   启动定时巡检（默认 5m，支持 s/m/h/d 及中文单位，或末尾 every 5m、--max-runs N）\n"
-    "  /loop [list]            查看当前会话活跃与已结束的定时巡检\n"
-    "  /loop stop <id|all>     停止指定或全部运行中的定时巡检"
-)
-
-
-def loop_report(conversation) -> str:
-    """Render active and finished /loop schedules for `/loop` and `/loop list`."""
-    from time import monotonic
-
-    loops = getattr(conversation, "loops", None)
-    if loops is not None and callable(getattr(loops, "all_loops", None)):
-        items = list(loops.all_loops())
-    else:
-        tasks = getattr(conversation, "tasks", None)
-        items = [t for t in (tasks.tasks.values() if tasks is not None else ()) if getattr(t, "loop", None) is not None]
-    if not items:
-        return "当前没有定时巡检任务。用法：/loop [间隔] <提示词>（默认 5m，例如 /loop 5m 检查构建 或 /loop 10m /test）"
-    lines = [f"定时巡检（{len(items)}）"]
-    now = monotonic()
-    for task in items:
-        info = task.loop
-        status_label = STATUS_LABELS.get(task.status, task.status)
-        timing = format_loop_timing(task, now, prefix_next=True)
-        preview = _first_line(info.prompt)[:80]
-        lines.append(
-            f"  {task.id:<4} {status_label}  每 {info.interval_text} · 已运行 {info.runs}/{info.max_runs} 次"
-            f" · {timing} · {preview}"
-        )
-    lines.append("/loop [间隔] <提示词> 新建；/loop stop <id|all> 停止；/tasks <id> 查看详情。")
-    return "\n".join(lines)
-
-
-def _ensure_loops(ctx: CommandContext):
-    """Return the session's LoopScheduler, lazily attaching one for interactive contexts when available."""
-    if (
-        ctx.ui is None
-        or getattr(ctx.ui, "headless", False)
-        or getattr(ctx.conversation, "headless", False)
-        or not callable(getattr(ctx.ui, "submit", None))
-    ):
-        return None
-    loops = getattr(ctx.conversation, "loops", None)
-    if loops is not None:
-        return loops
-    attach = getattr(ctx.conversation, "attach_loops", None)
-    if not callable(attach):
-        return None
-
-    async def _default_trigger(task, prompt: str) -> None:
-        from ..commands import parse_input, unknown_note
-        from ..loop_schedule import LOOP_SYNTHETIC, format_loop_prompt
-
-        runs = getattr(getattr(task, "loop", None), "runs", 1)
-        await ctx.ui.note(f"⏰ 定时巡检 {task.id}（第 {runs} 次）：{_first_line(prompt)[:100]}")
-        if prompt.lstrip().startswith("/"):
-            parsed = parse_input(prompt, ctx.registry)
-            if parsed.kind == "unknown":
-                await ctx.ui.note(unknown_note(parsed, ctx.registry))
-                return
-            if parsed.kind == "command":
-                await dispatch(ctx, parsed)
-                return
-        await ctx.ui.submit(format_loop_prompt(task), synthetic=LOOP_SYNTHETIC)
-
-    return attach(
-        is_busy=lambda: bool(
-            ctx.conversation.busy or (ctx.conversation.goal is not None and ctx.conversation.goal.active)
-        ),
-        trigger=_default_trigger,
-    )
-
-
-async def _loop(ctx: CommandContext, argument: str) -> None:
-    loops = _ensure_loops(ctx)
-    if loops is None:
-        if ctx.ui is not None:
-            await ctx.ui.note(LOOP_HEADLESS_NOTICE)
-        return
-    try:
-        from ..loop_schedule import parse_loop_args
-    except ImportError:
-        await ctx.ui.note(LOOP_HEADLESS_NOTICE)
-        return
-    try:
-        parsed = parse_loop_args(argument)
-    except ValueError as exc:
-        await ctx.ui.note(f"└ {exc}")
-        return
-    if parsed.action == "list":
-        await ctx.ui.note(loop_report(ctx.conversation))
-        return
-    if parsed.action == "stop":
-        res = loops.stop(parsed.target)
-        stopped = await res if inspect.isawaitable(res) else res
-        if parsed.target.lower() == "all":
-            if stopped:
-                ids = "、".join(t.id for t in stopped)
-                await ctx.ui.note(f"└ 已停止 {len(stopped)} 个定时巡检（{ids}）。")
-            else:
-                await ctx.ui.note("└ 当前没有运行中的定时巡检。")
-        elif stopped:
-            target_task = stopped[0]
-            preview = (
-                _first_line(target_task.loop.prompt)[:60]
-                if getattr(target_task, "loop", None) is not None
-                else target_task.description
-            )
-            await ctx.ui.note(f"└ 已停止定时巡检 {target_task.id}（{preview}）。")
-        else:
-            existing = ctx.conversation.tasks.get(parsed.target)
-            if existing is None or getattr(existing, "loop", None) is None:
-                await ctx.ui.note(f"└ 没有定时巡检任务 {parsed.target}。输入 /loop list 查看。")
-            else:
-                await ctx.ui.note(
-                    f"└ 定时巡检 {parsed.target} 已结束（{STATUS_LABELS.get(existing.status, existing.status)}），无需停止。"
-                )
-        ctx.ui.refresh_status()
-        return
-    try:
-        res = loops.schedule(parsed.interval, parsed.interval_text, parsed.prompt, max_runs=parsed.max_runs)
-        task = await res if inspect.isawaitable(res) else res
-    except (ValueError, ProviderError) as exc:
-        await ctx.ui.note(f"└ {exc}")
-        return
-    ctx.ui.refresh_status()
-    shown_prompt = _first_line(parsed.prompt)[:80]
-    await ctx.ui.note(
-        f"└ 已启动定时巡检 {task.id}（每 {parsed.interval_text}，最多 {parsed.max_runs} 次）："
-        f"{shown_prompt}；可用 /tasks 或 /loop stop {task.id} 停止。"
-    )
-
-
-def _loop_names(ctx: CommandContext):
-    choices = [
-        ("list", "查看当前会话的定时巡检计划"),
-        ("stop all", "停止全部运行中的定时巡检"),
-        ("5m ", "每 5 分钟巡检一次"),
-        ("30s ", "每 30 秒巡检一次"),
-        ("30m ", "每 30 分钟巡检一次"),
-    ]
-    tasks = getattr(ctx.conversation, "tasks", None)
-    if tasks is not None:
-        for task in tasks.running():
-            info = getattr(task, "loop", None)
-            if info is not None:
-                choices.append((f"stop {task.id}", f"停止 · 每 {info.interval_text} · {_first_line(info.prompt)[:40]}"))
-    return choices
-
-
-# Worktrees ---------------------------------------------------------------------------
 
 WORKTREE_USAGE = (
     "用法：/worktree [list] · /worktree create <名称> · /worktree remove <名称> [--discard] · /worktree clean"

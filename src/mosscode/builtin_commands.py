@@ -5,21 +5,15 @@ from __future__ import annotations
 from .builtin_cmds.automation import GOAL_CLEAR_WORDS as GOAL_CLEAR_WORDS
 from .builtin_cmds.automation import GOAL_ENDED as GOAL_ENDED
 from .builtin_cmds.automation import GOAL_USAGE as GOAL_USAGE
-from .builtin_cmds.automation import LOOP_DETAILS as LOOP_DETAILS
-from .builtin_cmds.automation import LOOP_HEADLESS_NOTICE as LOOP_HEADLESS_NOTICE
 from .builtin_cmds.automation import WORKTREE_USAGE as WORKTREE_USAGE
-from .builtin_cmds.automation import _ensure_loops as _ensure_loops
 from .builtin_cmds.automation import _goal as _goal
 from .builtin_cmds.automation import _goal_reads as _goal_reads
-from .builtin_cmds.automation import _loop as _loop
-from .builtin_cmds.automation import _loop_names as _loop_names
 from .builtin_cmds.automation import _when as _when
 from .builtin_cmds.automation import _worktree as _worktree
 from .builtin_cmds.automation import _worktree_names as _worktree_names
 from .builtin_cmds.automation import _worktree_reads as _worktree_reads
 from .builtin_cmds.automation import clean_text as clean_text
 from .builtin_cmds.automation import goal_report as goal_report
-from .builtin_cmds.automation import loop_report as loop_report
 from .builtin_cmds.automation import worktree_manager as worktree_manager
 from .builtin_cmds.automation import worktree_report as worktree_report
 from .builtin_cmds.common import CLEARED as CLEARED
@@ -29,6 +23,7 @@ from .builtin_cmds.common import PERMISSION_HELP as PERMISSION_HELP
 from .builtin_cmds.common import PLAN_ENTERED as PLAN_ENTERED
 from .builtin_cmds.common import TASK_OPTIONS as TASK_OPTIONS
 from .builtin_cmds.common import USAGE_WIDTH as USAGE_WIDTH
+from .builtin_cmds.common import _exit as _exit
 from .builtin_cmds.common import _first_line as _first_line
 from .builtin_cmds.common import _help as _help
 from .builtin_cmds.common import _muted as _muted
@@ -46,8 +41,6 @@ from .builtin_cmds.extensions import _agents as _agents
 from .builtin_cmds.extensions import _hook_names as _hook_names
 from .builtin_cmds.extensions import _hooks as _hooks
 from .builtin_cmds.extensions import _mcp as _mcp
-from .builtin_cmds.extensions import _plugin_names as _plugin_names
-from .builtin_cmds.extensions import _plugins as _plugins
 from .builtin_cmds.extensions import _server_names as _server_names
 from .builtin_cmds.extensions import _skill_names as _skill_names
 from .builtin_cmds.extensions import _skills as _skills
@@ -105,20 +98,6 @@ from .builtin_cmds.session import memory_report as memory_report
 from .builtin_cmds.session import open_sessions as open_sessions
 from .builtin_cmds.session import rewind_report as rewind_report
 from .builtin_cmds.session import session_report as session_report
-from .builtin_cmds.teams import DELETE_OPTIONS as DELETE_OPTIONS
-from .builtin_cmds.teams import SWARM_DETAILS as SWARM_DETAILS
-from .builtin_cmds.teams import SWARM_USAGE as SWARM_USAGE
-from .builtin_cmds.teams import TEAM_DETAILS as TEAM_DETAILS
-from .builtin_cmds.teams import TEAM_USAGE as TEAM_USAGE
-from .builtin_cmds.teams import _exit as _exit
-from .builtin_cmds.teams import _swarm as _swarm
-from .builtin_cmds.teams import _swarm_names as _swarm_names
-from .builtin_cmds.teams import _swarm_reads as _swarm_reads
-from .builtin_cmds.teams import _team as _team
-from .builtin_cmds.teams import _team_names as _team_names
-from .builtin_cmds.teams import _team_reads as _team_reads
-from .builtin_cmds.teams import swarm_report as swarm_report
-from .builtin_cmds.teams import team_report as team_report
 from .commands import Command, CommandRegistry
 from .commands import CommandContext as CommandContext
 from .commands import Parsed as Parsed
@@ -205,7 +184,7 @@ BUILTIN = CommandRegistry(
         ),
         Command(
             "connect",
-            "交互式添加、测试并切换模型服务",
+            "在终端内交互式添加、测试并切换模型服务",
             "/connect",
             "local",
             aliases=("setup",),
@@ -308,19 +287,8 @@ BUILTIN = CommandRegistry(
             complete=_agent_names,
         ),
         Command(
-            "plugins",
-            "查看已安装的插件",
-            "/plugins [名称]",
-            "local",
-            aliases=("plugin",),
-            argument="optional",
-            argument_hint="[名称]",
-            handler=_plugins,
-            complete=_plugin_names,
-        ),
-        Command(
             "tasks",
-            "查看、停止本会话的子 Agent、后台命令与定时巡检任务",
+            "查看、停止本会话的子 Agent 与后台命令任务",
             "/tasks [id|stop id]",
             "local",
             aliases=("task",),
@@ -344,19 +312,6 @@ BUILTIN = CommandRegistry(
             "/goal：查看目标；目标已暂停时继续\n/goal clear（stop、off）：清除目标；/clear 也会清除",
         ),
         Command(
-            "loop",
-            "按固定间隔在会话空闲时自动执行提示词或斜杠命令",
-            # Short enough to keep the /help column at its usual width; LOOP_DETAILS lists list/stop.
-            "/loop [5m] <提示词>",
-            "local",
-            argument="optional",
-            argument_hint="[5m] <提示词>",
-            handler=_loop,
-            complete=_loop_names,
-            while_running=True,
-            details=LOOP_DETAILS,
-        ),
-        Command(
             "worktree",
             "查看、创建、删除 git 工作树",
             "/worktree [子命令]",
@@ -367,31 +322,6 @@ BUILTIN = CommandRegistry(
             handler=_worktree,
             complete=_worktree_names,
             while_running=_worktree_reads,
-        ),
-        Command(
-            "team",
-            "查看、停止、删除 Agent 团队",
-            "/team [子命令]",
-            "local",
-            aliases=("teams",),
-            argument="optional",
-            argument_hint="[子命令]",
-            handler=_team,
-            complete=_team_names,
-            while_running=_team_reads,
-            details=TEAM_DETAILS,
-        ),
-        Command(
-            "swarm",
-            "开启黑板 Swarm 协调模式并派发多 Agent 团队任务",
-            "/swarm [on|off|任务]",
-            "local",
-            argument="optional",
-            argument_hint="[on|off|任务]",
-            handler=_swarm,
-            complete=_swarm_names,
-            while_running=_swarm_reads,
-            details=SWARM_DETAILS,
         ),
         Command("exit", "退出 MossCode", "/exit", "local", aliases=("quit",), handler=_exit),
     )

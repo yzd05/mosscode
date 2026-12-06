@@ -14,11 +14,10 @@ from textual.widgets import Input, OptionList, Static
 from .appearance import MUTED_COLOR, OPERATION_COLOR, PARAMETER_COLOR, compact_notice, startup_banner
 from .builtin_commands import dispatch
 from .commands import CommandContext, Parsed, parse_input, unknown_note
-from .config import ConfigError, ProviderConfig, refreshed
+from .config import ConfigError, ProviderConfig, provider_display_name, refreshed
 from .conversation import Notice, Resumed
 from .credentials import protect_providers
 from .follow import SOURCES as FOLLOWED
-from .member_ui import MemberPanel
 from .messages import IMAGE_MARK, CompactFailed, CompactFinished, CompactStarted, Message, ProviderError
 from .permissions import Answer, ApprovalRequest, QuestionRequest, safe_display
 from .runtime_factory import with_model
@@ -28,7 +27,6 @@ from .tools.ask import OTHER as OTHER_ANSWER
 from .tui_model_picker import DEFAULT_PANEL_HELP
 from .tui_views import (
     CANCELLED_COMPACT,
-    DECLINED_HINT,
     ChatEntry,
     CompactRow,
     PromptArea,
@@ -76,16 +74,16 @@ class _CommandUIMixin:
                 self._refresh_queue()
                 self._refresh_context()
                 self._status("")
-                self.call_later(self._notify_loops_idle)
 
     @staticmethod
-    def _note(text: str, style: str | None = None) -> Static:
-        note = Static(Text(text, style=style or ""), classes="local-note")
-        note.transcript = Text(text, style=style or "")
+    def _note(text: str | Text, style: str | None = None) -> Static:
+        rendered = text.copy() if isinstance(text, Text) else Text(text, style=style or "")
+        note = Static(rendered, classes="local-note")
+        note.transcript = rendered.copy()
         return note
 
-    async def _local_note(self, text: str, style: str | None = None) -> None:
-        if self._closing or self._exit:  # A note queued just before exit (e.g. a task cancelled on exit) is dropped.
+    async def _local_note(self, text: str | Text, style: str | None = None) -> None:
+        if self._closing or self._exit:
             return
         try:
             chat = self.query_one("#chat", VerticalScroll)
@@ -154,17 +152,21 @@ class _CommandUIMixin:
                 self._refresh_queue()
                 self._refresh_context()
                 self._status("")
-                self.call_later(self._notify_loops_idle)
 
     async def _clear_screen(self) -> None:
         """Like Claude Code's /clear: wipe the screen and scrollback, then start again from the banner."""
-        self._recent_tools.clear()  # They belonged to the history that is gone from the screen.
+        self._recent_tools.clear()
         self._last_turn_entries.clear()
         if not self.is_inline:
             return
         async with self._scrollback_lock:
-            self._history = [startup_banner(self.provider_name)]
+            self._history = [startup_banner(self._banner_label())]
             self._banner_provider = self.provider_name
+            self._banner_model = self.model or (
+                self._installed_provider_config.model
+                if getattr(self, "_installed_provider_config", None) is not None
+                else ""
+            )
             with self.batch_update():
                 redraw_transcript(self, self._history)
 
@@ -223,14 +225,12 @@ class _CommandUIMixin:
             if not self._closing:
                 await self._commit_ready_transcript()
                 field = self.query_one("#prompt", PromptArea)
-                # Unanswered messages come back for the user to edit or resend.
                 texts = [*unanswered, *self.conversation.take_queued()]
                 if texts:
                     field.value = "\n\n".join((*texts, field.value) if field.value.strip() else texts)
                 self._refresh_queue()
                 self._refresh_context()
                 self._status("")
-                self.call_later(self._notify_loops_idle)
                 if startup:
                     self._resume = None
                     self._startup_task = asyncio.create_task(self._initialize())
@@ -239,12 +239,10 @@ class _CommandUIMixin:
         self._panel_rows = rows
         self.query_one("#model-title", Static).update(title)
         options = self.query_one("#models", OptionList)
-        # One row per choice, so the panel height reserved in _fit_chat holds.
         options.styles.height = min(8, rows)
         self.query_one("#model-panel").display = True
         self._place_prompt()
         options.focus()
-        self._show_members()  # Hidden while the model panel is open.
         self.call_later(self._fit_chat)
 
     async def _command(self, typed: str, parsed: Parsed) -> None:
@@ -264,8 +262,6 @@ class _CommandUIMixin:
     def _command_context(self) -> CommandContext:
         return CommandContext(self.conversation, self, self.commands, self.settings)
 
-    # CommandUI -------------------------------------------------------
-
     async def note(self, text: str, style: str | None = None) -> None:
         await self._local_note(text, style)
 
@@ -279,7 +275,7 @@ class _CommandUIMixin:
         images: dict | None = None,
     ) -> None:
         if synthetic is not None and self._task_running:
-            return  # A resumed goal continues when the running turn ends.
+            return
         await self._start_request(
             prompt, show_user=False, command=command, fork=fork, images=images, synthetic=synthetic
         )
@@ -288,7 +284,6 @@ class _CommandUIMixin:
         self._usage = self.conversation.total_usage
         self._refresh_context()
         self._status("")
-        self.call_later(self._notify_loops_idle)
 
     async def clear_screen(self) -> None:
         await self._clear_screen()
@@ -324,7 +319,7 @@ class _CommandUIMixin:
                 try:
                     images[block.image.alt] = rewound_image(block.image)
                 except OSError:
-                    continue  # Its file is gone: the placeholder stays as text.
+                    continue
         if message.command is not None:
             images = {}
         self.query_one("#prompt", PromptArea).restore_message(message.shown, images)
@@ -362,7 +357,7 @@ class _CommandUIMixin:
             )
             same_runtime = installed is None or installed == config
             if config.name == self.provider_name and config.model == current_model and same_runtime:
-                await self._local_note(f"└ 已在使用 {config.name}（{config.model}）。")
+                await self._local_note(f"└ 已在使用 {provider_display_name(config)} · {config.model}。")
                 return True
             if await self._switch_model(config, force=True):
                 providers = tuple(config if item.name == name else item for item in self.settings.providers)
@@ -374,17 +369,15 @@ class _CommandUIMixin:
             same_model = not self.model or configured.model == self.model
             same_runtime = installed is None or installed == configured
             if configured.name == self.provider_name and same_model and configured is config and same_runtime:
-                await self._local_note(f"└ 已在使用 {configured.name}（{configured.model}）。")
+                await self._local_note(f"└ 已在使用 {provider_display_name(configured)} · {configured.model}。")
                 return True
             if await self._switch_model(configured, force=(configured is not config or not same_runtime)):
                 if configured is not config:
-                    # An earlier model override replaced this provider: switching by name restores its configured model.
                     providers = tuple(configured if item.name == name else item for item in self.settings.providers)
                     self.settings = replace(self.settings, providers=providers)
                     self.conversation.provider_configs = providers
                 return True
             return False
-        # Read again: the tool it follows may have been switched (in CC Switch, say) since MossCode started.
         try:
             config = refreshed(configured)
         except ConfigError as exc:
@@ -394,18 +387,44 @@ class _CommandUIMixin:
         if await self._switch_model(config, again=config.name == self.provider_name):
             providers = tuple(config if item.name == name else item for item in self.settings.providers)
             self.settings = replace(self.settings, providers=providers)
-            self.conversation.provider_configs = providers  # Skills and sub-agents that name it get this one.
+            self.conversation.provider_configs = providers
             self._configured_providers = tuple(
                 config if item.name == name else item for item in self._configured_providers
             )
             return True
         return False
 
+    async def _refresh_banner_display(self) -> None:
+        """Keep the top startup banner synchronized with the active provider/model."""
+        import os
+
+        banner_renderable = startup_banner(self._banner_label())
+        active_model = self.model or (
+            self._installed_provider_config.model
+            if getattr(self, "_installed_provider_config", None) is not None
+            else ""
+        )
+        if self.query("#banner"):
+            self.query_one("#banner", Static).update(banner_renderable)
+            self._banner_provider = self.provider_name
+            self._banner_model = active_model
+            return
+        if self.is_inline and self._history and not self._closing:
+            async with self._scrollback_lock:
+                if self._history:
+                    self._history[0] = banner_renderable
+                    if os.environ.get("TERMINAL_EMULATOR") != "JetBrains-JediTerm":
+                        self._banner_provider = self.provider_name
+                        self._banner_model = active_model
+                        with self.batch_update():
+                            redraw_transcript(self, self._history)
+
     async def _switch_model(self, config: ProviderConfig, *, again: bool = False, force: bool = False) -> bool:
         """again: the current provider, read again from the tool it follows."""
-        same_model = not self.model or config.model == self.model
-        if config.name == self.provider_name and same_model and not again and not force:
-            await self._local_note(f"└ 已在使用 {config.name}（{config.model}）。")
+        prev_provider, prev_model = self.provider_name, self.model
+        same_model = not prev_model or config.model == prev_model
+        if config.name == prev_provider and same_model and not again and not force:
+            await self._local_note(f"└ 已在使用 {provider_display_name(config)} · {config.model}。")
             return False
         protect_providers((config,), include_keyring=False)
         provider = None
@@ -426,27 +445,38 @@ class _CommandUIMixin:
             close_error = exc
         self._installed_provider_config = config
         self.provider_name, self.model = config.name, config.model
+        self._usage = self.conversation.total_usage
         self._record_recent_model(config.name, config.model)
-        if self.query("#banner"):  # Not yet committed to the scrollback: it can still change.
-            self.query_one("#banner", Static).update(startup_banner(self.provider_name))
-            self._banner_provider = self.provider_name
         self._refresh_context()
-        self._status("")
+        disp = provider_display_name(config)
+        had_history = bool(self.conversation.history)
+        model_changed = config.name != prev_provider or (bool(prev_model) and config.model != prev_model)
+        history_clause = "；对话历史保留。" if had_history else "。"
         if again:
-            await self._local_note(
-                f"└ 已重新读取 {FOLLOWED[config.follow]} 的设置：{config.name}"
-                f"（{config.protocol} / {config.model}）；对话历史保留。"
-            )
+            headline = f"└ 已重新读取 {FOLLOWED[config.follow]} 的设置：{disp} · {config.model}{history_clause}"
         else:
-            await self._local_note(f"└ 已切换到 {config.name}（{config.protocol} / {config.model}）；对话历史保留。")
+            headline = f"└ 已切换到 {disp} · {config.model}{history_clause}"
+        if not again or model_changed:
+            note_text = Text(headline)
+            hint = (
+                "\n  提示：中途切换模型会丢失前序思考与缓存，可能影响发挥；新话题建议 /clear。"
+                if had_history
+                else "\n  提示：对话中途切换模型可能影响上下文衔接与发挥；换新话题建议先 /clear。"
+            )
+            note_text.append(hint, style=MUTED_COLOR)
+            await self._local_note(note_text)
+        else:
+            await self._local_note(headline)
         if close_error is not None:
             await self._local_note(f"! 旧模型连接关闭失败：{close_error}", OPERATION_COLOR)
         if note := config.window_note():
             await self._local_note(f"└ {note}")
         if (problem := self.conversation.thinking_problem()) is not None:
             await self._local_note(
-                f"└ 思考强度 {self.conversation.thinking}：{config.name} 不支持（{problem}），这个模型的请求按配置发送。"
+                f"└ 思考强度 {self.conversation.thinking}：{disp} 不支持（{problem}），这个模型的请求按配置发送。"
             )
+        await self._refresh_banner_display()
+        self._status("")
         return True
 
     def _close_model_panel(self) -> None:
@@ -462,7 +492,6 @@ class _CommandUIMixin:
         self._place_prompt()
         if not self._approval_request and not self._question:
             self._focus_home()
-        self._show_members()
         self.call_later(self._fit_chat)
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -473,7 +502,7 @@ class _CommandUIMixin:
         if event.input.id == "model-filter" and getattr(self, "_model_picker_active", False):
             choice = self._current_picker_choice()
             if choice is not None:
-                await self._apply_model_choice(choice)
+                await self._apply_model_choice(choice, persist_default=True, silent_persist=True)
         elif event.input.id == "connect-input":
             await self._handle_connect_input(event.value)
 
@@ -482,7 +511,7 @@ class _CommandUIMixin:
             if getattr(self, "_model_picker_active", False):
                 choice = self._current_picker_choice()
                 if choice is not None:
-                    await self._apply_model_choice(choice)
+                    await self._apply_model_choice(choice, persist_default=True, silent_persist=True)
                 return
             pick = self._pick
             self._close_model_panel()
@@ -494,10 +523,6 @@ class _CommandUIMixin:
             self._answer_approval(self._approval_request.choices[event.option_index])
         elif event.option_list.id == "question-options" and self._question is not None:
             self._pick_question(event.option_index)
-        elif event.option_list.id == "member-list":  # Enter opens the member view.
-            rows = self.query_one("#member-panel", MemberPanel).rows
-            if event.option_index < len(rows):
-                await self._open_view(rows[event.option_index].name)
 
     def _waiting(self, request: ApprovalRequest) -> bool:
         registry = self.conversation.registry
@@ -505,11 +530,8 @@ class _CommandUIMixin:
         return future is not None and not future.done()
 
     def _member_approval(self, request: ApprovalRequest) -> None:
-        """A member's request; once the window is closing there is no card to show, so it is refused."""
+        """A background sub-agent's request; once the window is closing there is no card to show, so it is refused."""
         if self._closing or not self.query("#approval-panel"):
-            teams = getattr(self.conversation, "teams", None)
-            if teams is not None and request.id in teams.forwarded:
-                return  # A pane member still asks in its own window.
             if self.conversation.registry is not None:
                 self.conversation.registry.permissions.respond(request.id, "deny")
             return
@@ -518,11 +540,11 @@ class _CommandUIMixin:
     def _show_approval(self, request: ApprovalRequest) -> None:
         if self._question is not None:
             if all(item.id != request.id for item in self._approval_queue):
-                self._approval_queue.append(request)  # After the questions.
+                self._approval_queue.append(request)
             return
         if self._approval_request is not None and self._approval_request.id != request.id:
             if all(item.id != request.id for item in self._approval_queue):
-                self._approval_queue.append(request)  # After the one on screen.
+                self._approval_queue.append(request)
                 self._status(self._status_note)
             return
         self._approval_request = request
@@ -538,22 +560,23 @@ class _CommandUIMixin:
             "execute_command": shell_name(shell_label(self.conversation.registry)),
         }
         text = Text()
-        if operation.tool == "team_merge":
-            text.append(f"需要确认 · 合并成员 {safe_display(operation.target)} 的分支", style=f"bold {OPERATION_COLOR}")
-        else:
-            text.append(
-                "需要授权 · "
-                + ("沙箱中的命令联网" if operation.network else labels.get(operation.tool, operation.tool))
-                + (" · 在沙箱外运行" if operation.unsandboxed else "")
-                + (" · 沙箱只限制写入" if _writes_only(operation) else "")
-                + (f" · {request.source}" if request.source else "")
-                + "\n",
-                style=f"bold {OPERATION_COLOR}",
-            )
-            text.append(safe_display(operation.target), style=PARAMETER_COLOR)
+        text.append(
+            "需要授权 · "
+            + ("沙箱中的命令联网" if operation.network else labels.get(operation.tool, operation.tool))
+            + (" · 在沙箱外运行" if operation.unsandboxed else "")
+            + (" · 沙箱只限制写入" if _writes_only(operation) else "")
+            + (f" · {request.source}" if request.source else "")
+            + "\n",
+            style=f"bold {OPERATION_COLOR}",
+        )
+        text.append(safe_display(operation.target), style=PARAMETER_COLOR)
         if operation.cwd is not None:
             text.append("\n工作目录：" + operation.cwd)
-        text.append("\n" + request.reason, style=MUTED_COLOR)
+        has_full_risk_preview = bool(
+            operation.risk and operation.preview and operation.preview.startswith("高风险命令：")
+        )
+        if request.reason and not has_full_risk_preview:
+            text.append("\n" + request.reason, style=MUTED_COLOR)
         if operation.tool == "exit_plan_mode":
             text.append("\n完整计划显示在上方对话中。")
         elif operation.preview:
@@ -568,31 +591,22 @@ class _CommandUIMixin:
         options.add_options([choice_prompt(choice_label(request, choice)) for choice in request.choices])
         options.styles.height = len(request.choices)
         options.highlighted = 0
-        members = self.query_one("#member-panel", MemberPanel)
-        if members.expanded:  # Compact while a card waits.
-            self._stop_armed = None
-            members.collapse(self._now())
         options.focus()
-        self._show_members()
-        if not self._generating:  # A member's request while the lead waits for input.
+        if not self._generating:
             self._status("等待授权 · Esc 拒绝本次")
         else:
-            self._status(self._status_note)  # The member approval count.
+            self._status(self._status_note)
         self._tick()
         self.call_later(self._fit_chat)
 
     def _show_question(self, request: QuestionRequest) -> None:
         if self._question is not None or self._closing or not self.query("#question-panel"):
             return
-        if self._approval_request is not None:  # A member's card; the questions come next.
+        if self._approval_request is not None:
             self._question_waiting = request
             return
         self._question, self._question_step, self._question_answers = request, 0, []
         self._question_checked, self._question_typing = set(), False
-        members = self.query_one("#member-panel", MemberPanel)
-        if members.expanded:
-            self._stop_armed = None
-            members.collapse(self._now())
         self._render_question()
 
     def _question_labels(self) -> list[Text]:
@@ -634,7 +648,6 @@ class _CommandUIMixin:
         self.query_one("#question-panel").display = True
         self._place_prompt()
         options.focus()
-        self._show_members()
         self._stage("等待回答 · Esc 不回答")
         self.call_later(self._fit_chat)
 
@@ -650,7 +663,7 @@ class _CommandUIMixin:
 
     def _pick_question(self, index: int) -> None:
         question = self._question.questions[self._question_step]
-        if index >= len(question.options):  # "其他": the prompt takes the answer.
+        if index >= len(question.options):
             self._question_typing = True
             self._place_prompt()
             field = self.query_one("#prompt", PromptArea)
@@ -697,17 +710,15 @@ class _CommandUIMixin:
         self.query_one("#question-panel").display = False
         self._place_prompt()
         if self._approval_queue:
-            self._hide_approval()  # A member's card that waited comes up.
+            self._hide_approval()
         else:
             self._focus_home()
-            self._show_members()
         self._status(self._status_note if self._generating else "")
         self._tick()
         self.call_later(self._fit_chat)
-        self.call_later(self._notify_loops_idle)
 
     def _hide_approval(self) -> None:
-        """The next request still waiting stays or comes up (a member's outlives the lead's turn)."""
+        """The next request still waiting stays or comes up."""
         waiting = [
             item
             for item in ([self._approval_request] if self._approval_request else []) + self._approval_queue
@@ -725,14 +736,11 @@ class _CommandUIMixin:
             self._show_question(question)
             return
         if not self._closing:
-            # The prompt stays usable while the task runs, e.g. to queue a correction.
             self._focus_home()
-            self._show_members()
-            self.call_later(self._notify_loops_idle)
         self.call_later(self._fit_chat)
 
     def _withdraw_approval(self, request_id: str) -> None:
-        """A pane member's or background sub-agent's request answered elsewhere or cancelled."""
+        """A background sub-agent's request answered elsewhere or cancelled."""
         if self._closing:
             return
         self._approval_queue = [item for item in self._approval_queue if item.id != request_id]
@@ -742,20 +750,17 @@ class _CommandUIMixin:
             return
         if self._approval_request is not None and self._approval_request.id == request_id:
             self._approval_request = None
-            self._hide_approval()  # The next one still waiting comes up.
+            self._hide_approval()
             if self._approval_request is None and not self._generating:
                 self._status("")
         else:
             self._status(self._status_note)
-            self._show_members()
 
     def _answer_approval(self, choice: str) -> None:
         if self._approval_request and self.conversation.registry:
             request, self._approval_request = self._approval_request, None
             self.conversation.registry.permissions.respond(request.id, choice)
             self._hide_approval()
-            if request.operation.tool == "team_merge" and choice == "deny":
-                self.call_later(self._local_note, DECLINED_HINT)  # The reason is the user's next message.
             if self._approval_request is None and not self._generating:
                 self._status("")
             self._tick()

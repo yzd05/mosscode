@@ -5,9 +5,14 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def isolated_home(tmp_path_factory, monkeypatch):
-    """Session transcripts and memory notes default to ~/.mosscode; tests never touch the real one."""
+    """Session transcripts and memory notes default to ~/.mosscode; tests never touch the real one or host API keys."""
+    from mosscode.config import ENV_PROVIDER_ORDER
+
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for var, _ in ENV_PROVIDER_ORDER:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("MOSSCODE_MODEL", raising=False)
     return home
 
 

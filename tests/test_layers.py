@@ -3,8 +3,8 @@
 Layers (dependencies may only point downward or within the same layer):
 - L0 (AI / Protocol): message/event DTOs, media primitives, wire adapters, usage/reasoning/context/limits.
 - L1 (Agent Core): agent loop, tool contract/execution, compaction, tool output budgeting.
-- L2 (Coding Agent): sessions, permissions, config, prompts, tools, hooks, MCP, skills, sandbox, teams, wiring.
-- L3 (Surfaces): CLI, TUI, subcommands, team pane UI/process runners, ACP surface.
+- L2 (Coding Agent): sessions, permissions, config, prompts, tools, hooks, MCP, skills, sandbox, subagents, wiring.
+- L3 (Surfaces): CLI, TUI, subcommands, ACP surface.
 """
 
 from __future__ import annotations
@@ -29,8 +29,6 @@ from mosscode import (
     messages,
     paths,
     permissions,
-    plugin_command,
-    plugins,
     prompts,
     providers,
     reasoning,
@@ -72,7 +70,6 @@ SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "mosscode"
 L0_FILES = frozenset(
     {
         "catalog.py",
-        "cli_providers.py",
         "context.py",
         "images.py",
         "limits.py",
@@ -100,7 +97,6 @@ L1_FILES = frozenset(
 L2_FILES = frozenset(
     {
         "agent_policies.py",
-        "auth.py",
         "builtin_commands.py",
         "checkpoints.py",
         "command_env.py",
@@ -108,21 +104,17 @@ L2_FILES = frozenset(
         "config.py",
         "conversation.py",
         "conversation_skills.py",
-        "coordinator.py",
         "credentials.py",
         "follow.py",
         "goal.py",
-        "loop_schedule.py",
         "mcp_client.py",
         "mcp_config.py",
         "mcp_stdio.py",
-        "mcp_surface.py",
         "memory.py",
         "memory_extract.py",
         "mentions.py",
         "model_discovery.py",
         "permissions.py",
-        "plugins.py",
         "presets.py",
         "prompts.py",
         "repomap.py",
@@ -141,7 +133,6 @@ L2_PACKAGES = (
     "hooks/",
     "sandbox/",
     "skills/",
-    "teams/",
     "tools/",
     "worktree/",
 )
@@ -155,27 +146,19 @@ L3_FILES = frozenset(
         "cli.py",
         "clipboard.py",
         "config_command.py",
-        "config_web.py",
         "doctor.py",
         "key_command.py",
         "launcher.py",
-        "login_command.py",
-        "member_ui.py",
         "models_command.py",
-        "plugin_command.py",
         "sandbox_command.py",
         "scrollback.py",
         "setup.py",
-        "teams/pane_app.py",
-        "teams/process.py",
-        "teams/view.py",
         "terminal_theme.py",
         "tui.py",
         "tui_connect.py",
         "tui_hints.py",
         "tui_model_picker.py",
         "tui_panels.py",
-        "tui_teams.py",
         "tui_views.py",
         "windows_inline.py",
     }
@@ -183,7 +166,6 @@ L3_FILES = frozenset(
 
 L3_PACKAGES = ("acp/",)
 
-# Upward edges across layers must stay empty (enforced shrink-only in pull-request CI).
 ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
 
@@ -520,7 +502,6 @@ def _resolve_dynamic_import_call(
             _record_module_and_ancestors(raw_target, node.lineno, rel, mod_to_rel, namespace_pkgs, found)
         return
 
-    # kind == "__import__"
     if raw_target.startswith("."):
         raise ValueError(f"Relative dynamic __import__ with leading dots is unsupported in {rel}:{node.lineno}")
 
@@ -771,7 +752,6 @@ def _internal_imports(
     cur_mod, is_pkg = rel_to_mod[rel]
     found: set[tuple[int, str]] = set()
 
-    # Cold-importing this module executes its enclosing nested package initializers first.
     for anc_rel in _ancestor_package_files(cur_mod, mod_to_rel):
         found.add((1, anc_rel))
 
@@ -937,8 +917,6 @@ def test_root_package_init_has_no_top_level_imports() -> None:
     eager_imports = _import_time_imports(init_source, filename="__init__.py")
     assert not eager_imports, "mosscode/__init__.py must not execute imports at module import time"
 
-    # Guard must catch imports hidden in module-level control flow, class bodies, or eager dynamic calls,
-    # while allowing deferred imports inside function bodies.
     assert not _import_time_imports("def __getattr__(name):\n    from .launcher import version\n    return version\n")
     for bad_snippet in (
         "if True:\n    from . import config\n",
@@ -991,12 +969,9 @@ def test_layer_guard_scanner_accepts_valid_edges_and_rejects_violations(tmp_path
     }
     base_allowlist = frozenset({("tools/base.py", "tools/__init__.py")})
 
-    # Clean graph passes, including valid relative import, scoped aliases, and external importlib.import_module.
     upward = _scan_upward_edges(pkg, layers.get, root_package="pkg")
     _verify_upward_edges(upward, base_allowlist, layers.get)
 
-    # Scoped loader alias in one function does not falsely flag a same-named parameter/local in another function,
-    # and valid level=0 / level=1 __import__ targeting same-layer modules is accepted.
     (pkg / "reasoning.py").write_text(
         "def helper():\n"
         "    from importlib import import_module as load\n"
@@ -1013,17 +988,14 @@ def test_layer_guard_scanner_accepts_valid_edges_and_rejects_violations(tmp_path
     upward_scoped = _scan_upward_edges(pkg, layers.get, root_package="pkg")
     _verify_upward_edges(upward_scoped, base_allowlist, layers.get)
 
-    # Stale allowlist entry fails.
     with pytest.raises(AssertionError, match="Remove resolved entries"):
         _verify_upward_edges(upward, base_allowlist | {("compaction.py", "config.py")}, layers.get)
 
-    # Unapproved direct upward import fails.
     (pkg / "reasoning.py").write_text("from .config import Message\n", encoding="utf-8")
     upward_bad = _scan_upward_edges(pkg, layers.get, root_package="pkg")
     with pytest.raises(AssertionError, match=r"reasoning\.py.*config\.py"):
         _verify_upward_edges(upward_bad, base_allowlist, layers.get)
 
-    # Nested package initializer is caught when L1 imports an L1 submodule inside an L2 package.
     (pkg / "reasoning.py").write_text("from .messages import Message\n", encoding="utf-8")
     (pkg / "compaction.py").write_text("from pkg.tools import base\n", encoding="utf-8")
     upward_nested = _scan_upward_edges(pkg, layers.get, root_package="pkg")
@@ -1032,7 +1004,6 @@ def test_layer_guard_scanner_accepts_valid_edges_and_rejects_violations(tmp_path
         _verify_upward_edges(upward_nested, base_allowlist, layers.get)
     (pkg / "compaction.py").write_text("from .messages import Message\n", encoding="utf-8")
 
-    # Literal lazy imports via importlib.import_module and __import__ (including relative level & fromlist) are caught.
     for snippet in (
         "import importlib\nimportlib.import_module('pkg.config')\n",
         "from importlib import import_module as load\nload('.config', __package__)\n",
@@ -1045,8 +1016,6 @@ def test_layer_guard_scanner_accepts_valid_edges_and_rejects_violations(tmp_path
         upward_lazy = _scan_upward_edges(pkg, layers.get, root_package="pkg")
         assert ("reasoning.py", "config.py") in upward_lazy, f"Missed upward edge in: {snippet!r}"
 
-    # __import__ loading an upward submodule via fromlist (keyword or positional) is caught,
-    # and dynamic non-literal fromlist or non-globals() relative __import__ is rejected in guarded layers.
     for snippet in (
         "__import__('pkg.tools', fromlist=('ui',))\n",
         "__import__('pkg.tools', None, None, ('ui',))\n",
@@ -1065,12 +1034,10 @@ def test_layer_guard_scanner_accepts_valid_edges_and_rejects_violations(tmp_path
     with pytest.raises(ValueError, match="Relative __import__ requires globals"):
         _scan_upward_edges(pkg, layers.get, root_package="pkg")
 
-    # Invalid module path is rejected instead of matching a valid prefix.
     (pkg / "reasoning.py").write_text("import pkg.messages.missing\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Unresolved internal import"):
         _scan_upward_edges(pkg, layers.get, root_package="pkg")
 
-    # Relative import escaping package root is rejected.
     (pkg / "reasoning.py").write_text("from ..pkg.messages import Message\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Relative import escapes package"):
         _scan_upward_edges(pkg, layers.get, root_package="pkg")
@@ -1082,12 +1049,10 @@ def test_allowlist_shrink_only_baseline_check() -> None:
 
     baseline = frozenset({("a.py", "b.py"), ("c.py", "d.py")})
 
-    # Keeping the same set, removing an entry, or emptying ALLOWLIST are all allowed.
     _verify_allowlist_shrink_only(baseline, baseline)
     _verify_allowlist_shrink_only(frozenset({("c.py", "d.py")}), baseline)
     _verify_allowlist_shrink_only(frozenset(), baseline)
 
-    # Adding a new entry or swapping an existing entry for a different upward edge is rejected.
     with pytest.raises(AssertionError, match="shrink-only"):
         _verify_allowlist_shrink_only(baseline | {("e.py", "f.py")}, baseline)
 
@@ -1234,7 +1199,6 @@ def test_concrete_types_satisfy_l1_core_protocols_and_reexport_identities(tmp_pa
     assert inspect.signature(ActiveSkills.texts).bind(skills)
     assert inspect.signature(ActiveSkills.clear).bind(skills)
 
-    # Compatibility re-exports must preserve exact object and ContextVar identities.
     assert tools_base.ToolRegistry is tool_core.ToolRegistry
     assert tools_base.Tool is tool_core.Tool
     assert tools_base.Params is tool_core.Params
@@ -1250,7 +1214,6 @@ def test_concrete_types_satisfy_l1_core_protocols_and_reexport_identities(tmp_pa
     assert security.resolve_path is paths.resolve_path
     assert setup.OFFICIAL is config.OFFICIAL
     assert appearance.KEY_HELP is commands.KEY_HELP
-    assert plugin_command.report is plugins.report
     assert launcher.version is version.version
 
 

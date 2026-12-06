@@ -49,7 +49,7 @@ async def test_actual_sdk_repeated_tool_rounds_and_plan_filter(tmp_path, protoco
             "web_fetch",
             "todo_write",
         }
-        assert names == plan_tools | {"task_output", "task_stop"}  # The task tools of background commands.
+        assert names == plan_tools | {"task_output", "task_stop"}
         assert all(body.closed for body in bodies)
     finally:
         await provider.close()
@@ -166,7 +166,6 @@ def tool_frames(protocol, invalid=False, stop=True):
             },
         )
 
-    # Interleave argument fragments from two calls. Names may be fragmented too.
     for piece_index in range(3):
         for index, (id_, name, arguments) in enumerate(requested):
             pieces = [arguments[:7], arguments[7:20], arguments[20:]]

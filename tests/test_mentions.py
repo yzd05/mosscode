@@ -57,7 +57,7 @@ async def test_a_mentioned_file_is_read_like_read_file_and_counts_as_read(tmp_pa
     assert attached.entries == ("src/a.py（第 2–3 行，2 行）",)
     edit = ToolCall("e1", "edit_file", json.dumps({"path": "src/a.py", "old_text": "two", "new_text": "2"}))
     result = await tools.execute(edit)
-    assert not result.is_error, result.output  # No "read it first".
+    assert not result.is_error, result.output
 
 
 async def test_directories_are_listed_and_denied_paths_are_named_only(tmp_path):
@@ -82,7 +82,7 @@ async def test_outside_the_project_needs_no_approval_but_deny_rules_still_hold(t
     tools.permissions.session.append(parse_rule("Read(src/**)", "deny"))
     attached = await attach(f"@{outside} @src/a.py#L1-2 @src", tools)
     assert "外面" not in attached.message.text and "one" not in attached.message.text
-    assert attached.message.text.count("命中显式拒绝规则") == 3  # The directory is not listed either.
+    assert attached.message.text.count("命中显式拒绝规则") == 3
     assert all("未读取" in entry for entry in attached.entries)
 
 
@@ -177,10 +177,10 @@ async def test_the_prompt_completes_mentions_in_place_and_goes_into_directories(
         await pilot.press("tab")
         assert field.value == "看 @src/tui.py 然后" and field.cursor_location == (0, 13)
         await pilot.pause()
-        assert app._hint_choices == []  # A whole file's path leaves nothing to choose; Enter sends.
+        assert app._hint_choices == []
         field.value = "@sr"
         await pilot.pause()
-        await pilot.press("enter")  # The directory: its entries come next.
+        await pilot.press("enter")
         await pilot.pause()
         assert field.value == "@src/" and [hint.label for hint in app._hint_choices] == ["src/a.py", "src/tui.py"]
         field.value = "邮件 a@s"

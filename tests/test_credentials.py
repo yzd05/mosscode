@@ -21,7 +21,7 @@ from mosscode.tools.process import run_process
 from test_cli_product import wizard
 from test_conversation import FakeProvider
 
-KEY = "moss-test-secret-0123456789"  # Not shaped like a real provider key, so secret scanners leave it alone.
+KEY = "moss-test-secret-0123456789"
 
 
 def config_file(tmp_path, provider=None, **extra):
@@ -42,12 +42,12 @@ async def test_child_processes_do_not_inherit_the_variables_holding_keys(tmp_pat
     monkeypatch.setenv("MOSS_TEST_KEY", KEY)
     monkeypatch.setenv("MOSS_TEST_OTHER", "kept")
     script = "import os; print(os.environ.get('MOSS_TEST_KEY', 'absent'), os.environ.get('MOSS_TEST_OTHER'))"
-    assert child_environment(None) is None  # Nothing registered: inherit as before.
+    assert child_environment(None) is None
     protect(load_settings(config_file(tmp_path, {"api_key_env": "MOSS_TEST_KEY"})))
     for env in (None, {"MOSS_TEST_KEY": KEY, "MOSS_TEST_OTHER": "kept", **dict(child_environment(None))}):
         details = await run_process([sys.executable, "-c", script], tmp_path, check=False, env=env)
         assert details["stdout"].split() == ["absent", "kept"]
-    if sys.platform == "win32":  # Windows variable names ignore case.
+    if sys.platform == "win32":
         assert "moss_test_key" not in child_environment({"moss_test_key": KEY})
 
 
@@ -59,8 +59,7 @@ async def test_a_key_in_tool_output_is_hidden_before_the_model_or_the_transcript
     registry = create_default_registry(tmp_path, permission_mode="bypassPermissions", load_permissions=False)
     result = await registry.execute(ToolCall("r", "read_file", json.dumps({"path": "config.yaml"})))
     assert KEY not in result.output and "header-secret-1" not in result.output and PLACEHOLDER in result.output
-    assert "v1-public" in result.output  # Headers that are not credentials stay.
-    # Writing the placeholder back would overwrite the real key.
+    assert "v1-public" in result.output
     written = await registry.execute(
         ToolCall("w", "write_file", json.dumps({"path": "config.yaml", "content": result.output}))
     )
@@ -68,7 +67,7 @@ async def test_a_key_in_tool_output_is_hidden_before_the_model_or_the_transcript
     edit = {"path": "config.yaml", "old_text": "deepseek", "new_text": f"name {PLACEHOLDER}"}
     assert (await registry.execute(ToolCall("e", "edit_file", json.dumps(edit)))).code == "secret_placeholder"
     assert redact("short") == "short" and redact(f"a{KEY}b") == f"a{PLACEHOLDER}b"
-    credentials.remember("abc")  # Too short to hide without hiding ordinary text.
+    credentials.remember("abc")
     assert redact("abc") == "abc"
 
 
@@ -111,7 +110,7 @@ def test_moss_key_saves_and_deletes_without_showing_the_key(memory_keyring, caps
     assert memory_keyring.entries[("mosscode", "deepseek")] == KEY
     out = capsys.readouterr()
     assert KEY not in out.out + out.err and "api_key_keyring: deepseek" in out.out
-    assert key_main(["set", "deepseek"], stdin=io.StringIO("\n")) == 1  # Empty: nothing saved over it.
+    assert key_main(["set", "deepseek"], stdin=io.StringIO("\n")) == 1
     assert memory_keyring.entries[("mosscode", "deepseek")] == KEY
     assert key_main(["delete", "deepseek"]) == 0 and not memory_keyring.entries
     assert key_main(["delete", "deepseek"]) == 1
@@ -136,11 +135,10 @@ class Vault:
 
 
 def test_setup_recommends_the_credential_manager_when_there_is_one(tmp_path):
-    from mosscode.presets import PRESETS
-
-    custom = str(len(PRESETS) + 1)
     vault = Vault()
-    w, out = wizard([custom, "3", "https://api.deepseek.com", "deepseek-chat", "", "", ""], secret=lambda question: KEY)
+    w, out = wizard(
+        ["2", "2", "3", "https://api.deepseek.com", "deepseek-chat", "", "", ""], secret=lambda question: KEY
+    )
     w.vault = vault
     assert setup(tmp_path, w) == "ready"
     provider = load_settings(user_config(tmp_path)).providers[0]
@@ -149,18 +147,14 @@ def test_setup_recommends_the_credential_manager_when_there_is_one(tmp_path):
     shown = "\n".join(map(str, out))
     assert KEY not in shown and "1. 系统凭据管理器（推荐）" in shown and "凭据 系统凭据管理器 deepseek" in shown
     assert KEY not in user_config(tmp_path).read_text(encoding="utf-8")
-    # Left before confirming: nothing saved.
     vault = Vault()
-    w, _ = wizard([custom, "3", "https://api.deepseek.com", "m", "", "", "n"], secret=lambda question: KEY)
+    w, _ = wizard(["2", "2", "3", "https://api.deepseek.com", "m", "", "", "n"], secret=lambda question: KEY)
     w.vault = vault
     assert setup(tmp_path / "other", w) == "cancelled" and vault.saved == {}
 
 
 def test_setup_without_a_credential_manager_says_why_and_offers_the_rest(tmp_path):
-    from mosscode.presets import PRESETS
-
-    custom = str(len(PRESETS) + 1)
-    w, out = wizard([custom, "3", "https://api.deepseek.com", "m", "", "", "", ""])
+    w, out = wizard(["2", "2", "3", "https://api.deepseek.com", "m", "", "", "", ""])
     w.vault = Vault("这台机器没有可用的系统凭据管理器")
     setup(tmp_path, w)
     shown = "\n".join(map(str, out))
@@ -186,3 +180,28 @@ def test_doctor_reports_credential_manager_entries(tmp_path):
     item = next(i for i in items if "Provider" in i.text)
     assert item.level == doctor.OK and "系统凭据管理器 deepseek 已设置" in item.text
     assert KEY not in doctor.report(items)
+
+
+def test_keyring_problem_detects_runtime_broken_backend(monkeypatch):
+    from keyring.backend import KeyringBackend
+    from keyring.errors import KeyringError as RawKeyringError
+
+    from mosscode import credentials
+
+    class BrokenRuntimeBackend(KeyringBackend):
+        priority = 1
+
+        def get_password(self, service, username):
+            raise RawKeyringError("D-Bus session unavailable")
+
+        def set_password(self, service, username, password):
+            raise RawKeyringError("D-Bus session unavailable")
+
+        def delete_password(self, service, username):
+            raise RawKeyringError("D-Bus session unavailable")
+
+    broken = BrokenRuntimeBackend()
+    monkeypatch.setattr(keyring, "get_keyring", lambda: broken)
+    monkeypatch.setattr(keyring, "get_password", broken.get_password)
+    prob = credentials.keyring_problem()
+    assert prob is not None and "D-Bus session unavailable" in prob

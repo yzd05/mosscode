@@ -9,7 +9,6 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
-from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 import yaml
@@ -51,12 +50,10 @@ ALIASES = {
     "WebFetch": "web_fetch",
     "WebSearch": "web_search",
 }
-MCP_RESOURCE_TOOLS = {"list_mcp_resources", "read_mcp_resource"}
-TOOL_NAMES = set(ALIASES.values()) | MCP_RESOURCE_TOOLS
-WEB_TOOLS = {"web_fetch", "web_search"}  # Rules name a domain (web_fetch) or nothing (web_search).
+TOOL_NAMES = set(ALIASES.values())
+WEB_TOOLS = {"web_fetch", "web_search"}
 DOMAIN = "domain:"
-READ_TOOLS = {"read_file", "glob", "grep", "repo_map"}  # May read outside the project after approval.
-# Permission, MCP, hook and plugin files under a project root: the user's to edit, never the model's.
+READ_TOOLS = {"read_file", "glob", "grep", "repo_map"}
 PROTECTED_FILES = (
     ".mosscode/permissions.yaml",
     ".mosscode/permissions.local.yaml",
@@ -66,7 +63,6 @@ PROTECTED_FILES = (
     ".mosscode/hooks.local.yaml",
     ".mosscode/plugins.yaml",
 )
-# git runs hooks, and programs named in its config (core.fsmonitor, core.hooksPath), the next time the user runs git.
 PROTECTED_GIT = (".git/config",)
 PROTECTED_GIT_DIRS = (".git/hooks",)
 EDIT_TOOLS = {"write_file", "edit_file"}
@@ -89,17 +85,15 @@ def is_json_tool(name: str) -> bool:
 
 
 CHOICES = ("once", "session", "permanent", "deny")
-COMMAND_CHOICES = ("once", "session", "prefix", "permanent", "deny")  # prefix: saved as Bash(<prefix>:*).
-EDIT_CHOICES = ("once", "session", "accept_edits", "permanent", "deny")  # accept_edits: switch mode.
-RISKY_CHOICES = ("once", "deny")  # High-risk commands: never remembered.
-# Running outside the sandbox: remembered for this session at most, never saved as a rule.
+COMMAND_CHOICES = ("once", "session", "prefix", "permanent", "deny")
+EDIT_CHOICES = ("once", "session", "accept_edits", "permanent", "deny")
+RISKY_CHOICES = ("once", "deny")
 UNSANDBOXED_CHOICES = ("once", "session", "deny")
-PLAN_CHOICES = ("execute", "accept_edits", "deny")  # deny = keep planning.
-MERGE_CHOICES = ("merge", "deny")  # team_merge, asked whatever the mode or rules.
-ALL_CHOICES = frozenset((*COMMAND_CHOICES, *EDIT_CHOICES, *PLAN_CHOICES, *MERGE_CHOICES))
+PLAN_CHOICES = ("execute", "accept_edits", "deny")
+ALL_CHOICES = frozenset((*COMMAND_CHOICES, *EDIT_CHOICES, *PLAN_CHOICES))
 EXIT_PLAN = "exit_plan_mode"
 PREFIX_SUFFIX = ":*"
-STRICTNESS = ("plan", "default", "acceptEdits", "bypassPermissions")  # Strictest first.
+STRICTNESS = ("plan", "default", "acceptEdits", "bypassPermissions")
 NONINTERACTIVE = "此操作需要用户确认；无界面模式不会自动授权。"
 BACKGROUND_COMMAND_REASON = "后台命令不能请求联网审批；请用户添加允许该域名的规则，或在前台重新运行命令。"
 
@@ -114,7 +108,6 @@ class PermissionConfigError(ValueError):
 
 def normalize_mode(mode: str) -> str:
     if mode in REMOVED_MODES:
-        # Fail loudly rather than silently change how much an old config trusts the model.
         raise PermissionConfigError(f"权限模式 {mode} 已移除，请改用 {REMOVED_MODES[mode]}。")
     if mode not in MODES:
         raise PermissionConfigError("权限模式需为 " + "/".join(MODES) + "。")
@@ -127,16 +120,16 @@ class Operation:
     target: str
     cwd: str | None = None
     preview: str = ""
-    outside: bool = False  # Read target outside the project; absolute posix path.
-    risk: str = ""  # Why a command must be confirmed every time.
-    read_only: bool = False  # Whitelisted inspection command; runs without approval.
-    prefix: str = ""  # Command prefix offered for a permanent Bash(<prefix>:*) rule.
-    server: str = ""  # MCP server name from the configuration (tool names may be hashed).
-    skill: str = ""  # Skill whose own tool this is.
-    notes: bool = False  # memory and load_skill: they touch only their own files, no approval.
-    sandboxed: bool = False  # A command the full sandbox confines: no approval unless a rule or risk asks.
-    unsandboxed: bool = False  # A command asking to leave the sandbox: asked even in bypassPermissions.
-    network: bool = False  # A sandboxed command's connection through the proxy; target is the host.
+    outside: bool = False
+    risk: str = ""
+    read_only: bool = False
+    prefix: str = ""
+    server: str = ""
+    skill: str = ""
+    notes: bool = False
+    sandboxed: bool = False
+    unsandboxed: bool = False
+    network: bool = False
 
 
 @dataclass(frozen=True)
@@ -146,21 +139,21 @@ class ApprovalRequest:
     operation: Operation
     reason: str
     choices: tuple[str, ...] = CHOICES
-    source: str = ""  # The sub-agent asking, e.g. "子 Agent explore · 查找配置加载".
+    source: str = ""
 
 
 @dataclass(frozen=True)
 class Question:
     question: str
     header: str
-    options: tuple[tuple[str, str], ...]  # (label, description)
+    options: tuple[tuple[str, str], ...]
     multi_select: bool = False
 
 
 @dataclass(frozen=True)
 class Answer:
-    choices: tuple[str, ...] = ()  # Labels of the options picked.
-    other: str = ""  # What the user typed instead of, or besides, the options.
+    choices: tuple[str, ...] = ()
+    other: str = ""
 
 
 @dataclass(frozen=True)
@@ -171,11 +164,10 @@ class QuestionRequest:
     call_id: str
     questions: tuple[Question, ...]
     source: str = ""
-    choices: tuple[str, ...] = ()  # Empty: answered with answer(), never respond().
+    choices: tuple[str, ...] = ()
 
 
 def path_matches(target: str, pattern: str) -> bool:
-    # '*' is one segment; '**' spans zero or more. Windows paths are case-insensitive.
     if os.name == "nt":
         target, pattern = target.casefold(), pattern.casefold()
     parts, patterns = target.split("/"), pattern.split("/")
@@ -202,162 +194,6 @@ def normalized(value: str) -> str:
     return value or "."
 
 
-def _collapse_uri_path(path: str, *, has_authority: bool) -> str:
-    norm = path.replace("\\", "/")
-    if not norm:
-        return ""
-    leading_slash = norm.startswith("/")
-    trailing_slash = norm.endswith("/") and len(norm) > 1
-    segments: list[str] = []
-    for seg in norm.split("/"):
-        if seg in ("", "."):
-            continue
-        if seg == "..":
-            if segments:
-                segments.pop()
-            continue
-        segments.append(seg)
-    joined = "/".join(segments)
-    if leading_slash or (has_authority and joined):
-        joined = "/" + joined
-    if trailing_slash and joined and not joined.endswith("/"):
-        joined += "/"
-    return joined
-
-
-def _lowercase_netloc(netloc: str) -> str:
-    if "@" in netloc:
-        userinfo, _, hostport = netloc.rpartition("@")
-        return f"{userinfo}@{hostport.lower()}"
-    return netloc.lower()
-
-
-def _rfc3986_normalize_uri(uri: str) -> str:
-    """Normalize URI scheme/authority case and collapse RFC 3986 dot-segments while preserving file:///."""
-    cleaned = uri.strip()
-    if not cleaned or ":" not in cleaned:
-        return cleaned
-    parts = urlsplit(cleaned)
-    if not parts.scheme:
-        return cleaned
-    scheme = parts.scheme.lower()
-    rest_after_scheme = cleaned[len(parts.scheme) + 1 :]
-    has_double_slash = rest_after_scheme.startswith("//")
-    netloc = _lowercase_netloc(parts.netloc)
-    collapsed_path = _collapse_uri_path(parts.path, has_authority=bool(netloc))
-    if has_double_slash and not netloc and collapsed_path and not collapsed_path.startswith("/"):
-        collapsed_path = "/" + collapsed_path
-    prefix = f"{scheme}://{netloc}" if has_double_slash else f"{scheme}:"
-    rebuilt = f"{prefix}{collapsed_path}"
-    if parts.query:
-        rebuilt += f"?{parts.query}"
-    if parts.fragment:
-        rebuilt += f"#{parts.fragment}"
-    return rebuilt
-
-
-_STANDARD_NETLOC_SCHEMES = frozenset({"http", "https", "ws", "wss", "ftp"})
-
-
-def _scheme_path_collapse_uri(uri: str) -> str:
-    """Collapse dot-segments across the entire post-`scheme://` path for custom MCP URI schemes."""
-    cleaned = uri.strip()
-    if "://" not in cleaned:
-        return cleaned
-    parts = urlsplit(cleaned)
-    scheme = parts.scheme.lower()
-    if not scheme or scheme in _STANDARD_NETLOC_SCHEMES or scheme == "file":
-        return _rfc3986_normalize_uri(cleaned)
-    combined = f"{parts.netloc}{parts.path}".replace("\\", "/")
-    segments: list[str] = []
-    for seg in combined.split("/"):
-        if seg in ("", "."):
-            continue
-        if seg == "..":
-            if segments:
-                segments.pop()
-            continue
-        segments.append(seg)
-    rebuilt = f"{scheme}://{'/'.join(segments)}"
-    if combined.endswith("/") and segments:
-        rebuilt += "/"
-    if parts.query:
-        rebuilt += f"?{parts.query}"
-    if parts.fragment:
-        rebuilt += f"#{parts.fragment}"
-    return rebuilt
-
-
-def _fully_unquote(value: str, max_passes: int = 3) -> str:
-    current = value
-    for _ in range(max_passes):
-        nxt = unquote(current)
-        if nxt == current:
-            break
-        current = nxt
-    return current
-
-
-def _try_anyurl(uri: str) -> str:
-    try:
-        from pydantic import AnyUrl
-
-        return str(AnyUrl(uri))
-    except Exception:
-        return ""
-
-
-def normalize_mcp_uri(uri: str) -> str:
-    """Canonicalize an MCP resource URI (whitespace, scheme/authority case, and dot-segments)."""
-    cleaned = uri.strip()
-    if not cleaned or cleaned == "*" or "{" in cleaned:
-        return cleaned
-    any_str = _try_anyurl(cleaned)
-    return _rfc3986_normalize_uri(any_str or cleaned)
-
-
-def mcp_uri_candidates(uri: str) -> tuple[str, ...]:
-    """All canonical and percent-decoded forms of `uri` so per-URI deny rules cannot be bypassed."""
-    raw = uri
-    stripped = raw.strip()
-    seen: list[str] = []
-
-    def _add(val: str) -> None:
-        if val and val not in seen:
-            seen.append(val)
-
-    def _add_variants(val: str) -> None:
-        if not val:
-            return
-        _add(val)
-        rfc = _rfc3986_normalize_uri(val)
-        _add(rfc)
-        flat = _scheme_path_collapse_uri(val)
-        _add(flat)
-        _add(_rfc3986_normalize_uri(flat))
-        _add(_scheme_path_collapse_uri(rfc))
-
-    _add(stripped)
-    _add(raw)
-    if not stripped or stripped == "*":
-        return tuple(seen)
-
-    _add_variants(stripped)
-    unquoted = _fully_unquote(stripped)
-    _add_variants(unquoted)
-
-    any_str = _try_anyurl(stripped)
-    if any_str:
-        _add_variants(any_str)
-        _add_variants(_fully_unquote(any_str))
-
-    for candidate in tuple(seen):
-        if candidate.lower().startswith("file:"):
-            _add(candidate.casefold())
-
-    return tuple(seen)
-
-
 @dataclass(frozen=True)
 class Rule:
     tool: str
@@ -365,36 +201,13 @@ class Rule:
     action: Literal["allow", "deny"]
     exact: bool = False
     cwd: str | None = None
-    server: str | None = None  # mcp__server / mcp__server__*: every tool of that server.
+    server: str | None = None
 
     def matches(self, operation: Operation) -> bool:
         if self.server is not None:
             return bool(operation.server) and operation.server.strip() == self.server
         if self.tool != operation.tool or (self.cwd is not None and self.cwd != operation.cwd):
             return False
-        if operation.tool in MCP_RESOURCE_TOOLS:
-            if ":" in operation.target:
-                srv, _, raw_uri = operation.target.partition(":")
-                srv = srv.strip()
-                if self.action == "deny":
-                    candidates = tuple(f"{srv}:{u}" for u in mcp_uri_candidates(raw_uri))
-                    if self.exact:
-                        return self.pattern in candidates
-                    return any(fnmatch.fnmatchcase(c, self.pattern) for c in candidates)
-                unquoted_raw = _fully_unquote(raw_uri.strip()).replace("\\", "/")
-                canon_uri = normalize_mcp_uri(_scheme_path_collapse_uri(unquoted_raw))
-                canon = f"{srv}:{canon_uri}"
-                return (self.pattern == canon) if self.exact else fnmatch.fnmatchcase(canon, self.pattern)
-            srv_only = operation.target.strip()
-            if self.exact:
-                return self.pattern == srv_only
-            if fnmatch.fnmatchcase(srv_only, self.pattern):
-                return True
-            return (
-                operation.tool == "read_mcp_resource"
-                and bool(srv_only)
-                and fnmatch.fnmatchcase(srv_only + ":", self.pattern)
-            )
         if self.exact:
             if operation.tool != "execute_command" and not is_json_tool(operation.tool) and os.name == "nt":
                 return self.pattern.casefold() == operation.target.casefold()
@@ -409,7 +222,6 @@ class Rule:
             if self.pattern.endswith(PREFIX_SUFFIX):
                 prefix = self.pattern[: -len(PREFIX_SUFFIX)]
                 if self.action == "deny":
-                    # Any segment of a compound command may be the denied one.
                     return any(starts_with(segment, prefix) for segment in command_segments(operation.target))
                 return simple_command(operation.target) and starts_with(operation.target, prefix)
             if (
@@ -419,7 +231,6 @@ class Rule:
             ):
                 return False
             return fnmatch.fnmatchcase(operation.target, self.pattern)
-        # Relative patterns cover the project only; absolute ones cover outside reads.
         if Path(self.pattern).is_absolute() != operation.outside:
             return False
         return path_matches(operation.target, self.pattern)
@@ -437,22 +248,16 @@ def parse_rule(value, action: str) -> Rule:
     if isinstance(text, str) and text.startswith("mcp__") and "(" not in text and not exact and cwd is None:
         return mcp_rule(text, action)
     if isinstance(text, str) and is_skill_tool(text) and not exact and cwd is None:
-        return Rule(text, "*", action)  # A skill tool with any arguments.
-    if isinstance(text, str) and ALIASES.get(text, text) in MCP_RESOURCE_TOOLS and not exact and cwd is None:
-        return Rule(ALIASES.get(text, text), "*", action)
+        return Rule(text, "*", action)
     if isinstance(text, str) and ALIASES.get(text, text) in WEB_TOOLS and not exact and cwd is None:
         tool = ALIASES.get(text, text)
-        return Rule(tool, DOMAIN + "*" if tool == "web_fetch" else "*", action)  # Every domain / every search.
+        return Rule(tool, DOMAIN + "*" if tool == "web_fetch" else "*", action)
     match = re.fullmatch(r"([A-Za-z_][A-Za-z_0-9-]*)\((.*)\)", text, re.DOTALL) if isinstance(text, str) else None
     if not match or not match[2] or "\0" in match[2]:
         raise PermissionConfigError("规则格式需为 Tool(pattern)，模式不能为空。")
     tool = ALIASES.get(match[1], match[1])
     if tool not in TOOL_NAMES and not is_json_tool(tool):
         raise PermissionConfigError(f"未知权限工具名：{match[1]}。")
-    if tool in MCP_RESOURCE_TOOLS:
-        if cwd is not None:
-            raise PermissionConfigError("cwd 仅用于命令规则，且必须为项目相对路径。")
-        return Rule(tool, match[2], action, exact)
     if tool in WEB_TOOLS:
         if tool == "web_search":
             raise PermissionConfigError("WebSearch 规则不带参数，写作 WebSearch。")
@@ -522,7 +327,6 @@ def read_policy(path: Path):
             rules.extend(parse_rule(entry, action) for entry in entries)
         return raw, tuple(rules)
     except (OSError, UnicodeError, yaml.YAMLError, PermissionConfigError, TypeError) as exc:
-        # Do not include YAML source snippets, which may contain sensitive data.
         detail = str(exc) if isinstance(exc, PermissionConfigError) else "无法读取有效 UTF-8 YAML。"
         raise PermissionConfigError(f"权限配置 {path}：{detail}") from None
 
@@ -537,7 +341,7 @@ class PermissionPolicy:
         self.user_path = user_path or Path.home() / ".mosscode" / "permissions.yaml"
         self.project_file = self.root / ".mosscode" / "permissions.yaml"
         self.local_file = self.root / ".mosscode" / "permissions.local.yaml"
-        self.layers: list[tuple[Rule, ...]] = []  # User, project, local; evaluated in reverse.
+        self.layers: list[tuple[Rule, ...]] = []
         configured = "default"
         for path in (self.user_path, self.project_file, self.local_file):
             raw, rules = read_policy(path) if load else ({}, ())
@@ -548,11 +352,11 @@ class PermissionPolicy:
         if mode is not None:
             self.set_mode(mode)
         self.session: list[Rule] = []
-        self.unsandboxed: list[Rule] = []  # Commands allowed outside the sandbox for this session.
+        self.unsandboxed: list[Rule] = []
         self.interactive = False
         self.session_dir: Path | None = None
-        self.memory_dirs: tuple[Path, ...] = ()  # Note directories: read_file and glob need no approval.
-        self.skill_dirs: tuple[Path, ...] = ()  # Directories of skills in use: treated the same.
+        self.memory_dirs: tuple[Path, ...] = ()
+        self.skill_dirs: tuple[Path, ...] = ()
         self.requests: asyncio.Queue[ApprovalRequest] = asyncio.Queue()
         self.pending: dict[str, asyncio.Future] = {}
         self._choices: dict[str, tuple[str, ...]] = {}
@@ -605,7 +409,6 @@ class PermissionPolicy:
                 detail = args.get("name") or args.get("query") or "*"
                 target = f"{scope or 'all'}:{detail}"
                 return Operation(tool.name, target, preview=f"{action} 笔记", notes=True)
-            # In read-only plan mode, writing global user-scope notes affects every future project, so ask first.
             user_in_plan = False
             if not typed and self.mode == "plan" and scope == "user":
                 if action == "delete" and args.get("name"):
@@ -624,7 +427,6 @@ class PermissionPolicy:
                         )
                         user_in_plan = True
                     except MemoryFailure:
-                        # Let Memory.execute return structured validation errors without prompting first.
                         user_in_plan = False
             preview = f"{action} 用户级笔记（跨所有项目生效）" if user_in_plan else f"{action} 笔记"
             return Operation(
@@ -633,13 +435,8 @@ class PermissionPolicy:
         if getattr(tool, "permission_kind", None) == "load_skill":
             return Operation(tool.name, args["name"], preview="加载 Skill 规程", notes=True)
         if getattr(tool, "permission_kind", None) == "agent":
-            # Starting or managing a sub-agent needs no approval; its own calls are checked one by one.
             target = args.get("agent_type") or args.get("task_id") or "fork"
             return Operation(tool.name, target, preview="子 Agent", notes=True)
-        if getattr(tool, "permission_kind", None) == "team":
-            # Team bookkeeping (messages, shared tasks, members) needs no approval; members' calls are checked.
-            target = args.get("name") or args.get("to") or args.get("id") or args.get("subject") or ""
-            return Operation(tool.name, str(target), preview="团队", notes=True)
         if getattr(tool, "permission_kind", None) == "skill":
             target = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
             preview = (
@@ -657,21 +454,8 @@ class PermissionPolicy:
                 preview="外部 MCP 调用；本地路径限制不约束 Server 的实际访问。",
                 server=getattr(tool, "server_name", ""),
             )
-        if getattr(tool, "permission_kind", None) == "mcp_resource":
-            server = str(args.get("server") or "").strip()
-            raw_uri = str(args.get("uri") or "").strip()
-            shown_uri = normalize_mcp_uri(raw_uri) if raw_uri else ""
-            target = f"{server}:{raw_uri}" if raw_uri else server
-            return Operation(
-                tool.name,
-                target,
-                preview=f"读取 MCP Server {server} 的资源 {safe_display(shown_uri, 300)}"
-                if raw_uri
-                else "列出 MCP 资源",
-                server=server,
-            )
         if tool.name == "web_fetch":
-            url, host = web_target(args["url"])  # Local addresses are refused here, before any approval.
+            url, host = web_target(args["url"])
             preview = "读取网页：" + safe_display(url, 500) + "\n网页内容是来自网络的不可信数据。"
             return Operation(tool.name, host, preview=preview)
         if tool.name == "web_search":
@@ -710,12 +494,10 @@ class PermissionPolicy:
         target = resolved.as_posix() if outside else resolved.relative_to(self.root).as_posix()
         if not tool.read_only:
             actual = project_path(self.root, target)
-            # A worktree view guards the copies in its worktree as well as the project's own files.
             roots = dict.fromkeys((self.root, self.project_file.parent.parent))
             protected = (
                 self.user_path,
                 Path.home() / ".mosscode/mcp.yaml",
-                # Hooks run arbitrary commands without approval.
                 Path.home() / ".mosscode/hooks.yaml",
                 *(root / name for root in roots for name in PROTECTED_FILES),
             )
@@ -734,7 +516,6 @@ class PermissionPolicy:
         if tool.name == "write_file":
             preview = f"写入 {len(args['content'])} 个字符，内容预览：\n" + safe_display(args["content"])
         elif tool.name == "edit_file":
-            # Batch edits leave the top-level texts empty; show every pair so nothing is approved unseen.
             pairs = [(item["old_text"], item["new_text"]) for item in args.get("edits") or ()] or [
                 (args["old_text"], args["new_text"])
             ]
@@ -790,9 +571,7 @@ class PermissionPolicy:
                 )
             return False, True
         if not sandbox.active:
-            # Fail closed: running without the sandbox the user asked for is their call, not ours.
             raise SecurityError("sandbox_unavailable", sandbox.status().reason + UNAVAILABLE_HINT)
-        # Partial confines writes only: reads and connections stay the user's to approve.
         return sandbox.full, False
 
     def decide(self, operation: Operation, *, read_only: bool) -> Decision:
@@ -809,7 +588,6 @@ class PermissionPolicy:
         if operation.risk:
             return Decision("ask", reason=f"高风险命令（{operation.risk}）需要每次确认。")
         if operation.unsandboxed:
-            # Allow rules and the mode were granted for confined commands; leaving the sandbox is asked anew.
             if any(rule.matches(operation) for rule in self.unsandboxed):
                 return Decision("allow")
             return Decision("ask", reason="模型申请在沙箱外运行这条命令。")
@@ -822,14 +600,14 @@ class PermissionPolicy:
             and operation.tool in {"read_file", "glob"}
             and any(inside(folder, Path(operation.target)) for folder in (*self.memory_dirs, *self.skill_dirs))
         ):
-            return Decision("allow")  # Memory notes and skill files, plan mode included.
+            return Decision("allow")
         if (
             operation.outside
             and operation.tool == "read_file"
             and self.session_dir is not None
             and inside(self.session_dir, Path(operation.target))
         ):
-            return Decision("allow")  # Stored tool results and compaction records of this run.
+            return Decision("allow")
         if operation.outside:
             if self.mode == "bypassPermissions":
                 return Decision("allow")
@@ -847,7 +625,6 @@ class PermissionPolicy:
         ; it returns a deny Decision or None. notify(request) is awaited before an approval is shown."""
         if tool.name == EXIT_PLAN:
             return await self._approve_plan(call_id, params, gate, notify)
-        # Hard checks always run, including for bypassPermissions and exact grants.
         try:
             operation = self.operation(tool, params)
         except SecurityError as exc:
@@ -856,7 +633,6 @@ class PermissionPolicy:
         if decision.action == "deny":
             return decision
         if gate is not None:
-            # Hooks only tighten: a hook never turns "ask" into "allow".
             rejected = await gate(operation)
             if rejected is not None:
                 return rejected
@@ -865,7 +641,6 @@ class PermissionPolicy:
         if not self.interactive:
             return Decision("deny", "approval_required", self.noninteractive_reason)
         async with self._approval_lock:
-            # A preceding approval may have added a session/local rule.
             try:
                 operation = self.operation(tool, params)
             except SecurityError as exc:
@@ -881,7 +656,7 @@ class PermissionPolicy:
                 if notify is not None:
                     await notify(request)
                 choice = await self._ask(request)
-                if choice == "deny" and not self.interactive:  # Moved to the background meanwhile.
+                if choice == "deny" and not self.interactive:
                     return Decision("deny", "approval_required", self.noninteractive_reason)
                 if choice == "deny":
                     if operation.unsandboxed:
@@ -897,15 +672,10 @@ class PermissionPolicy:
                 if latest.action == "deny":
                     return latest
                 rule = Rule(operation.tool, operation.target, "allow", True, operation.cwd)
-                if operation.tool in MCP_RESOURCE_TOOLS:
-                    pattern = (
-                        f"{operation.server}:*" if operation.tool == "read_mcp_resource" and operation.server else "*"
-                    )
-                    rule = Rule(operation.tool, pattern, "allow")
-                elif operation.server or operation.skill:
-                    rule = Rule(operation.tool, "*", "allow")  # MCP and skill grants cover the tool, any arguments.
+                if operation.server or operation.skill:
+                    rule = Rule(operation.tool, "*", "allow")
                 if operation.tool == "web_fetch":
-                    rule = Rule(operation.tool, DOMAIN + operation.target, "allow")  # The domain, any page.
+                    rule = Rule(operation.tool, DOMAIN + operation.target, "allow")
                 if operation.tool == "web_search":
                     rule = Rule(operation.tool, "*", "allow")
                 if choice == "prefix":
@@ -930,7 +700,6 @@ class PermissionPolicy:
                 latest = self.decide(current, read_only=tool.read_only)
                 if latest.action == "deny":
                     return latest
-                # The target might have changed while the user was deciding.
                 try:
                     current = self.operation(tool, params)
                 except SecurityError as exc:
@@ -959,7 +728,7 @@ class PermissionPolicy:
         try:
             return safe_display(await asyncio.to_thread(preview, params), 8000)
         except Exception:
-            return None  # e.g. no match yet; the plain old/new preview still applies.
+            return None
 
     async def _ask(self, request: ApprovalRequest) -> str:
         future = asyncio.get_running_loop().create_future()
@@ -990,7 +759,7 @@ class PermissionPolicy:
         if self.mode != "plan":
             return Decision("deny", "not_in_plan", "当前不在计划模式，无需提交计划；直接按用户请求执行。")
         if gate is not None:
-            rejected = await gate(None)  # pre_tool_use before the plan approval.
+            rejected = await gate(None)
             if rejected is not None:
                 return rejected
         if not self.interactive:
@@ -1032,7 +801,7 @@ class PermissionPolicy:
         if not self.interactive:
             return Decision("deny", "approval_required", self.noninteractive_reason)
         async with self._approval_lock:
-            decision = self.decide(operation, read_only=False)  # A rule may have been added meanwhile.
+            decision = self.decide(operation, read_only=False)
             if decision.action != "ask":
                 return decision
             request = ApprovalRequest(uuid4().hex, call_id, operation, "沙箱中的命令要连接一个新的域名。", CHOICES)
@@ -1077,7 +846,6 @@ class PermissionPolicy:
                 answers = await self._ask(request)
             finally:
                 self._settle(request)
-        # A sub-agent sent to the background refuses what it was waiting for with "deny".
         return answers if isinstance(answers, tuple) else None
 
     def answer(self, request_id: str, answers: tuple[Answer | None, ...]) -> bool:
@@ -1102,7 +870,6 @@ class PermissionPolicy:
         return True
 
     def _persist(self, rule: Rule) -> None:
-        # Validate the current disk file again instead of overwriting external edits.
         path = project_path(self.root, self.local_file)
         raw, existing = read_policy(path)
         if rule.exact:
@@ -1110,15 +877,13 @@ class PermissionPolicy:
             if rule.cwd is not None:
                 entry["cwd"] = rule.cwd
         elif is_json_tool(rule.tool):
-            entry = rule.tool  # Whole-tool MCP or skill grant, Claude Code style.
-        elif rule.tool in MCP_RESOURCE_TOOLS:
-            entry = rule.tool if rule.pattern == "*" else f"{rule.tool}({rule.pattern})"
+            entry = rule.tool
         elif rule.tool == "web_fetch":
             entry = f"WebFetch({rule.pattern})"
         elif rule.tool == "web_search":
             entry = "WebSearch"
         else:
-            entry = f"Bash({rule.pattern})"  # Prefix grant: readable and editable by hand.
+            entry = f"Bash({rule.pattern})"
         raw.setdefault("allow", []).append(entry)
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary = tempfile.mkstemp(prefix=".permissions-", dir=path.parent)
@@ -1162,7 +927,7 @@ class PolicyView(PermissionPolicy):
         self, parent: PermissionPolicy, mode: str, *, interactive: bool, label: str = "", root: Path | None = None
     ):
         object.__setattr__(self, "parent", parent)
-        if root is not None:  # A sub-agent in a worktree; rule files stay the project's.
+        if root is not None:
             object.__setattr__(self, "root", root.resolve())
         self._mode = normalize_mode(mode)
         self.resume_mode = "default" if self._mode == "plan" else self._mode

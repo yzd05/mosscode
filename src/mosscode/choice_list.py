@@ -19,7 +19,6 @@ class KeyboardOptions(OptionList):
     as by its color, so the selection does not rest on color alone."""
 
     async def _on_click(self, event: events.Click) -> None:
-        # Mouse clicks may focus the list but cannot execute an action.
         event.prevent_default()
         event.stop()
 
@@ -31,13 +30,12 @@ class KeyboardOptions(OptionList):
         try:
             index, offset = self._lines[self.scroll_offset.y + y]
         except IndexError:
-            return strip  # Below the last option: already a blank line of the full width.
+            return strip
         chosen = index == self.highlighted and not self.options[index].disabled
         classes = ("option-list--option", "option-list--option-highlighted") if chosen else ("option-list--option",)
         style = self.get_visual_style(*classes).rich_style
         segments = list(strip)
         if chosen:
-            # Supporting text of the highlighted row takes the highlight too, so the row reads as one.
             accent = Style(color=style.color)
             segments = [
                 Segment(text, part + accent, control)

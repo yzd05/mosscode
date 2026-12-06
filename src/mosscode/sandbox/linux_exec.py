@@ -17,7 +17,6 @@ import subprocess
 import sys
 import threading
 
-# bwrap.py prepends `SOURCE = <this text>` when it runs it with -c; the bridge hands it to the exec step.
 if "SOURCE" not in globals():
     with open(__file__, encoding="utf-8") as own:
         SOURCE = own.read()
@@ -27,13 +26,12 @@ PR_SET_SECCOMP = 22
 SECCOMP_MODE_FILTER = 2
 RET_ALLOW = 0x7FFF0000
 RET_EPERM = 0x00050000 | 1
-# (audit arch, socket syscall number) per machine.
 ARCHES = {
     "x86_64": (0xC000003E, 41),
     "aarch64": (0xC00000B7, 198),
 }
 X32_BIT = 0x40000000
-IO_URING_SETUP = 425  # The same number on both.
+IO_URING_SETUP = 425
 
 
 def _op(code, k, jt=0, jf=0):
@@ -45,19 +43,18 @@ def seccomp_program(machine: str) -> bytes:
     arch, number = ARCHES[machine]
     load, jeq, jge, ret = 0x20, 0x15, 0x35, 0x06
     ops = [
-        _op(load, 4),  # seccomp_data.arch
+        _op(load, 4),
         _op(jeq, arch, 1, 0),
         _op(ret, RET_EPERM),
-        _op(load, 0),  # seccomp_data.nr
+        _op(load, 0),
     ]
     if machine == "x86_64":
         ops += [_op(jge, X32_BIT, 0, 1), _op(ret, RET_EPERM)]
     ops += [
-        # io_uring can open sockets without the socket system call.
         _op(jeq, IO_URING_SETUP, 0, 1),
         _op(ret, RET_EPERM),
         _op(jeq, number, 0, 3),
-        _op(load, 16),  # args[0], low 32 bits
+        _op(load, 16),
         _op(jeq, socket.AF_UNIX, 0, 1),
         _op(ret, RET_EPERM),
         _op(ret, RET_ALLOW),
@@ -84,7 +81,6 @@ def run(argv):
     try:
         install_seccomp()
     except (OSError, KeyError, AttributeError) as exc:
-        # Fail closed: the command does not run without the filter.
         sys.stderr.write(f"MossCode 沙箱：无法安装 seccomp 过滤（{exc}），命令未运行。\n")
         sys.exit(125)
     try:
@@ -128,7 +124,6 @@ def bridge(path, port, argv):
     listener.bind(("127.0.0.1", port))
     listener.listen(64)
     threading.Thread(target=_serve, args=(listener, path), daemon=True).start()
-    # Run the same way bwrap.py runs this file: with SOURCE defined, since -c code has no __file__.
     launcher = f"SOURCE = {SOURCE!r}\n{SOURCE}"
     child = subprocess.Popen([sys.executable, "-I", "-S", "-c", launcher, "exec", "--", *argv])
     while True:

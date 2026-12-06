@@ -441,7 +441,6 @@ async def test_an_image_read_by_a_tool_reaches_the_next_request_and_follows_the_
     (result,) = provider.requests[1][0][-1].tool_results
     assert [(i.width, i.height, i.alt) for i in result.images] == [(30, 20, "shot.png")]
     assert result.output.startswith("shot.png · 图片 · 30×20 · ")
-    # A text-only model: the same read is refused instead of sending an image it cannot take.
     text_only = SequenceProvider(response(calls=[call("read_file", "r2", path="shot.png")]), response("好"))
     text_only.config = SimpleNamespace(accepts_images=False)
     await conv.set_provider(text_only)

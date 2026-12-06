@@ -33,7 +33,7 @@ from .redaction import (
     remember as remember,
 )
 
-SERVICE = "mosscode"  # The service name every entry is saved under.
+SERVICE = "mosscode"
 
 _names: set[str] = set()
 
@@ -43,7 +43,7 @@ class KeyringError(Exception):
 
 
 def _fold(name: str) -> str:
-    return name.upper() if os.name == "nt" else name  # Windows variable names ignore case.
+    return name.upper() if os.name == "nt" else name
 
 
 def hide_variable(name: str | None) -> None:
@@ -68,7 +68,7 @@ def protect_providers(providers: Iterable[Any], *, include_keyring: bool = True)
             try:
                 remember(keyring_get(config.api_key_keyring))
             except KeyringError:
-                pass  # Reported when the key is needed.
+                pass
         for header, value in getattr(config, "headers", {}).items():
             if SECRET_HEADER.search(header):
                 remember(value)
@@ -76,7 +76,7 @@ def protect_providers(providers: Iterable[Any], *, include_keyring: bool = True)
 
 def protect(settings) -> None:
     """Register the keys a configuration names; keys in the credential manager are read now so all are known."""
-    from .command_env import configure  # It imports this module.
+    from .command_env import configure
 
     configure(settings.command_env_keep, settings.command_env_drop)
     protect_providers((*settings.providers, *((settings.web_search,) if settings.web_search else ())))
@@ -144,7 +144,19 @@ def keyring_problem() -> str | None:
     keyring, _, _ = _backend()
     from keyring.backends.fail import Keyring as Fail
 
-    return NO_BACKEND if isinstance(keyring.get_keyring(), Fail) else None
+    kr = keyring.get_keyring()
+    if isinstance(kr, Fail):
+        return NO_BACKEND
+    if "wsl_dpapi" in type(kr).__module__:
+        try:
+            import cryptography  # noqa: F401
+        except Exception as exc:
+            return f"系统凭据管理器缺少加密依赖：{exc}"
+    try:
+        _call("get_password", "__mosscode_probe__")
+    except KeyringError as exc:
+        return str(exc)
+    return None
 
 
 def keyring_label() -> str:
@@ -164,7 +176,6 @@ def keyring_label() -> str:
 def plaintext_notice(settings, root) -> str | None:
     """A key written in plain text in a configuration inside the project, where the model's tools can read it."""
     source = settings.source
-    # A following provider's key stays in the followed tool's file; this one does not hold it.
     plain = [config.name for config in settings.providers if config.api_key and not config.follow] + (
         ["web_search"] if settings.web_search and settings.web_search.api_key else []
     )

@@ -50,7 +50,7 @@ async def main():
         )
         settings = load_settings(config, home=root / "home")
         assert load_catalog(root / "home").models, "The bundled model catalog is missing"
-        skills = SkillCatalog.load(root, root / "home", plugins=())
+        skills = SkillCatalog.load(root, root / "home")
         assert {"test", "review", "commit"} <= set(skills.skills)
         assert skills.skills["test"].tools, "The test skill's script tool is missing"
         sample = root / "sample.txt"

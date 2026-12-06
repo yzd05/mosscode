@@ -51,7 +51,6 @@ class TavilyBackend:
             raise SearchError("search_failed", "搜索服务响应超时。") from None
         except httpx.HTTPError:
             raise SearchError("search_failed", "无法连接搜索服务。") from None
-        # Only the status goes into messages: a body could echo the request, key included.
         if response.status_code in (401, 403):
             raise SearchError("search_auth", f"搜索服务拒绝了凭据（HTTP {response.status_code}），请检查 API 密钥。")
         if response.status_code == 429:

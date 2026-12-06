@@ -29,7 +29,7 @@ def test_a_leading_bang_is_a_command_and_two_keep_it_out_of_the_context():
     assert (parsed.kind, parsed.text, parsed.word) == ("shell", "git status", "!")
     assert parse_input("  !! ls -la ", BUILTIN).word == "!!" and parse_input("!!ls", BUILTIN).text == "ls"
     assert parse_input("!", BUILTIN).text == "" and parse_input("a !b", BUILTIN).kind == "message"
-    assert _headless_input("!ls")[0] == "!ls"  # -p speaks to the model only.
+    assert _headless_input("!ls")[0] == "!ls"
 
 
 async def test_the_output_joins_the_history_without_a_reply_and_reaches_the_next_request(tmp_path):
@@ -37,7 +37,7 @@ async def test_the_output_joins_the_history_without_a_reply_and_reaches_the_next
     conv, _ = conversation(tmp_path, provider)
     run = await conv.run_command("echo 你好")
     assert run.exit_code == 0 and run.output == "你好" and run.shell
-    assert provider.requests == []  # Running a command starts no reply.
+    assert provider.requests == []
     assert [m.synthetic for m in conv.history] == [SHELL]
     assert conv.history[0].id is None and ran(conv.history[0]) == "echo 你好"
     await drain(conv.reply("刚才输出了什么"))
@@ -77,7 +77,7 @@ async def test_no_approval_even_in_plan_mode_but_the_blacklist_and_deny_rules_ho
     conv.registry.permissions.session.append(parse_rule("Bash(echo *)", "deny"))
     denied = await conv.run_command("echo y > denied.txt")
     assert denied.exit_code is None and "显式拒绝" in denied.problem and not (root / "denied.txt").exists()
-    assert conv.history[0].synthetic == SHELL and len(conv.history) == 1  # Refused commands are not kept.
+    assert conv.history[0].synthetic == SHELL and len(conv.history) == 1
     await conv.close()
 
 
@@ -94,7 +94,7 @@ async def test_the_prompt_runs_commands_and_esc_stops_one(tmp_path):
         prefix = app.query_one("#input-prefix", Static)
         field.value = "!cat @a"
         await pilot.pause()
-        assert str(prefix.render()) == "!" and app._hint_choices == []  # No @ completion in a command.
+        assert str(prefix.render()) == "!" and app._hint_choices == []
         field.value = "!echo 屏幕"
         await pilot.pause()
         await pilot.press("enter")
@@ -123,7 +123,7 @@ async def test_the_prompt_runs_commands_and_esc_stops_one(tmp_path):
         await pilot.pause()
         field.value = "!echo 运行中"
         await pilot.press("enter")
-        await pilot.pause(0.5)  # The running timer leaves the hint up.
+        await pilot.pause(0.5)
         assert field.value == "!echo 运行中" and "运行中不能执行" in str(app.query_one("#status", Static).render())
         task = app._reply_task
         await pilot.press("escape")

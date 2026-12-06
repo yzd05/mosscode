@@ -13,23 +13,19 @@ from typing import Literal
 import yaml
 
 from ..paths import mosscode_home
-from ..plugins import Plugin, PluginRef, checked, resolve
 
-# Agent Skills specification: no leading, trailing or doubled "-" (a "--" would also turn into the "__"
-# that separates the parts of a skill tool name).
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]*")
 NAME_LIMIT = 64
 TOOL_SHORT_LIMIT = 32
-TOOL_NAME_LIMIT = 64  # Provider tool-name limit.
+TOOL_NAME_LIMIT = 64
 FILE_LIMIT = 64 * 1024
 DEFAULT_TIMEOUT, MAX_TIMEOUT = 120.0, 600.0
-DESCRIPTION_LIMIT = 250  # Shown to the model in the catalog; the rest is cut.
+DESCRIPTION_LIMIT = 250
 SPEC_DESCRIPTION_LIMIT = 1024
 SPEC_COMPATIBILITY_LIMIT = 500
 CATALOG_LIMIT = 8000
 LOAD_SKILL = "load_skill"
-# Names known before MCP connects. load_skill is a system tool and always allowed.
 BUILTIN_TOOLS = frozenset(
     {
         "read_file",
@@ -56,7 +52,6 @@ CLAUDE_TOOLS = {
     "WebFetch": "web_fetch",
     "WebSearch": "web_search",
 }
-# Fields read below, plus those of the Agent Skills specification; anything else is ignored with a warning.
 KNOWN_FIELDS = frozenset(
     {
         "name",
@@ -78,9 +73,8 @@ KNOWN_FIELDS = frozenset(
         "metadata",
     }
 )
-Source = Literal["builtin", "plugin", "user", "project"]
-SOURCE_LABELS = {"builtin": "内置", "plugin": "插件", "user": "用户", "project": "项目"}
-COMMAND_FIELDS = {"description", "argument-hint", "argument_hint", "allowed-tools", "allowed_tools", "model"}
+Source = Literal["builtin", "user", "project"]
+SOURCE_LABELS = {"builtin": "内置", "user": "用户", "project": "项目"}
 
 
 class SkillError(ValueError):
@@ -89,11 +83,11 @@ class SkillError(ValueError):
 
 @dataclass(frozen=True)
 class SkillToolDef:
-    name: str  # Short name, unique within the skill.
-    full_name: str  # skill__<skill>__<name>
+    name: str
+    full_name: str
     description: str
     input_schema: dict
-    command: tuple[str, ...]  # argv before ${SKILL_DIR} / ${PYTHON} substitution
+    command: tuple[str, ...]
     timeout: float = DEFAULT_TIMEOUT
 
 
@@ -102,21 +96,20 @@ class SkillDef:
     name: str
     description: str
     body: str
-    path: Path  # SKILL.md
+    path: Path
     source: Source
     mode: Literal["inline", "fork"] = "inline"
     fork_context: Literal["none", "recent", "full"] = "none"
-    allowed_tools: tuple[str, ...] = ()  # Claude Code names mapped; own tools expanded to full names.
+    allowed_tools: tuple[str, ...] = ()
     model: str | None = None
     argument_hint: str = ""
     model_invocable: bool = True
     user_invocable: bool = True
     tools: tuple[SkillToolDef, ...] = ()
-    overrides: tuple[Path, ...] = ()  # Same-named SKILL.md files this one replaced.
+    overrides: tuple[Path, ...] = ()
     license: str = ""
     compatibility: str = ""
-    warnings: tuple[str, ...] = ()  # Departures from the Agent Skills specification that do not stop loading.
-    plugin: PluginRef | None = None
+    warnings: tuple[str, ...] = ()
 
     @property
     def directory(self) -> Path:
@@ -140,16 +133,12 @@ def expand_arguments(body: str, arguments: str) -> str:
 
 
 def source_label(item) -> str:
-    """The source of a skill or sub-agent definition as shown; a plugin's carries the plugin's name."""
-    label = SOURCE_LABELS[item.source]
-    return f"{label} {item.plugin.name}" if item.plugin is not None else label
+    """The source of a skill or sub-agent definition as shown."""
+    return SOURCE_LABELS[item.source]
 
 
 def tool_full_name(skill: str, tool: str) -> str:
     return f"skill__{skill.replace('-', '_')}__{tool}"
-
-
-# Parsing ----------------------------------------------------------------------------------
 
 
 def _read(path: Path) -> str:
@@ -246,7 +235,7 @@ def _allowed(meta, path) -> list[str]:
         raise SkillError(f"{path}：{key} 必须是工具名列表或用逗号分隔的字符串。")
     names = []
     for item in raw:
-        name = item.split("(", 1)[0].strip()  # Bash(git:*) -> Bash: the argument part is ignored.
+        name = item.split("(", 1)[0].strip()
         names.append(CLAUDE_TOOLS.get(name, name))
     return list(dict.fromkeys(names))
 
@@ -269,7 +258,7 @@ def _tool(item, index: int, skill: str, path: Path) -> SkillToolDef:
         from ..mcp_client import check_schema
 
         check_schema(schema)
-    except Exception as exc:  # ValueError or jsonschema.SchemaError
+    except Exception as exc:
         raise SkillError(
             f"{where}（{name}）：input_schema 不合法（{getattr(exc, 'message', None) or exc}）。"
         ) from None
@@ -331,16 +320,8 @@ def _optional_text(meta: dict, key: str, limit: int | None = None) -> str:
     return " ".join(value.split())
 
 
-def parse_skill(
-    directory: Path,
-    source: Source,
-    *,
-    plugin: PluginRef | None = None,
-    project: Path | None = None,
-    any_directory: bool = False,
-) -> SkillDef:
-    """Read and check one skill directory, its tool whitelist included. any_directory: a plugin whose root is
-    the skill, so the directory carries the plugin's name rather than the skill's."""
+def parse_skill(directory: Path, source: Source) -> SkillDef:
+    """Read and check one skill directory, its tool whitelist included."""
     path = directory / "SKILL.md"
     if not path.is_file():
         raise SkillError(f"{directory}：没有 SKILL.md。")
@@ -350,12 +331,11 @@ def parse_skill(
         raise SkillError(
             f"{path}：name 只能含小写字母、数字和 -，不能以 - 开头或结尾，不能有连续的 --，最长 {NAME_LIMIT} 个字符。"
         )
-    if name != directory.name and not any_directory:
+    if name != directory.name:
         raise SkillError(f"{path}：name（{name}）必须与目录名（{directory.name}）相同。")
     description = " ".join(_text(meta, path, "description", required=True).split())
     if not body:
         raise SkillError(f"{path}：正文为空。")
-    body = checked(plugin, body, project, lambda problem: SkillError(f"{path}：{problem}。"))
     mode = _choice(meta, path, "mode", ("inline", "fork"), None)
     context = _choice(meta, path, "context", ("fork",), None)
     if context and mode == "inline":
@@ -368,7 +348,7 @@ def parse_skill(
     for item in _allowed(meta, path):
         item = own.get(item, item)
         if item == LOAD_SKILL:
-            continue  # A system tool: never narrowed, so listing it changes nothing.
+            continue
         if item not in BUILTIN_TOOLS and item not in own.values() and not item.startswith("mcp__"):
             raise SkillError(f"Skill {name}：allowed_tools 中的 {item} 不是已知工具（{path}）。")
         allowed.append(item)
@@ -389,54 +369,7 @@ def parse_skill(
         license=_optional_text(meta, "license"),
         compatibility=_optional_text(meta, "compatibility", SPEC_COMPATIBILITY_LIMIT),
         warnings=_spec_warnings(meta, path, description),
-        plugin=plugin,
     )
-
-
-def parse_command(
-    path: Path, source: Source, *, plugin: PluginRef | None = None, project: Path | None = None
-) -> SkillDef:
-    """A Claude Code command file (commands/<name>.md): an inline skill only the user calls by name."""
-    text = _read(path)
-    meta, body = _split(text, path) if text.startswith("---") else ({}, text.strip())
-    # Claude Code names commands after the file as it is (clean_gone.md); here a name is also typed as /<name>.
-    name = path.stem.replace("_", "-")
-    if not NAME.fullmatch(name) or len(name) > NAME_LIMIT:
-        raise SkillError(f"{path}：命令名（文件名，_ 视为 -）只能含小写字母、数字和 -，最长 {NAME_LIMIT} 个字符。")
-    if not body:
-        raise SkillError(f"{path}：正文为空。")
-    body = checked(plugin, body, project, lambda problem: SkillError(f"{path}：{problem}。"))
-    description = " ".join(_text(meta, path, "description").split())
-    if not description:
-        first = next(line.strip().lstrip("#").strip() for line in body.splitlines() if line.strip())
-        description = first[:DESCRIPTION_LIMIT]
-    allowed, warnings = [], []
-    for item in _allowed(meta, path):
-        # Commands written for Claude Code may name its other tools: dropped, not fatal.
-        if item in BUILTIN_TOOLS or item.startswith("mcp__"):
-            allowed.append(item)
-        elif item != LOAD_SKILL:
-            warnings.append(f"{path}：allowed-tools 中的 {item} 不是 MossCode 的工具，已忽略。")
-    unknown = [str(key) for key in meta if key not in COMMAND_FIELDS]
-    if unknown:
-        warnings.append(f"{path}：不认识的字段 {'、'.join(unknown)}，已忽略。")
-    if "model" in meta:
-        warnings.append(f"{path}：命令的 model 不生效，使用当前模型。")
-    return SkillDef(
-        name,
-        description,
-        body,
-        path,
-        source,
-        allowed_tools=tuple(allowed),
-        argument_hint=_text(meta, path, "argument-hint", "argument_hint"),
-        model_invocable=False,
-        warnings=tuple(warnings),
-        plugin=plugin,
-    )
-
-
-# Catalog ----------------------------------------------------------------------------------
 
 
 def builtin_dir() -> Path:
@@ -447,8 +380,6 @@ def builtin_dir() -> Path:
 class Place:
     source: Source
     path: Path
-    kind: Literal["skills", "skill", "commands"] = "skills"  # Children are skills / it is one / command files.
-    plugin: PluginRef | None = None
 
 
 def skill_places(
@@ -456,15 +387,12 @@ def skill_places(
     home: Path | None = None,
     builtin: Path | None = None,
     *,
-    plugins: Iterable[Plugin] = (),
     claude: bool = False,
 ) -> list[Place]:
-    """Lowest priority first: built-in, plugins in plugins.yaml order, user, project. Within a level
+    """Lowest priority first: built-in, user, project. Within a level
     .claude (only when claude_directories is on) < .agents (shared Agent Skills) < .mosscode."""
     user_home = Path.home() if home is None else home
     places = [Place("builtin", builtin if builtin is not None else builtin_dir())]
-    for plugin in plugins:
-        places += _plugin_places(plugin)
     for source, base, own in (
         ("user", user_home, mosscode_home(home) / "skills"),
         ("project", root, root / ".mosscode" / "skills"),
@@ -475,36 +403,9 @@ def skill_places(
     return places
 
 
-def _plugin_places(plugin: Plugin) -> list[Place]:
-    ref = plugin.ref
-    places = [Place("plugin", path, "commands", ref) for path in plugin.commands]
-    places += [Place("plugin", path, "skills", ref) for path in plugin.skill_dirs]
-    if plugin.single_skill:
-        places.append(Place("plugin", plugin.root, "skill", ref))
-    return places
-
-
-def plugin_skills(plugin: Plugin, project: Path) -> tuple[list[SkillDef], list[str]]:
-    """One plugin's skills and commands, for showing it before installing and in /plugins."""
-    skills, problems = [], []
-    for place in _plugin_places(plugin):
-        for entry in _entries(place):
-            try:
-                skills.append(_parse(place, entry, project))
-            except SkillError as exc:
-                problems.append(f"Skill 已跳过：{exc}")
-    return skills, problems
-
-
 def _entries(place: Place) -> list[Path]:
-    """Skill directories or command files of one place; a missing place has none."""
-    if place.kind == "skill":
-        return [place.path]
+    """Skill directories of one place; a missing place has none."""
     try:
-        if place.kind == "commands":
-            if place.path.is_file():
-                return [place.path] if place.path.suffix == ".md" else []
-            return sorted(child for child in place.path.iterdir() if child.is_file() and child.suffix == ".md")
         return sorted(
             child
             for child in place.path.iterdir()
@@ -514,18 +415,12 @@ def _entries(place: Place) -> list[Path]:
         return []
 
 
-def _parse(place: Place, entry: Path, project: Path) -> SkillDef:
-    if place.kind == "commands":
-        return parse_command(entry, place.source, plugin=place.plugin, project=project)
-    return parse_skill(entry, place.source, plugin=place.plugin, project=project, any_directory=place.kind == "skill")
-
-
 @dataclass
 class SkillCatalog:
     skills: dict[str, SkillDef] = field(default_factory=dict)
     problems: tuple[str, ...] = ()
     _latest: dict[str, SkillDef] = field(default_factory=dict, repr=False)
-    _origin: tuple = field(default=(), repr=False)  # load() arguments, for reload().
+    _origin: tuple = field(default=(), repr=False)
 
     @classmethod
     def load(
@@ -535,40 +430,35 @@ class SkillCatalog:
         *,
         reserved: Iterable[str] = (),
         builtin: Path | None = None,
-        plugins: Iterable[Plugin] | None = None,
         claude: bool = False,
     ) -> SkillCatalog:
-        """Scan every place; a later place replaces a same-named skill of an earlier one. plugins: None reads
-        the installed ones."""
+        """Scan every place; a later place replaces a same-named skill of an earlier one."""
         reserved = set(reserved)
-        plugins = resolve(plugins, home, root)
         skills: dict[str, SkillDef] = {}
         problems: list[str] = []
-        for place in skill_places(root, home, builtin, plugins=plugins, claude=claude):
+        for place in skill_places(root, home, builtin, claude=claude):
             for entry in _entries(place):
                 try:
-                    skill = _parse(place, entry, root)
+                    skill = parse_skill(entry, place.source)
                 except SkillError as exc:
                     problems.append(f"Skill 已跳过：{exc}")
                     continue
                 if skill.name in reserved:
                     problems.append(f"Skill {skill.name} 已跳过：与内置命令 /{skill.name} 冲突（{skill.path}）。")
                     continue
-                # skill.warnings stay out of problems: the skill works, and skills shared with other agents
-                # often carry their fields; /skills lists them instead of every start announcing them.
                 previous = skills.get(skill.name)
                 if previous is not None:
                     skill = replace(skill, overrides=previous.overrides + (previous.path,))
                 skills[skill.name] = skill
-        origin = (root, home, tuple(reserved), builtin, plugins, claude)
+        origin = (root, home, tuple(reserved), builtin, claude)
         return cls(dict(sorted(skills.items())), tuple(problems), _origin=origin)
 
     def reload(self) -> SkillCatalog:
         """Scan the same places again; a catalog that was not loaded from disk stays as it is."""
         if not self._origin:
             return self
-        root, home, reserved, builtin, plugins, claude = self._origin
-        return SkillCatalog.load(root, home, reserved=reserved, builtin=builtin, plugins=plugins, claude=claude)
+        root, home, reserved, builtin, claude = self._origin
+        return SkillCatalog.load(root, home, reserved=reserved, builtin=builtin, claude=claude)
 
     def get(self, name: str) -> SkillDef | None:
         return self.skills.get(name)
@@ -577,14 +467,7 @@ class SkillCatalog:
         """Read the files again; on failure keep the last version that loaded."""
         cached = self._latest.get(name) or self.skills[name]
         try:
-            project = self._origin[0] if self._origin else None
-            if cached.path.name != "SKILL.md":
-                skill = parse_command(cached.path, cached.source, plugin=cached.plugin, project=project)
-            else:
-                any_directory = cached.plugin is not None and cached.directory == cached.plugin.root
-                skill = parse_skill(
-                    cached.directory, cached.source, plugin=cached.plugin, project=project, any_directory=any_directory
-                )
+            skill = parse_skill(cached.directory, cached.source)
         except SkillError as exc:
             return cached, f"Skill {name} 重新读取失败，已使用缓存版本：{exc}"
         skill = replace(skill, overrides=cached.overrides)
@@ -631,14 +514,14 @@ class ForkRequest:
     prompt: str
 
 
-ACTIVE_LIMIT = 65536  # Characters of pinned SOPs in all (aligned with 64 KiB FILE_LIMIT).
+ACTIVE_LIMIT = 65536
 
 
 @dataclass(frozen=True)
 class ActiveSkill:
     skill: SkillDef
     arguments: str
-    text: str  # Rendered SOP
+    text: str
 
 
 class ActiveSkills:

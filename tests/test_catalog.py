@@ -74,10 +74,8 @@ def test_lookup_prefers_the_service_behind_the_base_url():
     assert lookup("deepseek-v4-flash", base_url="https://api.deepseek.com/anthropic", catalog=c).name == (
         "deepseek/deepseek-v4-flash"
     )
-    # A bare entry counts for the host's provider only when it belongs to that provider.
     assert lookup("glm-4.6", base_url="https://open.bigmodel.cn/api/paas/v4", catalog=c).name == "bigmodel/glm-4.6"
     assert lookup("glm-4.6", base_url="https://api.z.ai/api/paas/v4", catalog=c).name == "glm-4.6"
-    # Without a base URL the protocol names the official service.
     assert lookup("claude-sonnet-4-5", protocol="anthropic-messages", catalog=c).name == "claude-sonnet-4-5"
 
 
@@ -101,7 +99,6 @@ def test_catalog_model_names_the_entry_or_a_name_resolved_like_a_model_name():
     assert lookup("my-alias", alias="deepseek-v4-flash", base_url=deepseek, catalog=c).name == (
         "deepseek/deepseek-v4-flash"
     )
-    # The alias replaces the model name: the model's own entry is not used when the alias is missing.
     assert lookup("deepseek-chat", alias="missing", base_url=deepseek, catalog=c) is None
 
 

@@ -114,7 +114,6 @@ async def test_crossing_midnight_preserves_environment_prefix_and_appends_date_r
     assert json.loads(provider.requests[3][1].supplements[0].text)["date"] == "2026-11-17"
 
     sent_msgs = [req[0] for req in provider.requests]
-    # Append-only prefix invariant across all four turns.
     for earlier, later in zip(sent_msgs[:3], sent_msgs[1:4]):
         assert later[: len(earlier)] == earlier
 
@@ -123,14 +122,11 @@ async def test_crossing_midnight_preserves_environment_prefix_and_appends_date_r
     assert len(reminders_per_turn[1]) == 1
     assert "当前日期已变为 2026-11-18。" in reminders_per_turn[1][0]
     assert sent_msgs[1][-1].synthetic == REMINDER
-    # Not repeated on the second turn of Day 2.
     assert reminders_per_turn[2] == reminders_per_turn[1]
     assert sent_msgs[2][-1].text == "同一天再次提问"
-    # Updated once again when crossing into Day 3.
     assert len(reminders_per_turn[3]) == 2
     assert "当前日期已变为 2026-11-19。" in reminders_per_turn[3][1]
 
-    # /clear starts a fresh session locked to the new wall-clock date.
     await conv.clear()
     assert conv._agent.session_date == "2026-11-19"
     await conv.ask("新会话")
@@ -171,7 +167,6 @@ async def test_switching_non_plan_permission_modes_preserves_prefix_and_notifies
     assert len(reminders[2]) == 2 and "当前权限档位已切换为 bypassPermissions。" in reminders[2][1]
     assert reminders[3] == reminders[2]
 
-    # Entering and exiting plan mode still updates tool definitions and announces plan rules cleanly.
     provider.responses.extend([response("规划完毕"), response("恢复执行")])
     conv.set_mode("plan")
     await conv.ask("第五轮计划")
@@ -191,7 +186,6 @@ async def test_pre_turn_one_mode_switches_sync_environment_without_spurious_remi
     reg = create_default_registry(tmp_path, permission_mode="bypassPermissions", load_permissions=False)
     conv = Conversation(provider, registry=reg)
 
-    # Toggle into plan mode and then switch to default BEFORE any message is ever sent.
     conv.set_mode("plan")
     conv.set_permission_mode("default")
     assert json.loads(conv._environment().text)["permission_mode"] == "default"
@@ -202,7 +196,6 @@ async def test_pre_turn_one_mode_switches_sync_environment_without_spurious_remi
     assert [m for m in first_msgs if m.synthetic == REMINDER] == []
     assert first_msgs[-1].text == "首轮明确任务"
 
-    # Once history is non-empty, switching default -> acceptEdits freezes <environment> and appends tail reminder.
     conv.set_permission_mode("acceptEdits")
     await conv.ask("次轮继续")
     second_msgs, second_prompt, _ = provider.requests[1][:3]
@@ -247,14 +240,12 @@ async def test_context_meter_and_agent_snapshot_source_transitions(tmp_path):
         tokens=4150 + added, source="mixed", anchored_tokens=4150, delta_tokens=added
     )
 
-    # Even if a message addition and extra shrinkage cancel out to delta == 0, uncounted history stays "mixed".
     snap_cancelled_delta = meter.measure(h2, extra_tokens=10 - added)
     assert snap_cancelled_delta.source == "mixed" and snap_cancelled_delta.delta_tokens == 0
 
     meter.invalidate()
     assert meter.measure(h2, fixed=lambda: "abcd" * 4).source == "estimated"
 
-    # Full AgentLoop lifecycle: estimated -> reported -> mixed -> estimated (on tool-set change).
     provider = SequenceProvider(response("收到", usage=Usage(input_tokens=8000, output_tokens=200)))
     reg = create_default_registry(tmp_path, permission_mode="default", load_permissions=False)
     conv = Conversation(provider, registry=reg)
@@ -269,7 +260,6 @@ async def test_context_meter_and_agent_snapshot_source_transitions(tmp_path):
     assert reported == ContextSnapshot(tokens=8200, source="reported", anchored_tokens=8200, delta_tokens=0)
     assert loop.context_snapshot(env_text=env_rendered) == reported
 
-    # Adding pending/extra messages or activating a skill transitions to "mixed".
     extra_user = text_msg("user", "补充问题")
     mixed_from_msg = loop.context_snapshot(extra=(extra_user,))
     assert mixed_from_msg.source == "mixed"
@@ -282,12 +272,10 @@ async def test_context_meter_and_agent_snapshot_source_transitions(tmp_path):
     mixed_from_skill = loop.context_snapshot()
     assert mixed_from_skill.source == "mixed" and mixed_from_skill.delta_tokens > 0
 
-    # Changing the exposed tool set (entering plan mode or registering a new tool) invalidates back to "estimated".
     conv.set_mode("plan")
     after_plan = loop.context_snapshot()
     assert after_plan.source == "estimated" and after_plan.anchored_tokens is None
 
-    # Re-anchor with an active skill, then verify equal-token skill replacement still reports "mixed".
     provider.responses.append(response("计划回复", usage=Usage(input_tokens=6000, output_tokens=100)))
     await conv.ask("看计划")
     assert loop.context_snapshot().source == "reported"
@@ -296,7 +284,6 @@ async def test_context_meter_and_agent_snapshot_source_transitions(tmp_path):
     loop.active_skills.activate(other_skill, "", "Skill demo\n\n步骤其他")
     assert loop.context_snapshot().source == "mixed"
 
-    # Re-anchor, then invalidate via dynamic tool registration and tool schema modification.
     provider.responses.extend(
         [
             response("再次锚定", usage=Usage(input_tokens=6100, output_tokens=80)),
@@ -334,7 +321,7 @@ def test_coalesce_adjacent_users_preserves_text_and_multimodal_order():
     ]
     original_copy = json.loads(json.dumps(entries, ensure_ascii=False))
     merged = _coalesce_adjacent_users(entries)
-    assert entries == original_copy  # Input entries are never mutated in place.
+    assert entries == original_copy
     assert [m["role"] for m in merged] == ["system", "user", "assistant", "user"]
     assert merged[1]["content"] == "第一段\n\n第二段"
     assert merged[3]["content"] == [
@@ -377,12 +364,10 @@ async def test_chat_completions_merges_collapsed_multimodal_users_and_folds_trai
     roles = [m["role"] for m in wire]
     assert roles == ["system", "system", "user", "assistant", "tool", "user"]
 
-    # Never place "system" after any non-system message, and never emit adjacent "user" messages.
     first_non_system = next(i for i, r in enumerate(roles) if r != "system")
     assert all(r != "system" for r in roles[first_non_system:])
     assert all(not (a == b == "user") for a, b in zip(roles, roles[1:]))
 
-    # First user turn preserves exact order: collapse summary -> user text -> image -> system-reminder.
     first_user_parts = wire[2]["content"]
     assert [p["type"] for p in first_user_parts] == ["text", "text", "image_url", "text"]
     assert "折叠摘要" in first_user_parts[0]["text"]
@@ -390,7 +375,6 @@ async def test_chat_completions_merges_collapsed_multimodal_users_and_folds_trai
     assert first_user_parts[2]["image_url"]["url"] == f"data:image/png;base64,{img.base64()}"
     assert first_user_parts[3]["text"].startswith("<system-reminder>")
 
-    # Second user turn merges tool image batch + queued user text + trailing reply-recovery supplement.
     tail_user_parts = wire[5]["content"]
     tail_texts = [p["text"] for p in tail_user_parts if p["type"] == "text"]
     assert tail_texts == [
@@ -403,7 +387,6 @@ async def test_chat_completions_merges_collapsed_multimodal_users_and_folds_trai
         f"data:image/png;base64,{tool_img.base64()}"
     ]
 
-    # Trailing recovery right after a text-only tool result also becomes "user" rather than "system".
     after_tool_payload = await capture_chat_payload(
         [
             text_msg("user", "读文件"),

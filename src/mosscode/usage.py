@@ -27,8 +27,8 @@ def parse_usage(value, protocol: str) -> Usage:
         read = counter(data, "cache_read_input_tokens")
         write = counter(data, "cache_creation_input_tokens")
         if data.get("cache_read_input_tokens") is None and data.get("cache_creation_input_tokens") is None:
-            total = uncached  # Older compatible endpoints may report only total input.
-            uncached = None  # No reliable decomposition of that reported total.
+            total = uncached
+            uncached = None
         else:
             total = uncached + read + write if all(v is not None for v in (uncached, read, write)) else None
         return Usage(total, output, read, write, uncached)
@@ -61,7 +61,6 @@ def request_cost(usage: Usage, info: "ModelInfo | None") -> float | None:
     uncached = usage.uncached_input_tokens
     if uncached is None:
         uncached = max(usage.input_tokens - read - write, 0)
-    # Without a cache price the cached tokens are charged as ordinary input, which errs high.
     read_price = info.input_price if info.cache_read_price is None else info.cache_read_price
     write_price = info.input_price if info.cache_write_price is None else info.cache_write_price
     return (
@@ -87,6 +86,15 @@ def cache_hit_rate(total: UsageTotals) -> int | None:
     if not requests or total.missing_input or total.missing_cached or tokens <= 0:
         return None
     return round(100 * (total.cached_input_tokens - total.side_cached_input_tokens) / tokens)
+
+
+def last_cache_hit_rate(total: UsageTotals) -> int | None:
+    """Percent of the latest main-conversation request read from the prompt cache (live per-turn telemetry)."""
+    if total.last_input_tokens is not None or total.last_cached_input_tokens is not None:
+        if total.last_input_tokens is None or total.last_cached_input_tokens is None or total.last_input_tokens <= 0:
+            return None
+        return round(100 * total.last_cached_input_tokens / total.last_input_tokens)
+    return cache_hit_rate(total)
 
 
 def approx_tokens(count: int) -> str:

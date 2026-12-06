@@ -6,12 +6,34 @@ import argparse
 import asyncio
 import logging
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
-import acp
-
+from ..config import ProviderConfig, Settings
 from ..launcher import _permission_mode, program
-from .app import MossCodeAcpAgent
-from .session import AcpLaunchOptions
+
+ACP_INSTALL_HINT = (
+    'MossCode: moss acp 需要可选依赖，请运行 uv tool install "mosscode[acp]" 或 pip install "mosscode[acp]"。'
+)
+
+
+@dataclass(frozen=True)
+class AcpLaunchOptions:
+    """Command-line options passed to `moss acp`."""
+
+    config: str | None = None
+    provider: str | None = None
+    permission_mode: str | None = None
+    no_hooks: bool = False
+    sandbox: bool | None = None
+    trust_project_config: bool = False
+    trust_project_mcp: bool = False
+    trust_project_hooks: bool = False
+    home: Path | None = None
+    settings: Settings | None = None
+    provider_factory: Callable[[ProviderConfig], Any] | None = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,11 +81,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="本次运行信任项目级 Hook 文件",
     )
-    parser.add_argument(
-        "--trust-project-plugins",
-        action="store_true",
-        help="本次运行信任项目声明的插件",
-    )
     return parser
 
 
@@ -78,11 +95,14 @@ def parse_acp_args(argv: list[str] | None = None) -> AcpLaunchOptions:
         trust_project_config=args.trust_project_config,
         trust_project_mcp=args.trust_project_mcp,
         trust_project_hooks=args.trust_project_hooks,
-        trust_project_plugins=args.trust_project_plugins,
     )
 
 
 async def serve_acp(options: AcpLaunchOptions) -> None:
+    import acp
+
+    from .app import MossCodeAcpAgent
+
     agent = MossCodeAcpAgent(options)
     try:
         await acp.run_agent(agent)
@@ -92,6 +112,11 @@ async def serve_acp(options: AcpLaunchOptions) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     options = parse_acp_args(argv)
+    try:
+        import acp as _acp  # noqa: F401
+    except ModuleNotFoundError:
+        print(ACP_INSTALL_HINT, file=sys.stderr)
+        return 1
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:

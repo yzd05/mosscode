@@ -1,6 +1,7 @@
 """Three wire protocols, arbitrary compatible endpoints, no tool execution."""
 
 import asyncio
+import hashlib
 import json
 import os
 import random
@@ -11,6 +12,7 @@ from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 from .images import ImageRef
 from .messages import (
@@ -28,15 +30,12 @@ from .messages import (
     ToolProgress,
     Usage,
     as_prompt,
+    split_global_and_project_prompt,
 )
 from .reasoning import ReasoningConfig, Unsupported, thinking_options
 from .redaction import (
     CLEARTEXT_CREDENTIAL_URL_ERROR,
-    COPILOT_URL_ERROR,
-    is_approved_copilot_url,
     is_cleartext_remote_credential_url,
-    is_loopback_url,
-    redact,
 )
 from .usage import parse_usage, usage_data
 
@@ -78,7 +77,6 @@ class ProviderSettings(ReasoningConfig, Protocol):
     def credential(self) -> str: ...
 
 
-# Anthropic tightens its per-image limits above 20 images a request, and old screenshots rarely still matter.
 IMAGE_LIMIT = 20
 ENCODED_CACHE = 32
 UNSUPPORTED = "当前模型不支持图片，已省略"
@@ -184,13 +182,11 @@ def _blocks(message: Message, protocol: str, encode: Encode) -> list[dict[str, A
                 content.extend(_image(ref, protocol, encode) for ref in r.images)
             failed.extend(r.images if r.is_error else ())
             blocks.append({"type": "tool_result", "tool_use_id": r.call_id, "content": content, "is_error": r.is_error})
-        # Anthropic refuses images inside an error result: they follow all the results instead.
         return blocks + (_labelled(ERROR_IMAGES, failed, protocol, encode) if failed else [])
     if message.protocol == protocol and message.native:
         return list(deepcopy(message.native))
     if any(b.image is not None for b in message.content):
         return _parts(message, protocol, encode)
-    # Portable form, e.g. after switching models: text plus rebuilt tool_use blocks.
     blocks = [{"type": "text", "text": message.text}] if message.text or not message.tool_calls else []
     blocks.extend(
         {"type": "tool_use", "id": c.id, "name": c.name, "input": _arguments(c.arguments)} for c in message.tool_calls
@@ -314,6 +310,78 @@ def _names_cache(exc) -> bool:
     return "cache" in text
 
 
+def _names_cache_key_rejection(exc) -> bool:
+    """True when an OpenAI-compatible gateway rejects `prompt_cache_key` as an unsupported field."""
+    body = getattr(exc, "body", None)
+    text = (str(exc) + " " + (json.dumps(body, ensure_ascii=False, default=str) if body is not None else "")).lower()
+    return any(
+        marker in text
+        for marker in ("prompt_cache_key", "prompt_cache", "extra_forbidden", "unrecognized", "unknown parameter")
+    )
+
+
+def _is_openai_cache_key_host(base_url: str | None) -> bool:
+    if not base_url:
+        return True
+    host = (urlsplit(base_url).hostname or "").lower()
+    return host in {"api.openai.com", "api.moonshot.cn", "api.moonshot.ai"} or host.endswith(
+        (".openai.com", ".openai.azure.com", ".moonshot.cn", ".moonshot.ai")
+    )
+
+
+def _is_openrouter_claude(base_url: str | None, model: str) -> bool:
+    if not base_url or not model.lower().startswith("anthropic/"):
+        return False
+    host = (urlsplit(base_url).hostname or "").lower()
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
+def _with_openrouter_claude_cache(history: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach Anthropic-style `cache_control` blocks for OpenRouter's `anthropic/*` Chat Completions route."""
+    marked = [dict(item) for item in history]
+    changed = False
+    if (
+        marked
+        and marked[0].get("role") == "system"
+        and isinstance(marked[0].get("content"), str)
+        and marked[0]["content"]
+    ):
+        global_stable, project_stable = split_global_and_project_prompt(marked[0]["content"])
+        parts: list[dict[str, Any]] = []
+        if global_stable:
+            parts.append({"type": "text", "text": global_stable, "cache_control": {"type": "ephemeral"}})
+        if project_stable:
+            parts.append({"type": "text", "text": project_stable, "cache_control": {"type": "ephemeral"}})
+        if parts:
+            marked[0]["content"] = parts
+            changed = True
+    for idx in range(len(marked) - 1, -1, -1):
+        entry = marked[idx]
+        if entry.get("role") != "user":
+            continue
+        content = entry.get("content")
+        if isinstance(content, str) and content:
+            entry["content"] = [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}]
+            changed = True
+        elif isinstance(content, list) and content:
+            copied = [dict(part) if isinstance(part, dict) else part for part in content]
+            for part_idx in range(len(copied) - 1, -1, -1):
+                part = copied[part_idx]
+                if isinstance(part, dict) and part.get("type") == "text":
+                    part["cache_control"] = {"type": "ephemeral"}
+                    entry["content"] = copied
+                    changed = True
+                    break
+        break
+    return marked if changed else list(history)
+
+
+def _prompt_cache_key(model: str, stable: str, tools_payload: Any) -> str:
+    """Deterministic prefix-scoped routing key shared across turns and fresh sessions with identical prefix."""
+    payload = json.dumps([model, stable, tools_payload or []], sort_keys=True, ensure_ascii=False)
+    return "mosscode:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
 def _safe_error(exc) -> ProviderError:
     if isinstance(exc, ProviderError):
         return exc
@@ -346,10 +414,8 @@ def _safe_error(exc) -> ProviderError:
 class SDKProvider:
     def __init__(self, config: ProviderSettings, client: Any = None) -> None:
         self.config = config
-        self.thinking: str | None = None  # The /thinking level; None sends what the configuration says.
-        self._owned_http_client: Any = None
+        self.thinking: str | None = None
         self.client = client if client is not None else self._client()
-        # base64 by image name (a content hash): history images are sent again every turn.
         self._encoded: dict[str, str] = {}
         self._encoded_lock = threading.Lock()
 
@@ -377,8 +443,6 @@ class SDKProvider:
         config = self.config
         env_var = "ANTHROPIC_BASE_URL" if config.protocol == "anthropic-messages" else "OPENAI_BASE_URL"
         effective_base_url = config.base_url or os.environ.get(env_var)
-        if config.auth_type == "github-copilot" and not is_approved_copilot_url(effective_base_url):
-            raise ProviderError(COPILOT_URL_ERROR)
         if is_cleartext_remote_credential_url(
             effective_base_url,
             auth_type=config.auth_type,
@@ -393,47 +457,16 @@ class SDKProvider:
         key = config.credential()
         if config.protocol == "anthropic-messages":
             import anthropic
-        else:
-            import openai
 
-        http_client: Any = None
-        if config.auth_type == "github-copilot":
-            # Disable redirects so a Copilot session token can never be forwarded to an unapproved host.
-            # Use each SDK's own DefaultAsyncHttpxClient so anthropic (httpx2) and openai both accept it.
-            http_cls = (
-                anthropic.DefaultAsyncHttpxClient
-                if config.protocol == "anthropic-messages"
-                else openai.DefaultAsyncHttpxClient
-            )
-            loopback = is_loopback_url(effective_base_url)
-            http_kwargs: dict[str, Any] = {
-                "timeout": config.timeout,
-                "follow_redirects": False,
-                "trust_env": not loopback,
-            }
-            if loopback:
-                # Anthropic's DefaultAsyncHttpxClient builds explicit env proxy mounts unless `transport` is passed,
-                # and AsyncHTTPTransport itself defaults to trust_env=True (reading SSL_CERT_FILE / proxies).
-                http_mod = sys.modules[http_cls.__bases__[0].__module__.split(".")[0]]
-                http_kwargs["transport"] = http_mod.AsyncHTTPTransport(trust_env=False)
-            http_client = http_cls(**http_kwargs)
-            options["http_client"] = http_client
-        if config.protocol == "anthropic-messages":
             if config.auth_type == "bearer":
-                client = anthropic.AsyncAnthropic(api_key=None, auth_token=key, **options)
-            else:
-                client = anthropic.AsyncAnthropic(api_key=key, **options)
-        else:
-            client = openai.AsyncOpenAI(api_key=key, **options)
-        self._owned_http_client = http_client
-        return client
+                return anthropic.AsyncAnthropic(api_key=None, auth_token=key, **options)
+            return anthropic.AsyncAnthropic(api_key=key, **options)
+        import openai
+
+        return openai.AsyncOpenAI(api_key=key, **options)
 
     async def close(self) -> None:
-        try:
-            await self.client.close()
-        finally:
-            if self._owned_http_client is not None and not self._owned_http_client.is_closed:
-                await self._owned_http_client.aclose()
+        await self.client.close()
 
     retry_base_delay = 1.0
 
@@ -446,34 +479,19 @@ class SDKProvider:
         allow_tools: bool = True,
     ) -> AsyncIterator[StreamEvent]:
         if _has_images(messages):
-            # Reading and encoding image files stays off the event loop.
             messages = await asyncio.to_thread(_with_images, messages, self.config.accepts_images, self._encode)
         attempt = 0
         while True:
             produced = False
             retry = None
-            if self.config.auth_type == "github-copilot" and hasattr(self.client, "api_key"):
-                try:
-                    self.client.api_key = await asyncio.to_thread(self.config.credential)
-                except ProviderError:
-                    raise
-                except Exception as exc:
-                    if getattr(exc, "transient", False) and not produced and attempt < self.config.max_retries:
-                        delay = _retry_delay(exc, attempt, self.retry_base_delay)
-                        attempt += 1
-                        yield Retrying(attempt, self.config.max_retries, delay, "Copilot 会话令牌刷新暂时不可用")
-                        await asyncio.sleep(delay)
-                        continue
-                    raise ProviderError(f"刷新 GitHub Copilot 会话令牌失败：{redact(str(exc))}") from None
             try:
                 async with aclosing(self._stream(messages, system, tools, allow_tools=allow_tools)) as events:
                     async for event in events:
-                        produced = True
+                        if not (isinstance(event, Delta) and event.kind == "thinking" and not event.text):
+                            produced = True
                         yield event
                 return
             except Exception as exc:
-                # Only a request that produced nothing is safe to repeat: no text
-                # was shown and no tool call can have been executed.
                 retry = None if produced or attempt >= self.config.max_retries else _retry_reason(exc)
                 if retry is None:
                     raise _safe_error(exc) from None
@@ -491,11 +509,10 @@ class SDKProvider:
         allow_tools: bool = True,
     ) -> AsyncIterator[StreamEvent]:
         raise NotImplementedError
-        yield  # pragma: no cover
+        yield
 
 
 class AnthropicProvider(SDKProvider):
-    # Set once a compatible service rejected the cache breakpoints while prompt_cache was left unset.
     _unmarked = False
 
     async def _stream(
@@ -514,15 +531,20 @@ class AnthropicProvider(SDKProvider):
             "messages": _turns(messages, config.protocol, self._encode),
             "stream": True,
         }
-        blocks = [{"type": "text", "text": prompt.stable}] if prompt.stable else []
-        # Anthropic caches only up to a breakpoint the request names; relays (CC Switch and the like) pass it on.
         cache = config.prompt_cache if config.prompt_cache is not None else not self._unmarked
         marked: list[dict[str, Any]] = []
-        if blocks and cache:
-            blocks[-1]["cache_control"] = {"type": "ephemeral"}
-            marked.append(blocks[-1])
-        # Environment and active skills are stable within a run and belong to the cached prefix;
-        # reminders are request-only and follow the last history breakpoint.
+        global_stable, project_stable = split_global_and_project_prompt(prompt.stable)
+        blocks: list[dict[str, Any]] = []
+        if global_stable:
+            blocks.append({"type": "text", "text": global_stable})
+            if cache:
+                blocks[-1]["cache_control"] = {"type": "ephemeral"}
+                marked.append(blocks[-1])
+        if project_stable:
+            blocks.append({"type": "text", "text": project_stable})
+            if cache:
+                blocks[-1]["cache_control"] = {"type": "ephemeral"}
+                marked.append(blocks[-1])
         blocks.extend(
             {"type": "text", "text": item.render()} for item in prompt.supplements if item.kind in PREFIX_KINDS
         )
@@ -540,7 +562,11 @@ class AnthropicProvider(SDKProvider):
         if blocks:
             options["system"] = blocks
         if tools:
-            options["tools"] = _tools(tools, config.protocol)
+            tool_defs = _tools(tools, config.protocol)
+            if cache and tool_defs:
+                tool_defs[-1]["cache_control"] = {"type": "ephemeral"}
+                marked.append(tool_defs[-1])
+            options["tools"] = tool_defs
             if not allow_tools:
                 options["tool_choice"] = {"type": "none"}
         if override := self._thinking_options():
@@ -565,6 +591,8 @@ class AnthropicProvider(SDKProvider):
                     if block["type"] == "tool_use":
                         arguments[event.index] = ""
                         yield ToolProgress(ToolCall(block["id"], block["name"], ""), "parsing")
+                    elif block["type"] in {"thinking", "redacted_thinking"}:
+                        yield Delta("thinking", "")
                 elif event.type == "content_block_delta":
                     block = raw_blocks[event.index]
                     if event.delta.type == "text_delta":
@@ -579,7 +607,6 @@ class AnthropicProvider(SDKProvider):
                         arguments[event.index] += event.delta.partial_json
                 elif event.type == "message_delta":
                     reason = event.delta.stop_reason
-                    # Fields are cumulative snapshots; missing delta fields retain start values.
                     usage_fields.update({k: v for k, v in usage_data(event.usage).items() if v is not None})
                 elif event.type == "message_stop":
                     ended = True
@@ -590,7 +617,6 @@ class AnthropicProvider(SDKProvider):
             if reason not in {"end_turn", "stop_sequence", "refusal", "tool_use", "max_tokens"}:
                 raise ProviderError("回复未正常完成（出现当前不支持的响应）。")
             if reason == "max_tokens":
-                # A thinking block cut before its signature cannot be replayed.
                 raw_blocks = {i: b for i, b in raw_blocks.items() if b["type"] != "thinking" or b.get("signature")}
             calls = []
             for index, block in raw_blocks.items():
@@ -601,8 +627,6 @@ class AnthropicProvider(SDKProvider):
                         parsed = json.loads(args)
                         block["input"] = parsed if isinstance(parsed, dict) else {}
                     except ValueError:
-                        # Only for valid protocol replay; the registry still gets
-                        # the malformed original string and returns invalid_json.
                         block["input"] = {}
             _valid_calls(calls)
             raw = tuple(raw_blocks.values())
@@ -625,13 +649,11 @@ class AnthropicProvider(SDKProvider):
             return await self.client.messages.create(**options)
         except Exception as exc:
             refused = isinstance(exc, _errors("APIStatusError")) and exc.status_code in {400, 422}
-            # Other refusals (a wrong model name, too long a prompt) would fail again: one request, as before.
             if not marked or not refused or not _names_cache(exc):
                 raise
         for block in marked:
             del block["cache_control"]
         stream = await self.client.messages.create(**options)
-        # Only an unmarked request that the service then accepts shows the breakpoints were the problem.
         self._unmarked = True
         return stream
 
@@ -642,6 +664,25 @@ def _incomplete_reason(response) -> str | None:
 
 
 class ResponsesProvider(SDKProvider):
+    _no_cache_key = False
+
+    async def _create(self, options: dict[str, Any], *, fallback_cache_key: bool) -> Any:
+        try:
+            return await self.client.responses.create(**options)
+        except Exception as exc:
+            refused = isinstance(exc, _errors("APIStatusError")) and exc.status_code in {400, 422}
+            if (
+                not fallback_cache_key
+                or "prompt_cache_key" not in options
+                or not refused
+                or not _names_cache_key_rejection(exc)
+            ):
+                raise
+        options.pop("prompt_cache_key", None)
+        stream = await self.client.responses.create(**options)
+        self._no_cache_key = True
+        return stream
+
     async def _stream(
         self,
         messages: Sequence[Message],
@@ -690,12 +731,17 @@ class ResponsesProvider(SDKProvider):
             options["tools"] = _tools(tools, self.config.protocol)
             if not allow_tools:
                 options["tool_choice"] = "none"
+        send_cache_key = self.config.prompt_cache is True or (
+            self.config.prompt_cache is None and not self._no_cache_key
+        )
+        if send_cache_key:
+            options["prompt_cache_key"] = _prompt_cache_key(self.config.model, prompt.stable, options.get("tools"))
         if self.config.include_encrypted_reasoning:
             options["include"] = ["reasoning.encrypted_content"]
         options.update(self._thinking_options())
         arguments: dict[str, str] = {}
         final = None
-        stream = await self.client.responses.create(**options)
+        stream = await self._create(options, fallback_cache_key=self.config.prompt_cache is None)
         async with stream:
             async for event in stream:
                 if event.type in {"response.output_text.delta", "response.refusal.delta"}:
@@ -705,6 +751,8 @@ class ResponsesProvider(SDKProvider):
                 elif event.type == "response.output_item.added" and event.item.type == "function_call":
                     arguments[event.item.id] = event.item.arguments or ""
                     yield ToolProgress(ToolCall(event.item.call_id, event.item.name, event.item.arguments), "parsing")
+                elif event.type == "response.output_item.added" and event.item.type == "reasoning":
+                    yield Delta("thinking", "")
                 elif event.type == "response.function_call_arguments.delta":
                     arguments[event.item_id] = arguments.get(event.item_id, "") + event.delta
                 elif event.type == "response.incomplete" and _incomplete_reason(event.response) == "max_output_tokens":
@@ -740,7 +788,6 @@ class ResponsesProvider(SDKProvider):
                         else:
                             raise ProviderError("服务返回了当前不支持的内容。")
                     usage = parse_usage(final.usage, self.config.protocol)
-                    # Stateless replay needs encrypted data, not a bare reasoning ID.
                     retained = tuple(
                         item for item in raw if item["type"] != "reasoning" or item.get("encrypted_content")
                     )
@@ -781,6 +828,34 @@ def _coalesce_adjacent_users(
 
 
 class ChatCompletionsProvider(SDKProvider):
+    _no_cache_key = False
+    _no_openrouter_cache = False
+
+    async def _create(
+        self,
+        options: dict[str, Any],
+        *,
+        fallback_cache_key: bool,
+        fallback_messages: list[dict[str, Any]] | None = None,
+    ) -> Any:
+        try:
+            return await self.client.chat.completions.create(**options)
+        except Exception as exc:
+            refused = isinstance(exc, _errors("APIStatusError")) and exc.status_code in {400, 422}
+            if not refused:
+                raise
+            if fallback_cache_key and "prompt_cache_key" in options and _names_cache_key_rejection(exc):
+                options.pop("prompt_cache_key", None)
+                stream = await self.client.chat.completions.create(**options)
+                self._no_cache_key = True
+                return stream
+            if fallback_messages is not None and _names_cache(exc):
+                options["messages"] = fallback_messages
+                stream = await self.client.chat.completions.create(**options)
+                self._no_openrouter_cache = True
+                return stream
+            raise
+
     async def _stream(
         self,
         messages: Sequence[Message],
@@ -801,7 +876,6 @@ class ChatCompletionsProvider(SDKProvider):
                     }
                     for r in message.tool_results
                 )
-                # A tool message carries text only: the batch's images follow as one user message.
                 images = [ref for r in message.tool_results for ref in r.images]
                 if images:
                     history.append(
@@ -827,6 +901,17 @@ class ChatCompletionsProvider(SDKProvider):
             {"role": trailing_role, "content": s.render()} for s in prompt.supplements if s.kind not in PREFIX_KINDS
         )
         history = _coalesce_adjacent_users(history, self.config.protocol)
+        plain_history: list[dict[str, Any]] | None = None
+        use_openrouter_cache = (
+            self.config.prompt_cache is not False
+            and not self._no_openrouter_cache
+            and _is_openrouter_claude(self.config.base_url, self.config.model)
+        )
+        if use_openrouter_cache:
+            marked_history = _with_openrouter_claude_cache(history)
+            if marked_history is not history:
+                plain_history = history
+                history = marked_history
         options: dict[str, Any] = {
             "model": self.config.model,
             "messages": history,
@@ -839,8 +924,19 @@ class ChatCompletionsProvider(SDKProvider):
             options["tools"] = _tools(tools, self.config.protocol)
             if not allow_tools:
                 options["tool_choice"] = "none"
+        send_cache_key = self.config.prompt_cache is True or (
+            self.config.prompt_cache is None
+            and not self._no_cache_key
+            and _is_openai_cache_key_host(self.config.base_url)
+        )
+        if send_cache_key:
+            options["prompt_cache_key"] = _prompt_cache_key(self.config.model, prompt.stable, options.get("tools"))
         options.update(self._thinking_options())
-        stream = await self.client.chat.completions.create(**options)
+        stream = await self._create(
+            options,
+            fallback_cache_key=self.config.prompt_cache is None,
+            fallback_messages=plain_history if self.config.prompt_cache is None else None,
+        )
         text: list[str] = []
         thinking: list[str] = []
         reason = None
@@ -916,10 +1012,6 @@ class ModelProvider(Protocol):
 
 
 def create_provider(config: ProviderSettings) -> ModelProvider:
-    if config.protocol in {"cli-claude", "cli-codex", "cli-gemini"}:
-        from .cli_providers import CLIProxyProvider
-
-        return CLIProxyProvider(config)
     adapters = {
         "anthropic-messages": AnthropicProvider,
         "openai-responses": ResponsesProvider,

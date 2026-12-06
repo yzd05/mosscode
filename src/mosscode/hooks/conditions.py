@@ -21,9 +21,9 @@ class HookConfigError(ValueError):
 
 @dataclass(frozen=True)
 class Condition:
-    field: str  # "tool", "path", "args.command" ...
-    op: str  # "==" "!=" "~=" "=~"
-    value: str  # tool aliases resolved, paths normalized
+    field: str
+    op: str
+    value: str
     regex: re.Pattern | None = None
 
     def matches(self, fields) -> bool:
@@ -38,8 +38,8 @@ class Condition:
 @dataclass(frozen=True)
 class ConditionGroup:
     items: tuple[Condition, ...]
-    any: bool = False  # True: ||; False: &&
-    text: str = ""  # As written, for /hooks.
+    any: bool = False
+    text: str = ""
 
     def matches(self, fields) -> bool:
         results = (item.matches(fields) for item in self.items)
@@ -56,7 +56,6 @@ def _equal(field: str, actual: str, expected: str) -> bool:
 
 def _glob(field: str, actual: str, pattern: str) -> bool:
     if field == "path":
-        # Relative patterns cover the project only; absolute ones cover outside targets (as Rule.matches).
         if not actual or Path(pattern).is_absolute() != Path(actual).is_absolute():
             return False
         return path_matches(actual, pattern)

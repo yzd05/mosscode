@@ -16,11 +16,11 @@
 
 MossCode is an open-source AI coding agent for terminals and IDEs. It understands local repositories, navigates and edits code, runs commands, and drives end-to-end development and testing workflows through natural language.
 
-- **Three Unified Interfaces**: Work interactively in the [inline terminal UI](docs/reference/interface.md) (preserving native scrollback and text selection), run scripts and CI pipelines in [`-p` headless mode](docs/usage.en.md#headless-mode), or connect PyCharm, IntelliJ IDEA, and Zed via the [ACP server](docs/reference/acp.md).
+- **Three Unified Interfaces**: Work interactively in the [inline terminal UI](docs/reference/interface.md) (preserving native scrollback and text selection), run scripts and CI pipelines in [`-p` headless mode](docs/usage.en.md#headless-mode), or connect PyCharm, IntelliJ IDEA, and Zed via the [ACP server](docs/reference/acp.md) (optional extra `mosscode[acp]`).
 - **Code Navigation & Reliable Editing**: Repository-wide structural code maps (`repo_map`), symbol outline and per-symbol reading, atomic multi-edit with syntax diagnostics, fast search, `@file` mentions, image input, and `!cmd` shell shortcuts (see [tools](docs/reference/tools.md)).
-- **Long-Horizon Tasks & Multi-Agent Workflows**: Read-only planning (`/plan`), goal-driven execution (`/goal`), recurring checks (`/loop`), background tasks, [sub-agents](docs/reference/subagents.md), and Git-worktree [`/swarm` collaboration](docs/reference/teams.md).
+- **Long-Horizon Tasks & Isolated Sub-Agents**: Read-only planning (`/plan`), goal-driven execution (`/goal`), background commands and task management, and [sub-agents](docs/reference/subagents.md) with isolated Git worktree support (`/worktree`).
 - **Session Rollback & Persistent Memory**: Automatic context management for long sessions, [session branching and file/chat rollback](docs/reference/sessions.md) (`/fork`, `/rewind`), and searchable user/project [memory notes](docs/reference/memory.md) shared across worktrees.
-- **Multi-Protocol Models & Extensions**: Built-in adapters for Anthropic Messages, OpenAI Responses, and Chat Completions ([providers](docs/reference/providers.md)); full [MCP](docs/reference/mcp.md) support (tools, resources, `@server:uri`, and prompt commands), [Skills](docs/reference/skills.md), [Hooks](docs/reference/hooks.md), and [plugins](docs/reference/plugins.md).
+- **Multi-Protocol Models & Extensions**: Built-in adapters for Anthropic Messages, OpenAI Responses, and Chat Completions ([providers](docs/reference/providers.md)); [MCP tools](docs/reference/mcp.md), [Skills](docs/reference/skills.md), and [Hooks](docs/reference/hooks.md).
 - **Layered Permissions & Native Sandboxing**: Four [permission modes](docs/reference/permissions.md), layered allow/deny rules, risky-command guards, and native OS [command sandboxes](docs/reference/sandbox.md) on Windows, Linux, and macOS with domain-level network control.
 
 See the [usage guide](docs/usage.en.md) for full instructions.
@@ -33,7 +33,7 @@ Requires Python 3.12 or newer. Install from PyPI with [uv](https://docs.astral.s
 uv tool install mosscode
 ```
 
-To install the latest development snapshot directly from GitHub: `uv tool install git+https://github.com/yzd05/mosscode.git`. Start MossCode inside any project directory:
+To enable `moss acp` for JetBrains IDEs or Zed, install the `acp` optional extra: `uv tool install "mosscode[acp]"`. To install the latest development snapshot directly from GitHub: `uv tool install git+https://github.com/yzd05/mosscode.git`. Start MossCode inside any project directory:
 
 ```bash
 cd /path/to/project
@@ -44,7 +44,7 @@ Run `moss doctor` (or `moss doctor --ping`) to verify installation, configuratio
 
 ## Configure
 
-Running `moss` for the first time opens an interactive setup wizard (`moss setup --add` appends more providers later). You can follow an existing local Claude Code or Codex setup, or pick a built-in preset for DeepSeek, Kimi, GLM, Qwen, OpenRouter, Anthropic, or OpenAI, storing API keys in the system keyring by default (`moss key set`).
+If a standard API key environment variable is set (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, etc., with optional `MOSSCODE_MODEL` override), MossCode starts immediately with zero config. Otherwise, running `moss` for the first time opens an interactive setup wizard (use `/connect` in-session or `moss setup --add` later). You can follow an existing local Claude Code or Codex setup, connect to local Ollama or LM Studio, or pick a built-in preset, storing API keys in the system keyring by default (`moss key set`) and inspecting active settings via `moss config`.
 
 Minimal `~/.mosscode/config.yaml` when configuring by hand (see [config.example.yaml](config.example.yaml) and [configuration](docs/usage.en.md#configuration)):
 
@@ -66,14 +66,14 @@ moss "summarize the core modules"           # start and send a prompt immediatel
 moss -c                                     # resume the latest session in this directory
 moss --sandbox                              # run with native OS command sandboxing
 moss -p "run tests and summarize failures"  # headless mode (text / json / stream-json)
-moss acp                                    # ACP server for JetBrains IDEs and Zed
+moss acp                                    # ACP server (requires mosscode[acp])
 ```
 
-Type `/help` inside MossCode for all commands and keybindings, including `/plan` (read-only planning), `/swarm` (multi-agent collaboration), `/goal` (run until a condition is met), `/loop` (recurring checks), `/rewind` (roll back files and conversation), `/model` and `/thinking` (switch model and reasoning effort), `@file` (attach files or MCP resources), and `!cmd` (run shell commands directly). See [keys and commands](docs/usage.en.md#keys-and-commands).
+Type `/help` inside MossCode for all commands and keybindings, including `/plan` (read-only planning), `/goal` (run until a condition is met), `/rewind` (roll back files and conversation), `/connect` and `/model` (connect providers and switch models), `/thinking` (adjust reasoning effort), `@file` (attach local files or line ranges), and `!cmd` (run shell commands directly). See [keys and commands](docs/usage.en.md#keys-and-commands).
 
 ## Architecture
 
-Source code lives in `src/mosscode/`. The terminal UI (`tui.py`), headless CLI (`cli.py`), and IDE server (`acp/`) share a single session and agent core (`conversation.py`, `agent.py`), coordinating model protocol adapters (`providers.py`), tools and repository indexing (`tools/`, `repomap.py`), permissions and OS sandboxes (`permissions.py`, `sandbox/`), extensions (`mcp_client.py`, `skills/`, `hooks/`), and sub-agents/worktree teams (`agents/`, `teams/`, `worktree/`).
+Source code lives in `src/mosscode/`. The terminal UI (`tui.py`), headless CLI (`cli.py`), and IDE server (`acp/`) share a single session and agent core (`conversation.py`, `agent.py`), coordinating model protocol adapters (`providers.py`), tools and repository indexing (`tools/`, `repomap.py`), context compaction and memory (`compaction.py`, `memory/`), permissions and OS sandboxes (`permissions.py`, `sandbox/`), extensions (`mcp_client.py`, `skills/`, `hooks/`), and sub-agents/worktrees (`agents/`, `worktree/`).
 
 Run and test from source:
 

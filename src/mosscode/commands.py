@@ -25,9 +25,9 @@ class CommandConflict(ValueError):
 
 
 class Hint(NamedTuple):
-    value: str  # What Tab writes into the input.
+    value: str
     description: str
-    label: str = ""  # Shown in the menu instead of value, e.g. with the argument hint.
+    label: str = ""
 
 
 class CommandUI(Protocol):
@@ -80,21 +80,20 @@ Completer = Callable[[CommandContext], Sequence[tuple[str, str]]]
 
 @dataclass(frozen=True)
 class Command:
-    name: str  # Lower case, without the slash.
-    description: str  # One line, for the menu and /help.
-    usage: str  # "/compact [说明]"
+    name: str
+    description: str
+    usage: str
     kind: Literal["local", "prompt", "skill"]
     aliases: tuple[str, ...] = ()
     argument: Literal["none", "optional", "required"] = "none"
-    argument_hint: str = ""  # Shown after the name in the menu, e.g. "[说明]".
+    argument_hint: str = ""
     hidden: bool = False
-    handler: Handler | None = None  # local
-    template: str = ""  # prompt
-    complete: Completer | None = None  # Argument candidates as (value, description).
-    skill: str = ""  # skill: the SkillDef it runs.
-    # Safe during a run (reads state or stops a task); others wait. Or a test of the argument.
+    handler: Handler | None = None
+    template: str = ""
+    complete: Completer | None = None
+    skill: str = ""
     while_running: bool | Callable[[str], bool] = False
-    details: str = ""  # More lines for /help <command>, e.g. its subcommands.
+    details: str = ""
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -111,10 +110,10 @@ class Command:
 @dataclass(frozen=True)
 class Parsed:
     kind: Literal["empty", "message", "command", "unknown", "shell"]
-    text: str = ""  # message: what goes to the model; shell: the command
+    text: str = ""
     command: Command | None = None
     argument: str = ""
-    word: str = ""  # The command word as typed
+    word: str = ""
 
 
 class CommandRegistry:
@@ -262,7 +261,6 @@ def argument_problem(command: Command, argument: str) -> str | None:
     return None
 
 
-# The key half of /help; the command half comes from the registry.
 KEY_HELP = """按键
 Enter                 发送消息或执行命令
 Shift+Enter / Ctrl+J  换行（也可在行尾输入 \\ 再按 Enter）
@@ -275,8 +273,6 @@ Esc / Ctrl+C          取消正在生成的回复；排队消息放回输入框
 Esc Esc               空闲且输入框为空时打开 /rewind
 授权面板              ↑ / ↓ 选择，Enter 确认，Esc 拒绝本次，Ctrl+C 取消任务
 Ctrl+B                把前台运行的子 Agent 转入后台
-Ctrl+T                展开团队成员面板：Enter 查看对话，x 停止成员
-成员视图              PgUp / PgDn 滚动，← / → 切换成员，Esc 返回
 Ctrl+Q                退出（有后台任务时先确认）
 鼠标滚轮              滚动对话记录
 鼠标拖选              使用终端原生文字选择

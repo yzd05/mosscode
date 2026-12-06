@@ -97,11 +97,15 @@ jobs:
           python-version: ${{ matrix.python }}
           enable-cache: true
           activate-environment: true
-      - name: Install ripgrep
+      - name: Install ripgrep and sandbox dependencies
         shell: bash
         run: |
           case "$RUNNER_OS" in
-            Linux) sudo apt-get install -y ripgrep ;;
+            Linux)
+              sudo apt-get update
+              sudo apt-get install -y ripgrep bubblewrap
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+              ;;
             macOS) brew install ripgrep ;;
             Windows) choco install ripgrep -y --no-progress ;;
           esac

@@ -27,7 +27,6 @@ class RunBudget:
             )
         if self.tokens and self.used_tokens >= self.tokens:
             raise ProviderError(f"本次运行已达到 Token 预算 {self.tokens}。", code="budget_exhausted")
-        # No await between checking and claiming: concurrent agents cannot claim the same request.
         self.used_requests += 1
 
     def record(self, usage) -> None:

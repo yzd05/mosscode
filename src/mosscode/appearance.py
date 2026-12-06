@@ -19,38 +19,24 @@ if TYPE_CHECKING:
 
 TEXT_COLOR = "ansi_default"
 LIGHT_BACKGROUND = is_light()
-# Each accent has a light and a deep shade: the light ones fade into a white background and the deep ones into a
-# black one. Both sets keep at least 4.5:1 contrast on the background they are for.
 TOOL_SUCCESS_COLOR = "#1a7f37" if LIGHT_BACKGROUND else "#8bd5a6"
 PARAMETER_COLOR = "#0969da" if LIGHT_BACKGROUND else "#6fa8ff"
 OPERATION_COLOR = "#9a6700" if LIGHT_BACKGROUND else "#e3b95f"
 ERROR_COLOR = "#cf222e" if LIGHT_BACKGROUND else "#e87983"
 COMMAND_HIGHLIGHT_COLOR = "#1f4fd8" if LIGHT_BACKGROUND else "#3673ff"
-# Green, blue, amber and red already mean success, parameter, in progress and failure, so the
-# color that only says "MossCode" (the prompt marker, the spinner) is the one hue left over.
 BRAND_COLOR = "#8250df" if LIGHT_BACKGROUND else "#b48cff"
-# Supporting text (timings, summaries, key help) is a fixed grey rather than the dim attribute:
-# terminals render dim very differently, and this grey keeps 4.5:1 or more on its background.
 MUTED_COLOR = "#6e7781" if LIGHT_BACKGROUND else "#8b929c"
 RULE_COLOR = "#9ea5ae" if LIGHT_BACKGROUND else "#5c636e"
-# User messages sit on a grey bar, as in Claude Code: a mid grey with near-white
-# text stands out on both dark and light terminal backgrounds.
 USER_MESSAGE_BACKGROUND = "#4a4a4a"
 USER_MESSAGE_COLOR = "#f2f2f2"
 
-# The logo, a comet: per column, how many eighths of a line are filled from the bottom of its two
-# lines. Eighth blocks move the edge by a fraction of a line, which is what makes the curve smooth.
 LOGO_HEIGHTS = (1, 1, 2, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16)
-# The tail fades toward the background and the head is the strongest color, so the head is near white on a dark
-# background and deep blue on a light one.
 LOGO_COLORS = ("#d5dbf0", "#5b7cfa", "#1d2b7a") if LIGHT_BACKGROUND else ("#3b3f55", "#7aa2ff", "#e0e7ff")
 LOGO_LINES = 2
 EIGHTHS = " ▁▂▃▄▅▆▇█"
 STARTUP_TIP = "/help 命令 · @ 引用文件 · ! 执行命令"
 
 
-# Transparent TCSS inherits the parent's painted background. ANSI default means
-# the terminal's own background, and must be preserved by ansi_color=True.
 TERMINAL_CSS = """
 App, Screen, * {
     color: ansi_default !important;
@@ -89,14 +75,12 @@ OptionList:focus > .option-list--option-highlighted {
 """
 
 
-# What Textual composes against; the terminal's own background is what shows.
 BACKGROUND = "#ffffff" if LIGHT_BACKGROUND else "#0c0c0c"
 
 
 def moss_themes() -> tuple[Theme, ...]:
     from textual.theme import Theme
 
-    # Theme colors stay the terminal's own foreground; supporting text gets MUTED_COLOR explicitly.
     variables = {
         name: TEXT_COLOR
         for name in (
@@ -156,7 +140,6 @@ def current_branch(directory: Path) -> str:
         marker = folder / ".git"
         try:
             if marker.is_file():
-                # A worktree or submodule has a file pointing at its real Git directory.
                 marker = folder / marker.read_text(encoding="utf-8").partition("gitdir:")[2].strip()
             head = (marker / "HEAD").read_text(encoding="utf-8").strip()
         except (OSError, UnicodeDecodeError):
@@ -186,7 +169,7 @@ def startup_banner(provider: str) -> Group:
     where = Text(short_path(directory), muted, no_wrap=True, overflow="ellipsis")
     if branch := current_branch(directory):
         where.append("  " + branch)
-    return Group(top, Text(""), where, Text(STARTUP_TIP, muted, no_wrap=True, overflow="ellipsis"))
+    return Group(top, Text(""), where)
 
 
 def compact_notice(event) -> str:

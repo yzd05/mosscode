@@ -31,13 +31,12 @@ max_turns: 40
 | 位置 | 来源 |
 | --- | --- |
 | MossCode 自带 | 内置 |
-| 已安装插件的 `agents/*.md` | 插件，见 [插件](plugins.md) |
 | `~/.claude/agents/*.md` | 用户级（Claude Code 的目录，`claude_directories: true` 时读取） |
 | `~/.mosscode/agents/*.md` | 用户级，所有项目可用 |
 | `<项目>/.claude/agents/*.md` | 项目级（Claude Code 的目录，`claude_directories: true` 时读取） |
 | `<项目>/.mosscode/agents/*.md` | 项目级，随仓库共享 |
 
-同名定义按 内置 < 插件 < 用户 < 项目 覆盖，同一级中 `.mosscode/agents/` 覆盖 `.claude/agents/`，`/agents` 中标出被覆盖的个数。`claude_directories` 的说明见 [Skill](skills.md#存放位置)。同一目录中两个文件写了同一个 `name` 时，按文件名排序靠前的生效，另一个列为问题。
+同名定义按 内置 < 用户 < 项目 覆盖，同一级中 `.mosscode/agents/` 覆盖 `.claude/agents/`，`/agents` 中标出被覆盖的个数。`claude_directories` 的说明见 [Skill](skills.md#存放位置)。同一目录中两个文件写了同一个 `name` 时，按文件名排序靠前的生效，另一个列为问题。
 
 定义在会话开始时加载一次；修改文件后 `/agents reload` 重新加载，下一次请求起生效。
 

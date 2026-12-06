@@ -10,8 +10,6 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from .plugins import Plugin, PluginError, PluginRef, resolve
-
 
 class MCPConfigError(ValueError):
     pass
@@ -33,9 +31,9 @@ class ServerConfig:
     env: dict[str, str] = field(default_factory=dict, repr=False)
     url: str | None = field(default=None, repr=False)
     headers: dict[str, str] = field(default_factory=dict, repr=False)
-    timeout: float = DEFAULT_TIMEOUT  # One tool call.
-    startup_timeout: float | None = None  # Connect + discovery; None uses the manager default.
-    trust_read_only_hint: bool = False  # Treat readOnlyHint tools as read-only tools.
+    timeout: float = DEFAULT_TIMEOUT
+    startup_timeout: float | None = None
+    trust_read_only_hint: bool = False
 
 
 @dataclass(frozen=True)
@@ -51,24 +49,6 @@ def tool_name(server: str, tool: str) -> str:
     digest = hashlib.sha256(json.dumps([server, tool]).encode()).hexdigest()[:12]
     clean = lambda value: re.sub(r"[^A-Za-z0-9_]", "_", value)
     return f"mcp__{clean(server)[:16]}__{clean(tool)[:22]}_{digest}"
-
-
-def prompt_command_name(server: str, prompt: str) -> str:
-    """Deterministic lowercase command name matching commands.NAME (r'[a-z][a-z0-9_-]*', <= 64 chars)."""
-    s, p = server.lower(), prompt.lower()
-    name = f"mcp__{s}__{p}"
-    if (
-        len(name) <= 64
-        and re.fullmatch(r"[a-z0-9_-]+", s)
-        and re.fullmatch(r"[a-z0-9_-]+", p)
-        and "__" not in s
-        and "__" not in p
-        and (server, prompt) == (s, p)
-    ):
-        return name
-    digest = hashlib.sha256(json.dumps([server, prompt]).encode()).hexdigest()[:12]
-    clean = lambda value: re.sub(r"[^a-z0-9_-]", "_", value)
-    return f"mcp__{clean(s)[:16]}__{clean(p)[:22]}_{digest}"
 
 
 def config_paths(root: Path, user_path: Path | None = None):
@@ -178,7 +158,7 @@ def _server(name, raw):
                 or parsed.fragment
             ):
                 raise ValueError
-            _ = parsed.port  # Raises ValueError for a port out of range.
+            _ = parsed.port
         except ValueError:
             raise MCPConfigError("url 必须是无嵌入凭据和 fragment 的 HTTP(S) 地址。") from None
         headers = _expand(raw.get("headers", {}), "headers")
@@ -194,8 +174,6 @@ def _server(name, raw):
 def _read_mcp_json(
     path: Path,
     label: str | None = None,
-    plugin: PluginRef | None = None,
-    project: Path | None = None,
     *,
     content: bytes | None = None,
 ) -> tuple[dict, list[str]]:
@@ -209,17 +187,15 @@ def _read_mcp_json(
         if not content:
             return {}, []
         raw = json.loads(content)
-        servers = raw.get("mcpServers", raw if plugin is not None else None) if isinstance(raw, dict) else None
+        servers = raw.get("mcpServers") if isinstance(raw, dict) else None
         if not isinstance(servers, dict):
             raise ValueError
     except (OSError, UnicodeError, ValueError):
         return {}, [f"MCP 配置 {label}：无法读取有效 UTF-8 JSON 或缺少 mcpServers 对象，已忽略。"]
-    return _convert_mcp_json(servers, label, plugin, project)
+    return _convert_mcp_json(servers, label)
 
 
-def _convert_mcp_json(
-    servers: dict, label: str, plugin: PluginRef | None = None, project: Path | None = None
-) -> tuple[dict, list[str]]:
+def _convert_mcp_json(servers: dict, label: str) -> tuple[dict, list[str]]:
     converted, notices = {}, []
     for name, entry in servers.items():
         if not isinstance(name, str) or not re.fullmatch(SERVER_NAME, name):
@@ -228,12 +204,6 @@ def _convert_mcp_json(
         if not isinstance(entry, dict):
             notices.append(f"MCP {name} 不可用：Server 配置必须是对象。")
             continue
-        if plugin is not None:
-            try:
-                entry = plugin.substitute_all(entry, project)
-            except PluginError as exc:
-                notices.append(f"MCP {name} 不可用：{exc}。")
-                continue
         kind = entry.get("type", "stdio" if "command" in entry else None)
         if kind not in {"stdio", "http"}:
             notices.append(f"MCP {name} 不可用：{label} 中的传输方式 {kind!s} 不受支持（支持 stdio、http）。")
@@ -241,7 +211,6 @@ def _convert_mcp_json(
         keys = {"command", "args", "env"} if kind == "stdio" else {"url", "headers"}
         item = {"type": kind, **{k: entry[k] for k in keys | OPTIONS if k in entry}}
         try:
-            # Claude Code expands variables in these fields too, not only env/headers.
             if isinstance(item.get("command"), str):
                 item["command"] = substitute_env(item["command"])
             if isinstance(item.get("url"), str):
@@ -255,69 +224,21 @@ def _convert_mcp_json(
     return converted, notices
 
 
-def _plugin_servers(plugin: Plugin, root: Path) -> tuple[dict, list[str]]:
-    """A plugin's .mcp.json files, the servers in its plugin.json and its mcp.yaml, in that order. Its stdio
-    servers also get the plugin's directories as environment variables."""
-    ref, merged, notices = plugin.ref, {}, []
-    for path in plugin.mcp_json:
-        servers, issues = _read_mcp_json(path, f"插件 {plugin.name} 的 {path.name}", ref, root)
-        merged.update(servers)
-        notices += issues
-    if plugin.mcp_inline:
-        servers, issues = _convert_mcp_json(dict(plugin.mcp_inline), f"插件 {plugin.name} 的 plugin.json", ref, root)
-        merged.update(servers)
-        notices += issues
-    if plugin.mcp_yaml is not None:
-        try:
-            raw, _ = _read(plugin.mcp_yaml)
-        except MCPConfigError as exc:
-            notices.append(f"插件 {plugin.name}：{exc}")
-            raw = {}
-        for name, entry in raw.items():
-            try:
-                merged[name] = ref.substitute_all(entry, root)
-            except PluginError as exc:
-                notices.append(f"MCP {name} 不可用：{exc}。")
-    for entry in merged.values():
-        if isinstance(entry, dict) and entry.get("type", "stdio") == "stdio":
-            env = entry.get("env", {})
-            entry["env"] = {**ref.env(root), **env} if isinstance(env, dict) else env
-    return merged, notices
-
-
-def plugin_servers(plugin: Plugin, root: Path) -> tuple[list[ServerConfig], list[str]]:
-    """One plugin's servers, for showing it before installing and in /plugins."""
-    raw, notices = _plugin_servers(plugin, root)
-    servers = []
-    for name, entry in raw.items():
-        try:
-            servers.append(_server(name, entry))
-        except MCPConfigError as exc:
-            notices.append(f"MCP {name} 不可用：{exc}")
-    return servers, notices
-
-
 def load_mcp_settings(
     root: Path,
     *,
     user_path: Path | None = None,
-    plugins: tuple[Plugin, ...] | None = None,
     project: "ProjectMCP | bool" = True,
 ) -> MCPSettings:
-    """Lowest first: plugins (plugins.yaml order), user mcp.yaml, .mcp.json when imported, project mcp.yaml.
-    plugins: None reads the installed ones. project=False leaves out everything the project's files supply (its
-    mcp.yaml and .mcp.json, even when the user's file imports the latter) because the user has not trusted it."""
+    """Lowest first: user mcp.yaml, .mcp.json when imported, project mcp.yaml.
+    project=False leaves out everything the project's files supply (its mcp.yaml and .mcp.json,
+    even when the user's file imports the latter) because the user has not trusted it."""
     user_file, _ = config_paths(root, user_path)
     user, _ = _read(user_file)
     own = project_mcp(root, user_path=user_path) if project is True else project
-    merged, notices = {}, []
-    for plugin in resolve(plugins, root=root):
-        servers, issues = _plugin_servers(plugin, root)
-        merged.update(servers)
-        notices += issues
-    merged.update(user)
+    merged, notices = dict(user), []
     if own:
-        merged.update(own.servers)  # Replace the complete server, never merge transport fields.
+        merged.update(own.servers)
         notices += own.notices
     servers = []
     for name, raw in merged.items():
@@ -335,8 +256,8 @@ class ProjectMCP:
     has trusted this exact content; any edit to either file asks again."""
 
     root: Path
-    files: tuple[Path, ...] = ()  # The files that contribute, for the confirmation text.
-    servers: dict = field(default_factory=dict, repr=False)  # Raw entries by name, before ${VAR} substitution.
+    files: tuple[Path, ...] = ()
+    servers: dict = field(default_factory=dict, repr=False)
     digest: str = ""
     notices: tuple[str, ...] = ()
 

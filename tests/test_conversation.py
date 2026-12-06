@@ -107,7 +107,6 @@ async def test_fork_skill_stops_owned_background_commands_on_completion_and_canc
     )
     sleep_cmd = f'"{sys.executable}" -c "import time; time.sleep(30)"'
 
-    # Case 1: Forked skill completes while its background command is still running -> command is stopped.
     class CompletingForkProvider:
         def __init__(self):
             self.turn = 0
@@ -139,7 +138,6 @@ async def test_fork_skill_stops_owned_background_commands_on_completion_and_canc
     assert len(cmd_tasks_1) == 1 and cmd_tasks_1[0].status == "cancelled"
     await conv1.close()
 
-    # Case 2: Forked skill is cancelled mid-flight while its background command is running -> command is stopped.
     second_turn_started = asyncio.Event()
 
     class HangingForkProvider:
@@ -205,7 +203,6 @@ async def test_runtime_factory_assembles_workspace_conversation_and_acp_switch_m
     assert (
         enriched.model == "claude-sonnet-4-6" and enriched.catalog is not None and enriched.context_window is not None
     )
-    # Explicit user context_window (not from_catalog) is preserved across model override.
     preserved = with_model(p2, "o4-mini", home=home)
     assert preserved.model == "o4-mini" and preserved.context_window == 256_000
 

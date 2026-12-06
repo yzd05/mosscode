@@ -250,21 +250,163 @@ def test_run_budget_accepts_only_nonnegative_request_and_token_limits(tmp_path, 
         load_settings(path)
 
 
-def test_team_max_members_defaults_to_six_and_validates_one_to_sixteen(tmp_path):
-    default_settings = load_settings(write_config(tmp_path))
-    assert default_settings.team_max_members == 6
+def test_retired_team_and_coordinator_keys_are_accepted_and_ignored(tmp_path):
+    path = write_config(tmp_path)
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw["team_max_members"] = 6
+    raw["teammate_mode"] = "auto"
+    raw["coordinator_mode"] = False
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    loaded = load_settings(path)
+    assert len(loaded.providers) == 1
 
-    for valid in (1, 6, 12, 16):
-        path = write_config(tmp_path)
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-        raw["team_max_members"] = valid
-        path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-        assert load_settings(path).team_max_members == valid
 
-    for invalid in (0, 17, -1, True, "6"):
-        path = write_config(tmp_path)
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-        raw["team_max_members"] = invalid
-        path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-        with pytest.raises(ConfigError, match="team_max_members"):
-            load_settings(path)
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ({"name": "cc", "preset": "claude-cli"}, "preset: claude-cli"),
+        ({"name": "cx", "preset": "codex-cli"}, "preset: codex-cli"),
+        ({"name": "cp", "preset": "copilot"}, "preset: copilot"),
+        ({"name": "cc", "protocol": "cli-claude", "model": "claude-sonnet-4-6"}, "protocol: cli-claude"),
+        ({"name": "cx", "protocol": "cli-codex", "model": "gpt-5.6"}, "protocol: cli-codex"),
+        (
+            {
+                "name": "cp",
+                "protocol": "openai-chat-completions",
+                "model": "gpt-4.1",
+                "auth_type": "github-copilot",
+                "api_key": "tok",
+            },
+            "auth_type: github-copilot",
+        ),
+    ],
+)
+def test_retired_subscription_presets_protocols_and_auth_types_fail_with_migration_guidance(tmp_path, entry, expected):
+    path = tmp_path / "retired.yaml"
+    path.write_text(yaml.safe_dump({"providers": [entry]}), encoding="utf-8")
+    with pytest.raises(ConfigError, match=expected) as exc_info:
+        load_settings(path, tmp_path)
+    assert "已移除" in str(exc_info.value)
+
+
+async def test_custom_gateway_model_id_with_models_prefix_is_sent_verbatim(tmp_path):
+    import json
+
+    import httpx2
+    import openai
+
+    from mosscode.messages import ContentBlock, Message
+    from mosscode.providers import ChatCompletionsProvider
+
+    model_id = "models/gemini-project-alias"
+    cfg_path = tmp_path / "custom-models-prefix.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_provider": "local",
+                "providers": [
+                    {
+                        "name": "local",
+                        "protocol": "openai-chat-completions",
+                        "base_url": "http://127.0.0.1:8123/v1",
+                        "auth_type": "none",
+                        "model": model_id,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_settings(cfg_path, tmp_path).select("local")
+    assert cfg.model == model_id
+
+    sent: list[str] = []
+
+    def handle(request):
+        sent.append(json.loads(request.content)["model"])
+        frame = {
+            "id": "chatcmpl-test",
+            "created": 1,
+            "object": "chat.completion.chunk",
+            "model": model_id,
+            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
+        }
+        return httpx2.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text=f"data: {json.dumps(frame)}\n\ndata: [DONE]\n\n",
+        )
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    sdk = openai.AsyncOpenAI(api_key="mock", base_url=cfg.base_url, http_client=http, max_retries=0)
+    provider = ChatCompletionsProvider(cfg, sdk)
+    try:
+        _ = [event async for event in provider.stream([Message("user", (ContentBlock("text", "hi"),))], "")]
+        assert sent == [model_id]
+    finally:
+        await provider.close()
+
+
+def test_config_command_prints_read_only_summary(tmp_path):
+    from mosscode import config_command
+
+    path = write_config(tmp_path)
+    lines: list[str] = []
+    errs: list[str] = []
+    rc = config_command.main(["--config", str(path)], home=tmp_path, write=lines.append, err_write=errs.append)
+    assert rc == 0 and not errs
+    joined = "\n".join(lines)
+    assert str(path) in joined
+    assert "[当前使用]" in joined
+    assert "/connect" in joined
+
+    rc_missing = config_command.main(
+        ["--config", str(tmp_path / "missing.yaml")],
+        home=tmp_path,
+        write=lines.append,
+        err_write=errs.append,
+    )
+    assert rc_missing == 1 and errs
+
+
+def test_zero_config_env_startup_priority_model_override_and_explicit_config_fail_closed(tmp_path, monkeypatch, capsys):
+    from mosscode import cli, config_command, doctor
+    from mosscode.config import settings_from_env
+    from mosscode.credentials import child_environment, protect, redact
+
+    monkeypatch.chdir(tmp_path)
+    assert settings_from_env({}, tmp_path) is None
+
+    env = {
+        "DEEPSEEK_API_KEY": "env-deepseek-token-123456",
+        "ANTHROPIC_API_KEY": "sk-test-do-not-show-123",
+        "MOSSCODE_MODEL": "claude-opus-5-5",
+    }
+    synthesized = settings_from_env(env, tmp_path)
+    assert synthesized is not None and synthesized.source is None
+    assert synthesized.default_provider == "anthropic"
+    assert [(p.name, p.model) for p in synthesized.providers] == [
+        ("anthropic", "claude-opus-5-5"),
+        ("deepseek", "deepseek-flash"),
+    ]
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "env-deepseek-token-123456")
+    cli.main(["--list-providers"])
+    assert "deepseek: openai-chat-completions / deepseek-flash" in capsys.readouterr().out
+
+    protect(settings_from_env(home=tmp_path))
+    assert "env-deepseek-token-123456" not in redact("key=env-deepseek-token-123456")
+    stripped = child_environment({"DEEPSEEK_API_KEY": "env-deepseek-token-123456", "PATH": "/bin"})
+    assert stripped is not None and "DEEPSEEK_API_KEY" not in stripped
+
+    cfg_lines: list[str] = []
+    assert config_command.main([], home=tmp_path, write=cfg_lines.append, err_write=cfg_lines.append) == 0
+    assert any("环境变量零配置模式" in line for line in cfg_lines)
+
+    doc_items = doctor.check_config(cwd=tmp_path, home=tmp_path)
+    assert all(item.level != doctor.ERROR for item in doc_items)
+    assert any("环境变量零配置模式" in item.text for item in doc_items)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--config", str(tmp_path / "missing.yaml"), "--list-providers"])
+    assert exc_info.value.code == 1

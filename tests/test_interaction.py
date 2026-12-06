@@ -93,14 +93,12 @@ async def test_multiline_keys_backslash_paste_and_history():
         await asyncio.wait_for(app._reply_task, 5)
         assert provider.requests[0][-1].text == "a\nb\nc\nd"
         assert [e.body for e in app.query(ChatEntry) if e.speaker == "You"] == ["a\nb\nc\nd"]
-        # Pasted lines stay as they are and do not submit (the driver posts paste to the app).
         app.post_message(events.Paste("第一行\n第二行"))
         await pilot.pause()
         assert field.value == "第一行\n第二行" and len(provider.requests) == 1
         await pilot.press("enter")
         await asyncio.wait_for(app._reply_task, 5)
         assert provider.requests[1][-1].text == "第一行\n第二行"
-        # ↑ on the first row browses history; ↓ past the newest restores the draft.
         field.value = "草稿"
         await pilot.press("up")
         assert field.value == "第一行\n第二行"
@@ -109,13 +107,12 @@ async def test_multiline_keys_backslash_paste_and_history():
         assert field.value == "a\nb\nc\nd" and field.cursor_location == (3, 1)
         field.move_cursor((0, 0))
         await pilot.press("down")
-        assert field.value == "a\nb\nc\nd" and field.cursor_location[0] == 1  # Moves within the text.
+        assert field.value == "a\nb\nc\nd" and field.cursor_location[0] == 1
         field.move_cursor(field.document.end)
         await pilot.press("down")
         assert field.value == "第一行\n第二行"
         await pilot.press("down")
         assert field.value == "草稿"
-        # With command hints open, ↑/↓ select hints instead of history.
         field.value = "/"
         await pilot.pause()
         assert app._hint_choices
@@ -135,10 +132,8 @@ async def test_history_steps_through_recalled_commands_without_opening_hints():
             await pilot.press(key)
             steps.append((field.value, bool(app._hint_choices)))
         assert steps == [("/permissions", False), ("/help", False), ("/permissions", False), ("abc", False)]
-        # Editing a recalled command brings its hints back.
         await pilot.press("up", "backspace")
         assert field.value == "/permission" and app._hint_choices
-        # Enter on an unedited recalled command runs it instead of completing a hint.
         await pilot.press("escape")
         field.value = ""
         await pilot.press("up", "up", "enter")
@@ -197,7 +192,6 @@ async def test_up_takes_queued_messages_back_without_interrupting(tmp_path):
         assert field.value == "改用 b\n\n再补充\n一行"
         assert not app.conversation.queued and not queue.display and "已排队" not in status(app)
         assert app._task_running and not app._reply_task.cancelling()
-        # With the queue empty, ↑ on the top row browses input history again.
         field.move_cursor((0, 0))
         await pilot.press("up")
         await pilot.pause()
@@ -244,7 +238,6 @@ async def test_cancel_returns_queue_to_input_and_commands_are_not_queued(tmp_pat
         await pilot.press("enter")
         await pilot.pause()
         field.value = "草稿"
-        # The first Esc only withdraws the queue; the running task keeps going.
         await pilot.press("escape")
         await pilot.pause()
         assert field.value == "稍后再做\n\n草稿" and not conv.queued
@@ -284,7 +277,6 @@ def test_diff_rows_number_color_separate_hunks_and_truncate():
     assert "    3 - line 3" in plain and "    3 + line three" in plain
     assert "   30 - line 30" in plain and "   30 + line thirty" in plain
     assert "⋯" in plain and "---" not in plain and "@@" not in plain
-    # The line number is secondary; the color marks only the changed line.
     styles = {text.plain[s.start : s.end].strip(): str(s.style) for s in text.spans}
     assert styles["- line 3"] == ERROR_COLOR and styles["+ line three"] == TOOL_SUCCESS_COLOR
     assert styles["3"] == styles["30"] == MUTED_COLOR and "line 2" not in styles
@@ -357,11 +349,9 @@ async def test_status_shows_context_against_the_window_and_the_cache_hit_rate(tm
         await asyncio.wait_for(app._reply_task, 5)
         await pilot.pause()
         usage = "上下文 约 9K / 1M（1%） · 缓存命中 33%"
-        # Usage sits at the right edge of the row, apart from the items on the left.
         shown = app.query_one("#status", Static).render()
         assert status(app).startswith("默认权限 (Shift+Tab 切换)  ") and status(app).endswith("  " + usage)
         assert shown.cell_length == app.query_one("#status").content_size.width
-        # Too narrow for a gap: it follows the other items as one more of them.
         await pilot.resize_terminal(44, 30)
         await pilot.pause()
         assert status(app) == "默认权限 · " + usage
@@ -373,7 +363,7 @@ async def test_status_names_the_model_once_the_banner_is_out_of_date():
 
     app = MossCodeApp(Conversation(FakeProvider()), "test", settings=TWO, model="model-a", provider_factory=factory)
     async with app.run_test(size=(100, 30)) as pilot:
-        await app.query_one("#banner").remove()  # Committed to the scrollback, as in the inline mode.
+        await app.query_one("#banner").remove()
         await send(app, pilot, "/model other")
         assert app.provider_name == "other" and " · other" in status(app)
 
@@ -385,7 +375,6 @@ async def test_clear_starts_fresh_context_and_keeps_mode(tmp_path):
     app = MossCodeApp(conv, "Demo")
 
     def reminders(index, since=0):
-        # What the request tells beyond its first `since` messages, which an earlier request already carried.
         told = [m.text for m in provider.requests[index][0][since:] if m.synthetic == REMINDER]
         assert all(s.kind == "environment" for s in provider.requests[index][1].supplements)
         return ["system-reminder" for t in told if t.startswith("<system-reminder>")]
@@ -405,7 +394,7 @@ async def test_clear_starts_fresh_context_and_keeps_mode(tmp_path):
         await send(app, pilot, "问题三")
         await asyncio.wait_for(app._reply_task, 5)
         assert [m.text for m in provider.requests[2][0]][0] == "问题三" and len(provider.requests[2][0]) == 2
-        assert reminders(2) == ["system-reminder"]  # The fresh context hears the plan rules again.
+        assert reminders(2) == ["system-reminder"]
 
 
 async def test_clear_is_refused_while_the_loop_is_busy():
@@ -433,7 +422,6 @@ async def test_model_switch_by_argument_and_panel_keeps_history():
         assert "可用：test、other" in str(app.query(".local-note")[-1].render()) and not created
         await send(app, pilot, "/model other")
         assert first.closed and [name for name, _ in created] == ["other"]
-        # The banner is still on screen and shows the new model, so the status bar need not.
         assert app.provider_name == app._banner_provider == "other"
         assert "other" not in status(app)
         await send(app, pilot, "again")
@@ -467,7 +455,6 @@ def capturing_client(protocol):
     return client, seen
 
 
-# History as set_provider leaves it: protocol-native blocks stripped.
 PORTABLE_HISTORY = [
     Message("user", (ContentBlock("text", "读 a"),)),
     Message("assistant", (ContentBlock("text", "先读"),), tool_calls=(ToolCall("c1", "read_file", '{"path": "a"}'),)),
@@ -509,7 +496,7 @@ async def test_anthropic_rebuilds_tool_use_and_merges_same_role_turns():
     assert [b["type"] for b in turns[1]["content"]] == ["text", "tool_use"]
     assert turns[1]["content"][1] == {"type": "tool_use", "id": "c1", "name": "read_file", "input": {"path": "a"}}
     assert [b["type"] for b in turns[2]["content"]] == ["tool_result", "text"]
-    assert [b["type"] for b in turns[3]["content"]] == ["tool_use"]  # No empty text block.
+    assert [b["type"] for b in turns[3]["content"]] == ["tool_use"]
     assert turns[4]["content"][0]["tool_use_id"] == "c2"
 
 
@@ -550,7 +537,7 @@ def test_json_outputs_one_result_object(monkeypatch, capsys):
     assert result["type"] == "result" and result["subtype"] == "completed" and result["is_error"] is False
     assert result["result"] == "partial" and result["num_turns"] == 1 and result["model"] == "model-a"
     assert result["permission_mode"] == "default" and result["usage"]["requests"] == 1
-    assert isinstance(result["duration_ms"], int) and result["total_cost_usd"] is None  # No usage, no price.
+    assert isinstance(result["duration_ms"], int) and result["total_cost_usd"] is None
 
 
 def test_stream_json_lines_include_tools_in_order(monkeypatch, capsys):

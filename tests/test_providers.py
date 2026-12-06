@@ -317,7 +317,6 @@ async def test_http_error_retry_policy_no_secret_leak(protocol, cls, frames, pat
         assert "private-test-key" not in str(error.value)
         assert str(status) in str(error.value)
         transient = status in {429, 500}
-        # Transient failures retry up to max_retries; client errors fail at once.
         assert len(requests) == (3 if transient else 1)
         retries = [e for e in events if isinstance(e, Retrying)]
         assert [(e.attempt, e.max_attempts) for e in retries] == ([(1, 2), (2, 2)] if transient else [])
@@ -347,7 +346,6 @@ async def test_output_budget_exhaustion_continues_then_stops_with_text_preserved
         assert (
             isinstance(stopped, RunStopped) and stopped.reason == "max_tokens" and "已自动续写 3 次" in stopped.notice
         )
-        # Every cut piece is kept, each followed by the request to go on; the service accepts that history.
         assert [m.role for m in conv.history] == ["user", "assistant"] * 4
         assert [m.synthetic for m in conv.history if m.role == "user"] == [None, "continue", "continue", "continue"]
         assert [m.text for m in conv.history if m.role == "assistant"] == ["你好"] * 4
@@ -369,9 +367,6 @@ async def test_responses_incomplete_for_other_reasons_stays_an_error():
         assert conv.history == ()
     finally:
         await provider.close()
-
-
-# Images ---------------------------------------------------------------------------------------
 
 
 class Captured(Exception):
@@ -498,7 +493,7 @@ async def test_models_without_image_input_get_alt_text_instead(cls, protocol, op
 
 
 async def test_only_the_latest_twenty_images_are_sent():
-    refs = [picture((i, 0, 0), f"{i}.png") for i in range(21)]  # With the user's image, 22 in all.
+    refs = [picture((i, 0, 0), f"{i}.png") for i in range(21)]
     results = tuple(ToolResult(f"c{i}", "read_file", f"{i}.png", images=(ref,)) for i, ref in enumerate(refs))
     turns = (await request(AnthropicProvider, "anthropic-messages", image_history(*results)))["messages"]
     body = json.dumps(turns, ensure_ascii=False)
@@ -518,7 +513,7 @@ async def test_images_are_encoded_once_and_a_lost_file_becomes_text(tmp_path):
     history = image_history(ToolResult("c1", "read_file", "a.png", images=(stored,)))
     provider = AnthropicProvider(ProviderConfig("p", "anthropic-messages", "m", max_retries=0), SimpleNamespace())
     await request(AnthropicProvider, "anthropic-messages", history, provider=provider)
-    path.unlink()  # Already encoded: the next request needs no file.
+    path.unlink()
     history[2] = Message("tool", (), tool_results=(ToolResult("c1", "read_file", "a.png", images=(stored, gone)),))
     turns = (await request(AnthropicProvider, "anthropic-messages", history, provider=provider))["messages"]
     content = turns[2]["content"][0]["content"]

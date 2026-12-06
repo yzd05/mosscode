@@ -11,7 +11,6 @@ import codecs
 import functools
 import sys
 
-# Code pages in which a character may take two bytes, so a cut can split one (Python's names: cp936 is gbk).
 DOUBLE_BYTE = frozenset({"cp932", "gbk", "cp949", "cp950"})
 LINE_HOLD = 4096
 _CONSOLE = object()
@@ -46,8 +45,6 @@ def _aligned(line: bytes, encoding: str) -> bytes:
             skip += 1
         return line[skip:]
     if codecs.lookup(encoding).name in DOUBLE_BYTE:
-        # A trail byte cannot be told from a lead byte by itself. Windows' own messages are GB2312-style text, whose
-        # trail bytes are high too: an odd run of high bytes at the start then begins with half a character.
         run = next((index for index, byte in enumerate(line) if byte < 0x80), len(line))
         return line[run % 2 :]
     return line
@@ -79,7 +76,6 @@ def _text(data: bytes, encoding: str | None, *, cut: bool, final: bool) -> tuple
             except UnicodeDecodeError:
                 continue
         else:
-            # Neither fits (binary output, a broken stream): UTF-8 with replacement, as on every other system.
             text, held = _decode(line, "utf-8", cut=cut and first, final=final or not last, errors="replace")
         parts.append(text)
     return "".join(parts), held

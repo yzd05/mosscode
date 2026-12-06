@@ -34,8 +34,8 @@ from mcp.shared.message import SessionMessage
 
 logger = logging.getLogger(__name__)
 
-MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB cap per message payload/line.
-MAX_HEADER_BYTES = 8 * 1024  # 8 KiB cap per header block.
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+MAX_HEADER_BYTES = 8 * 1024
 
 FramingMode = Literal["auto", "jsonl", "content-length"]
 WireFraming = Literal["jsonl", "content-length"]
@@ -103,7 +103,6 @@ def _next_frame(buf: bytearray) -> _ParsedFrame | None:
 
         first_nl = buf.find(b"\n")
         if first_nl == -1:
-            # Check header block cap early if the prefix already starts a header.
             colon = buf.find(b":")
             if colon > 0 and bytes(buf[:colon]).strip().lower() in (b"content-length", b"content-type"):
                 if len(buf) > MAX_HEADER_BYTES:
@@ -361,12 +360,10 @@ async def adaptive_stdio_client(
                             with suppress(anyio.ClosedResourceError):
                                 await read_stream_writer.send(SessionMessage(message))
 
-                    # Handle EOF: retry if strict Content-Length server closed stdout on JSONL initialize.
                     if state.can_retry and state.pending_init is not None and not state.received_valid:
                         _trigger_retry()
                         return
 
-                    # Check leftover bytes at EOF.
                     trailing = bytes(buf).strip(b"\r\n")
                     if trailing:
                         first_nl = trailing.find(b"\n")
@@ -388,13 +385,11 @@ async def adaptive_stdio_client(
 
             async def stdin_writer() -> None:
                 try:
-                    # On retry, replay the buffered initialize request immediately in Content-Length mode.
                     if not state.can_retry and state.pending_init is not None:
                         replay = state.pending_init
                         state.pending_init = None
                         await process.stdin.send(_encode_message(replay, state.write_mode))
 
-                    # On the initial auto-detect attempt, hold after sending initialize until framing settles.
                     if state.can_retry:
                         try:
                             first_msg = await write_stream_reader.receive()

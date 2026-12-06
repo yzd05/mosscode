@@ -87,7 +87,6 @@ def test_event_mapper_streams_deltas_and_buffers_notices_inside_code_fences(tmp_
     open_fence = mapper.map_event(Delta("text", "```python\nprint(1)\n"))
     assert len(open_fence) == 1 and isinstance(open_fence[0], AgentMessageChunk)
 
-    # Notice inside an open markdown fence is buffered so it does not split syntax.
     assert mapper.map_event(Notice("queued notice")) == []
     assert mapper.map_event(Retrying(1, 2, 1.5, "限流")) == []
     assert mapper.map_event(ReplyRetry("空回复", 1, 2)) == []
@@ -126,7 +125,6 @@ def test_event_mapper_produces_diff_and_locations_for_edit_and_write(tmp_path):
     assert running_updates[0].locations and running_updates[0].locations[0].line == 2
     assert Path(running_updates[0].locations[0].path) == target.resolve()
 
-    # Apply the edit before emitting finished phase, as execute_batch does.
     target.write_text("line1\nnew\nline3\n", encoding="utf-8", newline="\n")
     result_edit = ToolResult("c1", "edit_file", "ok", details={"path": str(target.resolve()), "diff": "@@ ..."})
     finished_updates = mapper.map_event(ToolProgress(call_edit, "finished", result_edit, 0.1))
@@ -138,7 +136,6 @@ def test_event_mapper_produces_diff_and_locations_for_edit_and_write(tmp_path):
     assert diffs[0].old_text == "line1\nold\nline3\n"
     assert diffs[0].new_text == "line1\nnew\nline3\n"
 
-    # New file via write_file sets old_text=None.
     created_file = tmp_path / "new.txt"
     call_write = ToolCall("c2", "write_file", '{"path": "new.txt", "content": "hello\\n"}')
     mapper.map_event(ToolProgress(call_write, "running"))
@@ -152,7 +149,6 @@ def test_event_mapper_produces_diff_and_locations_for_edit_and_write(tmp_path):
     assert write_diffs[0].old_text is None
     assert write_diffs[0].new_text == "hello\n"
 
-    # Batch edit_file(edits=[...]) produces structured diff preview and starting line on approval too.
     batch_file = tmp_path / "batch.py"
     batch_file.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8", newline="\n")
     call_batch = ToolCall(
@@ -206,7 +202,6 @@ def test_approval_tool_call_update_correlates_by_call_id_and_source(tmp_path):
     diffs = [c for c in (update.content or ()) if isinstance(c, FileEditToolCallContent)]
     assert len(diffs) == 1 and diffs[0].new_text == "after"
 
-    # Network proxy request during execute_command gets distinct card id.
     net_req = ApprovalRequest(
         id="net1",
         call_id="cmd-9",
@@ -226,7 +221,7 @@ def test_commands_modes_config_options_plans_stop_reasons_and_replay(tmp_path):
         encoding="utf-8",
         newline="\n",
     )
-    catalog = SkillCatalog.load(tmp_path, tmp_path / "home", plugins=())
+    catalog = SkillCatalog.load(tmp_path, tmp_path / "home")
     assert "deploy" in catalog.skills
     registry, skipped = BUILTIN.with_skills(catalog)
     assert skipped == ()
@@ -292,7 +287,6 @@ def test_split_code_fences_across_delta_chunks_and_reset_on_stop(tmp_path):
     assert len(u2) == 1 and u2[0].content.text == "`py\ncode\n``"
     assert mapper._fence_open is True
 
-    # Notice arriving before the closing backtick is buffered.
     assert mapper.map_event(Notice("split fence notice")) == []
 
     u3 = mapper.map_event(Delta("text", "`\n"))
@@ -301,7 +295,6 @@ def test_split_code_fences_across_delta_chunks_and_reset_on_stop(tmp_path):
     assert "split fence notice" in u3[1].content.text
     assert mapper._fence_open is False
 
-    # Unclosed fence with no buffered notices still resets on RunStopped / flush_notices.
     mapper.map_event(Delta("text", "```python\nx = 1\n"))
     assert mapper._fence_open is True
     mapper.map_event(RunStopped("completed", "", 1))
@@ -372,17 +365,15 @@ def test_acp_markdown_formatting_for_help_and_reports(tmp_path):
         encoding="utf-8",
         newline="\n",
     )
-    catalog = SkillCatalog.load(tmp_path, tmp_path / "home", plugins=())
+    catalog = SkillCatalog.load(tmp_path, tmp_path / "home")
     registry, _ = BUILTIN.with_skills(catalog)
 
     overview = format_help_markdown(registry, "", catalog)
     assert "### 可用命令" in overview
     assert "#### 会话与上下文\n\n- `/help [命令]`" in overview
     assert "#### Skill 与提示词命令\n\n" in overview
-    # Verbose multi-sentence skill prompt is summarized in overview and autocomplete.
     assert "Explain a topic like I'm a 5 year old." in overview
     assert "Use when the user types" not in overview
-    # Terminal-only commands and keybindings are excluded from ACP /help.
     assert "`/exit`" not in overview
     assert "`/resume [ID]`" not in overview
     assert "`/rewind`" not in overview
@@ -393,12 +384,10 @@ def test_acp_markdown_formatting_for_help_and_reports(tmp_path):
     eli5_cmd = next(c for c in cmd_update.available_commands if c.name == "eli5")
     assert eli5_cmd.description == "Explain a topic like I'm a 5 year old."
 
-    # Detailed /help <skill> preserves full description with HTML angle brackets escaped.
     detail = format_help_markdown(registry, "eli5", catalog)
     assert "### `/eli5 [参数]`" in detail
     assert r"\<topic\>" in detail
 
-    # Terminal-only command query gives ACP-specific guidance, while /rename is available in ACP.
     assert "`/rename <标题>`" in overview
     assert "`/fork [标题]`" not in overview
     excluded_help = format_help_markdown(registry, "resume", catalog)

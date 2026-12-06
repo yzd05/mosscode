@@ -229,7 +229,6 @@ def save(data: dict, home: Path | None = None) -> None:
 
 
 def new_sid() -> str:
-    # The shape of a domain SID no account has; the ACL editor shows it as the raw string.
     return "S-1-5-21-" + "-".join(str(secrets.randbits(31) + 1) for _ in range(4))
 
 
@@ -244,11 +243,10 @@ def entries(policy) -> dict[Path, str]:
     return marks
 
 
-# Modify for writable roots; for protected paths every write and ACL change. Reads stay with the user's own ACEs.
 MODIFY = 0x1301BF
 DENY_WRITES = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000
 GRANT_ACCESS, DENY_ACCESS = 1, 3
-INHERIT_ALL = 0x3  # Files and folders below inherit the ACE.
+INHERIT_ALL = 0x3
 FILE_OBJECT, DACL_INFORMATION = 1, 4
 INHERITED_ACE = 0x10
 
@@ -335,7 +333,7 @@ def _apply(path: Path, sid: str, changes: list[tuple[int, int, int]]) -> None:
         access = (ExplicitAccess * len(changes))()
         for item, (mode, mask, inheritance) in zip(access, changes, strict=True):
             item.grfAccessPermissions, item.grfAccessMode, item.grfInheritance = mask, mode, inheritance
-            item.Trustee.ptstrName = psid.value  # TrusteeForm 0: a SID.
+            item.Trustee.ptstrName = psid.value
         code = advapi32.SetEntriesInAclW(len(changes), access, old, ctypes.byref(new))
         if code:
             raise OSError(code, "SetEntriesInAcl", str(path))
@@ -383,7 +381,6 @@ def revoke(path: Path, sid: str) -> None:
                 raise OSError(ctypes.get_last_error(), "GetAce", str(path))
             kind = ctypes.c_uint8.from_address(ace.value).value
             flags = ctypes.c_uint8.from_address(ace.value + 1).value
-            # Allowed (0) and denied (1) ACEs: header, mask, then the SID.
             if kind in (0, 1) and not flags & INHERITED_ACE and advapi32.EqualSid(ace.value + 8, psid):
                 if not advapi32.DeleteAce(dacl, index):
                     raise OSError(ctypes.get_last_error(), "DeleteAce", str(path))
@@ -400,7 +397,6 @@ def revoke(path: Path, sid: str) -> None:
 
 EVERYONE = "S-1-1-0"
 INHERIT_ONLY_ACE = 0x08
-# Write data, append data, generic all, generic write.
 WRITE_BITS = 0x2 | 0x4 | 0x10000000 | 0x40000000
 
 
@@ -418,7 +414,7 @@ def everyone_writes(path: Path) -> bool:
         if code:
             return False
         if not dacl.value:
-            return True  # A null DACL grants everyone everything.
+            return True
         count = ctypes.c_uint16.from_address(dacl.value + 4).value
         for index in range(count):
             ace = ctypes.c_void_p()

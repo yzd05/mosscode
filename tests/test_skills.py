@@ -47,9 +47,6 @@ def load(places, **kwargs):
     return SkillCatalog.load(project, builtin=builtin, **kwargs)
 
 
-# Parsing ----------------------------------------------------------------------------------
-
-
 def test_parse_fields_and_claude_code_spelling(tmp_path):
     directory = write_skill(
         tmp_path,
@@ -71,7 +68,7 @@ def test_parse_defaults_and_list_form(tmp_path):
         write_skill(tmp_path, "a", "allowed_tools: [read_file, load_skill, mcp__docs__search]\n"), "user"
     )
     assert skill.mode == "inline" and skill.fork_context == "none" and skill.model is None
-    assert skill.allowed_tools == ("read_file", "mcp__docs__search")  # load_skill is never narrowed
+    assert skill.allowed_tools == ("read_file", "mcp__docs__search")
     assert skill.model_invocable and skill.user_invocable and skill.tools == ()
 
 
@@ -225,9 +222,6 @@ def test_render(tmp_path):
     assert "建议使用的工具" not in skill.render("", fork=True)
 
 
-# Places, overrides and start-time checks ------------------------------------------------
-
-
 def test_project_overrides_user_overrides_builtin(places):
     builtin, user, project_skills, _ = places
     write_skill(builtin, "foo", description="内置")
@@ -313,9 +307,6 @@ def test_missing_tools_counts_own_tools(tmp_path):
     assert missing_tools(skill, {"read_file", "grep"}) == ["mcp__x__y", "memory"]
 
 
-# Re-reading ----------------------------------------------------------------------------
-
-
 def test_fresh_reads_again_and_falls_back(places):
     _, _, project_skills, _ = places
     directory = write_skill(project_skills, "foo", body="第一版")
@@ -323,7 +314,7 @@ def test_fresh_reads_again_and_falls_back(places):
     write_skill(project_skills, "foo", body="第二版", description="新说明")
     skill, notice = catalog.fresh("foo")
     assert skill.body == "第二版" and notice is None
-    assert catalog.get("foo").description == "foo 的说明"  # The catalog changes on /skills reload only.
+    assert catalog.get("foo").description == "foo 的说明"
     (directory / "SKILL.md").write_text("---\nname: foo\n---\n", encoding="utf-8")
     skill, notice = catalog.fresh("foo")
     assert skill.body == "第二版" and "已使用缓存版本" in notice
@@ -360,9 +351,6 @@ def test_catalog_section_limit(places):
 
 def test_empty_catalog_section():
     assert SkillCatalog().catalog_section() == ("", None)
-
-
-# Commands ---------------------------------------------------------------------------
 
 
 def commands_for(catalog):
@@ -410,8 +398,8 @@ def test_skill_commands_are_registered_on_a_copy(places):
     assert [(hint.value, hint.description, hint.label) for hint in hints] == [
         ("/foo", "foo 的说明 [skill]", "/foo [路径]")
     ]
-    assert [hint.value for hint in commands.matches(ctx, "/qu")] == ["/exit"]  # The alias /quit, not the skill.
-    assert parse_input("/quiet 现在", commands).command.skill == "quiet"  # Not listed, still callable.
+    assert [hint.value for hint in commands.matches(ctx, "/qu")] == ["/exit"]
+    assert parse_input("/quiet 现在", commands).command.skill == "quiet"
 
 
 def test_skill_name_taken_by_a_command_is_a_problem_not_an_error(tmp_path):
@@ -593,7 +581,7 @@ def test_headless_skills_command_and_missing_tool(monkeypatch, capsys, tmp_path)
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2 and calls["created"] == []
-    err = capsys.readouterr().err  # Scan problems come first, then the reason for exit code 2.
+    err = capsys.readouterr().err
     assert err.index("与内置命令 /help 冲突") < err.index("/skills 只能在交互界面中使用。")
     provider, calls = setup_cli(monkeypatch, ["-p", "/docs"])
     with pytest.raises(SystemExit) as exc:
@@ -615,9 +603,6 @@ def test_headless_unknown_skill_reports_why_it_was_skipped(monkeypatch, capsys, 
     err = capsys.readouterr().err
     assert exc.value.code == 2 and calls["created"] == []
     assert err.index("reed_file 不是已知工具") < err.index("未知命令 /docs")
-
-
-# Two-stage loading ---------------------------------------------------------------------
 
 
 def scripted(tmp_path, places, *responses, mode="bypassPermissions"):
@@ -700,7 +685,7 @@ async def test_active_skills_keep_their_order_and_refresh_in_place(tmp_path, pla
     assert conversation.active_skills == ("a", "b")
     texts = conversation._agent.active_skills.texts()
     assert texts[0].endswith("规程 A 2") and texts[1].endswith("规程 B")
-    assert conversation._agent.estimate() > before  # The pinned SOPs are part of the estimate.
+    assert conversation._agent.estimate() > before
     await conversation.close()
 
 
@@ -726,7 +711,7 @@ async def test_load_skill_failures(tmp_path, places):
     with pytest.raises(ToolFailure) as exc:
         conversation._load_skill("huge", "y" * 3500)
     assert exc.value.code == "skill_too_large" and conversation.active_skills == ("big",)
-    conversation._load_skill("big", "")  # Refreshing itself does not count twice.
+    conversation._load_skill("big", "")
     await conversation.close()
 
 
@@ -850,8 +835,6 @@ async def test_active_skills_sit_in_the_prefix_for_every_protocol(index):
             assert texts[3].startswith("问题\n\n<system-reminder>")
 
 
-# Skill tools ---------------------------------------------------------------------------
-
 SCRIPT = """import json, os, sys, time
 data = json.load(sys.stdin)
 open(os.path.join(os.environ["MOSSCODE_SKILL_DIR"], "ran.txt"), "a", encoding="utf-8").write("ran")
@@ -966,7 +949,7 @@ async def test_skill_tool_permissions(tmp_path):
     policy.respond((await asyncio.wait_for(policy.requests.get(), 2)).id, "session")
     assert not (await job).is_error
     policy.interactive = False
-    assert not (await registry.execute(skill_call(name, path="other"))).is_error  # The whole tool, any arguments.
+    assert not (await registry.execute(skill_call(name, path="other"))).is_error
     policy.session.clear()
     policy.session.append(parse_rule(name, "allow"))
     policy.session.append(parse_rule(name + '({"path":"secret*"})', "deny"))
@@ -977,7 +960,6 @@ async def test_skill_tool_permissions(tmp_path):
     policy.set_mode("bypassPermissions")
     policy.session.clear()
     assert not (await registry.execute(skill_call(name, path="b"))).is_error
-    # A permanent grant is saved as the bare tool name, like MCP tools.
     policy.set_mode("default")
     policy.interactive = True
     job = asyncio.create_task(registry.execute(skill_call(name, path="c")))
@@ -1014,9 +996,6 @@ async def test_skill_tools_are_registered_on_use_and_removed(tmp_path, places):
     result = await conversation.registry.execute(ToolCall("c", "skill__foo__detect", "{}"))
     assert not result.is_error and json.loads(result.output)["text"] == "检测到 pytest"
     await conversation.close()
-
-
-# Transcripts --------------------------------------------------------------------------------
 
 
 async def test_resume_restores_skills(tmp_path, places):
@@ -1077,9 +1056,6 @@ def test_skill_records_load_and_old_sessions_still_work(tmp_path):
     assert restored.skills == (("a", "参数", True), ("b", "", False)) and restored.skipped == 1
 
 
-# Fork skills ---------------------------------------------------------------------------
-
-
 def fork_skill(base, name="rev", front="", **kwargs):
     return write_skill(base, name, "mode: fork\n" + front, body="审查 $ARGUMENTS", **kwargs)
 
@@ -1115,12 +1091,12 @@ async def test_fork_runs_apart_and_adds_one_exchange(tmp_path, places):
     ui, fork, events = await fork_run(conversation, "/rev a.py")
     assert ui.notes == ["└ 在独立上下文中运行 Skill rev"] and fork.skill.name == "rev"
     messages, system, tools, _ = provider.requests[4]
-    assert texts_of(messages)[:-1] == ["二", "答1", "三", "答2", "四", "答3"]  # fork_context recent: the last 3 turns.
+    assert texts_of(messages)[:-1] == ["二", "答1", "三", "答2", "四", "答3"]
     assert messages[-1].text.startswith("Skill rev（目录：") and messages[-1].text.endswith("审查 a.py")
     assert "## Skill" not in system.stable and system.supplements[0].kind == "environment"
     names = [definition.name for definition in tools]
     assert "skill__rev__detect" in names and "load_skill" not in names and "read_file" in names
-    assert "skill__rev__detect" not in conversation.registry.names()  # The sub-agent only.
+    assert "skill__rev__detect" not in conversation.registry.names()
     stops = [event for event in events if isinstance(event, RunStopped)]
     assert [stop.reason for stop in stops] == ["completed"] and events[-1] is stops[0]
     assert [event.message.text for event in events if isinstance(event, Completed)] == ["审查结果"]
@@ -1254,7 +1230,7 @@ async def test_fork_shares_the_permission_policy(tmp_path, places):
     _, prompt, command, fork = ui.calls[-1]
     asked = []
     async for event in conversation.reply(prompt, command=command, fork=fork):
-        if isinstance(event, ApprovalRequest):  # The same approval flow as the main conversation.
+        if isinstance(event, ApprovalRequest):
             asked.append(event.operation.target)
             policy.respond(event.id, "deny")
     assert asked == ["echo hi"]
@@ -1283,7 +1259,7 @@ async def test_fork_in_the_tui(tmp_path, places):
         assert [entry.body for entry in app.query(ChatEntry) if entry.speaker == "You"] == ["一", "/rev x"]
         assert "└ 在独立上下文中运行 Skill rev" in notes_text(app)
         assert not app.query_one("#prompt").disabled
-    assert [len(messages) for messages in provider.requests] == [1, 1]  # fork_context none.
+    assert [len(messages) for messages in provider.requests] == [1, 1]
     assert [m.shown for m in conversation.history] == ["一", "partial", "/rev x", "partial"]
     await conversation.close()
 
@@ -1303,7 +1279,6 @@ async def test_fork_history_copy_scope_and_isolation(tmp_path, places, monkeypat
     try:
         for text in "一二三四":
             await drain(conversation.reply(text))
-        # Attach mutable native metadata so isolation checks verify deep copy.
         conversation._agent.history[0] = Message(
             "user",
             (ContentBlock("text", "一"),),
@@ -1369,9 +1344,6 @@ def test_headless_fork_uses_its_model(monkeypatch, capsys, tmp_path):
     assert len(sent) == 1 and sent[0].text.endswith("审查 x") and sent[0].command is None
 
 
-# Built-in skills ----------------------------------------------------------------------------
-
-
 def test_builtin_skills(tmp_path, isolated_home):
     from mosscode.builtin_commands import BUILTIN, help_text
     from mosscode.skills import builtin_dir
@@ -1394,11 +1366,9 @@ def test_builtin_skills(tmp_path, isolated_home):
     commands, problems = BUILTIN.with_skills(catalog)
     assert problems == () and commands.get("review").kind == "skill" and BUILTIN.get("review") is None
     assert "Skill：fork，来源内置" in help_text(commands, "review", catalog)
-    # A project review/SKILL.md replaces the built-in one.
     write_skill(tmp_path / ".mosscode" / "skills", "review", body="我们自己的审查规程")
     replaced = SkillCatalog.load(tmp_path, reserved=BUILTIN.names()).get("review")
     assert replaced.source == "project" and replaced.mode == "inline" and replaced.overrides == (review.path,)
-    # The wheel carries the files the catalog reads.
     import tomllib
 
     data = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))

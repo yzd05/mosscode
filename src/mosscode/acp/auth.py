@@ -19,6 +19,7 @@ from ..config import (
     project_confirmed,
     project_notice,
     refreshed,
+    settings_from_env,
 )
 from ..credentials import SECRET_HEADER, KeyringError, hide_variable, keyring_get, plaintext_notice, remember
 
@@ -56,7 +57,7 @@ def build_auth_methods(
         AuthMethodAgent(
             id=LOCAL_CONFIG_AUTH_ID,
             name="使用本地配置与凭据",
-            description="读取 ~/.mosscode/config.yaml、环境变量、系统凭据管理器或已登录的 Claude Code / Codex 凭据",
+            description="读取 ~/.mosscode/config.yaml、环境变量、系统凭据管理器或跟随的 Claude Code / Codex 设置",
             field_meta=dict(TERMINAL_AUTH_META),
         )
     )
@@ -135,18 +136,28 @@ def load_session_settings(
                         f"项目配置 {settings.source} 尚未确认；请先在终端运行 moss 确认，或传入 --trust-project-config。"
                     )
             else:
-                path = find_config(cwd=cwd, home=home)
-                settings = load_settings(path, home=home)
-                if not trust_project_config and not project_confirmed(settings, home=home):
+                try:
+                    path = find_config(cwd=cwd, home=home)
+                    settings = load_settings(path, home=home)
+                except ConfigError:
+                    settings = settings_from_env(home=home)
+                    if settings is None:
+                        raise
+                    path = None
+                if path is not None and not trust_project_config and not project_confirmed(settings, home=home):
                     notices.append(
                         f"未加载未经确认的项目配置 {settings.source}（可在终端运行 moss 确认，或传入 --trust-project-config）。"
                     )
                     user_config = config_candidates(cwd=cwd, home=home)[-1]
-                    if user_config == path or not user_config.is_file():
-                        raise ConfigError(
-                            f"项目配置 {settings.source} 尚未确认，且未找到用户级配置 {user_config}；请先运行 moss setup。"
-                        )
-                    settings = load_settings(user_config, home=home)
+                    if user_config != path and user_config.is_file():
+                        settings = load_settings(user_config, home=home)
+                    else:
+                        env_settings = settings_from_env(home=home)
+                        if env_settings is None:
+                            raise ConfigError(
+                                f"项目配置 {settings.source} 尚未确认，且未找到用户级配置 {user_config}；请先运行 moss setup。"
+                            )
+                        settings = env_settings
         if note := project_notice(settings):
             notices.append(note)
         if note := plaintext_notice(settings, cwd):

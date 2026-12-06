@@ -12,7 +12,6 @@ from mosscode.tui import (
     ConfigTrustApp,
     MCPTrustApp,
     MossCodeApp,
-    PluginTrustApp,
     PromptArea,
     ProviderSelectApp,
 )
@@ -61,15 +60,6 @@ async def test_escape_exits_startup_picker_without_selection():
     async with picker.run_test() as pilot:
         await pilot.press("escape")
     assert picker.return_value is None
-
-
-@pytest.mark.parametrize("keys,expected", [(("enter",), True), (("down", "enter"), False), (("escape",), None)])
-async def test_project_plugin_panel_trusts_only_on_the_first_choice(keys, expected):
-    panel = PluginTrustApp(["kit", "later"])
-    async with panel.run_test() as pilot:
-        assert "kit、later" in str(panel.query_one("#selection-help", Static).render())
-        await pilot.press(*keys)
-    assert panel.return_value is expected
 
 
 @pytest.mark.parametrize("keys,expected", [(("enter",), True), (("down", "enter"), False), (("escape",), None)])
@@ -123,7 +113,6 @@ async def test_escape_cancels_without_poisoning_next_message():
     async with app.run_test() as pilot:
         await send(app, pilot, "cancel")
         await asyncio.wait_for(provider.started.wait(), timeout=2)
-        # The prompt stays usable while generating, to queue corrections.
         assert not app.query_one("#prompt", PromptArea).disabled
         await pilot.press("escape")
         await asyncio.wait_for(app._reply_task, timeout=5)
@@ -232,7 +221,6 @@ async def test_model_picker_is_keyboard_only_and_escape_returns_to_input():
 
         strips = app.screen._compositor.render_strips()[models.region.y : models.region.y + 2]
         colors = [{s.style.color.name for s in strip if s.text.strip() and "/" in s.text} for strip in strips]
-        # The details next to a name are supporting grey, and take the highlight with the name on the chosen row.
         assert colors[models.highlighted] == {COMMAND_HIGHLIGHT_COLOR} and colors[1 - models.highlighted] == {
             MUTED_COLOR
         }
@@ -263,17 +251,6 @@ async def test_removed_theme_is_unknown_and_do_without_tools_preserves_conversat
         assert app.theme == "moss-dark"
         assert conv.history == history
         assert len(provider.requests) == 1
-
-
-@pytest.mark.parametrize("gone", ["#member-panel", "#member-view"])
-async def test_member_timers_skip_while_the_widgets_are_being_removed(gone):
-    app = MossCodeApp(Conversation(FakeProvider()), "test")
-    async with app.run_test() as pilot:
-        await app.query_one(gone).remove()  # Shutting down removes them one at a time.
-        app._member_ticks = 1  # The next tick goes on to the panel.
-        app._member_tick()
-        app._show_members()
-        await pilot.pause()
 
 
 @pytest.mark.parametrize("size", [(44, 20), (100, 30)])
@@ -310,8 +287,6 @@ def terminal_background(segment) -> bool:
 
 
 def assert_terminal_background(app):
-    # Check rendered cells, not just CSS: nested Markdown, focus and disabled
-    # states can otherwise reintroduce RGB backgrounds during composition.
     segments = [segment for strip in app.screen._compositor.render_strips() for segment in strip]
     assert segments
     assert all(terminal_background(segment) for segment in segments)
@@ -373,7 +348,7 @@ async def test_slash_hints_filter_show_chinese_descriptions_and_complete_mode_ar
         assert hints.display and hints.option_count == len(BUILTIN.visible())
         rendered = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
         assert "查看命令和快捷键" in rendered
-        assert "压缩上下文" in rendered  # The list scrolls past eight rows.
+        assert "压缩上下文" in rendered
         assert_terminal_background(app)
         field.value = "/pe"
         await pilot.pause()
@@ -447,7 +422,6 @@ async def test_hints_and_input_remain_visible_with_long_chat_in_narrow_terminal(
         assert field.region.bottom <= app.size.height
         assert app.query_one("#command-help").region.bottom <= app.size.height
         assert app.query_one("#status").region.bottom <= app.size.height
-        # The key help and the status line are both grey; a blank row keeps them apart.
         help_bottom, status_top = app.query_one("#command-help").region.bottom, app.query_one("#status").region.y
         assert status_top == help_bottom + 1
         assert not app.screen._compositor.render_strips()[help_bottom].text.strip()
@@ -506,8 +480,6 @@ async def test_text_is_never_dim_and_only_uses_the_palette(monkeypatch):
         )
         code = [segment for segment in segments if segment.text == "code"]
         assert code and all(colored(segment, PARAMETER_COLOR) for segment in code)
-        # A block that names its language is colored by token; the heading and an unlabelled block
-        # keep the terminal's own color.
         for text, color in (("# comment", MUTED_COLOR), ("return", BRAND_COLOR), ("42", OPERATION_COLOR)):
             found = [segment for segment in segments if segment.text.strip() == text]
             assert found and all(colored(segment, color) for segment in found), text
@@ -537,15 +509,13 @@ async def test_escape_dismissal_does_not_hide_retyped_slash_and_selected_row_is_
             assert field.value == "/" and hints.display and hints.option_count == len(BUILTIN.visible())
 
         def assert_row_color(command, selected):
-            # Only the list's own rows: the banner's tip names /help too.
             strips = app.screen._compositor.render_strips()[hints.region.y : hints.region.bottom]
             row = next(strip for strip in strips if command in strip.text)
             text_segments = [segment for segment in row if any(char.isalnum() for char in segment.text)]
-            assert len(text_segments) >= 2  # The command and its description.
+            assert len(text_segments) >= 2
             assert all(segment.style and segment.style.color for segment in text_segments)
             colors = [segment.style.color for segment in text_segments]
             if selected:
-                # The whole row, description included, is blue behind the pointer.
                 assert all(color.name == COMMAND_HIGHLIGHT_COLOR for color in colors)
                 assert row.text.lstrip().startswith("❯ " + command)
             else:
@@ -604,6 +574,7 @@ def answer_rows(app, entry) -> list[str]:
 async def test_thinking_timer_collapses_before_streaming_and_reply_renders_while_it_streams(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr("mosscode.tui.monotonic", lambda: clock[0])
+    monkeypatch.setattr("mosscode.tui_views._monotonic", lambda: clock[0])
     provider = ThinkingProvider()
     app = MossCodeApp(Conversation(provider), "test")
     async with app.run_test(size=(100, 40)) as pilot:
@@ -613,7 +584,9 @@ async def test_thinking_timer_collapses_before_streaming_and_reply_renders_while
         clock[0] = 102.5
         app._tick()
         assert entry.query_one(".thinking").display
-        assert "2.5s" in str(entry.query_one(".thinking-label", Static).render())
+        assert not entry.query_one(".thinking-label").display
+        assert "思考中" in str(app.query_one("#activity", Static).render())
+        assert "2.5s" in str(app.query_one("#activity", Static).render())
         assert not entry.query_one(".message-row").display
         assert app.conversation.history == ()
 
@@ -622,7 +595,7 @@ async def test_thinking_timer_collapses_before_streaming_and_reply_renders_while
         await pilot.pause()
         assert not entry.query_one(".thinking").display
         assert "✻ 思考 2.5s" == str(entry.query_one(".thinking-label", Static).render())
-        assert answer_rows(app, entry) == ["**分块"]  # Bold that has not been closed yet reads as typed.
+        assert answer_rows(app, entry) == ["**分块"]
         visible = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
         assert "服务返回的思考片段" not in visible
         assert "输出中" in visible and "❯ 你好" in visible
@@ -736,7 +709,6 @@ def test_activity_line_turns_with_time_and_colors_the_stage():
         ("输出中", OPERATION_COLOR),
         (" · 1/200 轮 · 0.5s · Esc 取消", MUTED_COLOR),
     ]
-    # Five frames a second, and the cycle starts over.
     assert [activity_line(note, 10.0 + at).plain[0] for at in (0.25, 0.5, 2.0)] == [SPINNER[1], SPINNER[2], SPINNER[0]]
     assert activity_line("连接中…", 0.0).plain == SPINNER[0] + " 连接中…"
 
@@ -758,10 +730,8 @@ def test_recent_tool_outcomes_sit_at_the_right_end_and_give_way_when_narrow():
         (" !", OPERATION_COLOR),
         (" ✓", TOOL_SUCCESS_COLOR),
     ]
-    # Short of room, the stage is cut with an ellipsis and the marks stay whole.
     narrow = activity_row(note, 0.0, states, 34)
     assert narrow.cell_len == 34 and narrow.plain.endswith("…  最近 ✓ × ! ✓")
-    # Too narrow for both, or nothing finished yet: the stage alone, as before.
     assert activity_row(note, 0.0, states, 25).plain == activity_line(note, 0.0).plain
     assert activity_row(note, 0.0, (), 60).plain == activity_line(note, 0.0).plain
 
@@ -775,7 +745,7 @@ def test_only_the_latest_tool_calls_are_kept_and_a_repeated_report_keeps_its_pla
     rows = [Row(state) for state in ("error", "success", "success", "stopped", "success", "error", "success")]
     for row in rows:
         app._record_tool(row)
-    app._record_tool(rows[3])  # Completed once more when the run stops: still the fourth call.
+    app._record_tool(rows[3])
     assert list(app._recent_tools) == rows[2:]
     assert [row.state for row in app._recent_tools] == ["success", "stopped", "success", "error", "success"]
 
@@ -809,7 +779,6 @@ async def test_activity_row_shows_the_running_stage_and_takes_no_row_when_idle(m
             return activity.region.height == 1 and activity.region.bottom == row.region.y
 
         def gone():
-            # Idle, the blank row that ends the scrollback is the gap above the prompt; a second one would double it.
             return str(activity.render()) == "" and activity.region.height == 0
 
         assert gone()
@@ -821,7 +790,6 @@ async def test_activity_row_shows_the_running_stage_and_takes_no_row_when_idle(m
         first = str(activity.render())
         assert first[0] in SPINNER and first[1:].startswith(" 输出中 · ") and first.endswith("Esc 取消")
         assert directly_above_the_prompt()
-        # The stage is no longer one of the status bar's items.
         assert str(app.query_one("#status", Static).render()) == "未启用工具"
         colors = {
             segment.text.strip(): segment.style.color.name
@@ -847,7 +815,6 @@ async def test_choice_list_points_at_the_highlighted_row_and_ignores_clicks():
     from textual.widgets.option_list import Option
 
     from mosscode.choice_list import KeyboardOptions
-    from mosscode.member_ui import MemberList
 
     class Lists(App):
         def compose(self):
@@ -862,10 +829,8 @@ async def test_choice_list_points_at_the_highlighted_row_and_ignores_clicks():
         await pilot.pause()
 
         def pointed():
-            # Without the border Textual draws around a bare list.
             return [row.strip("▊▎ ") for row in shown_rows(app, options) if "❯" in row]
 
-        # The pointer marks the first line of the highlighted option; every other line keeps the same indent.
         assert pointed() == ["❯ first"]
         columns = {
             strip.text.index(word)
@@ -883,7 +848,6 @@ async def test_choice_list_points_at_the_highlighted_row_and_ignores_clicks():
         options.highlighted = 1
         await pilot.pause()
         assert pointed() == []
-    assert issubclass(MemberList, KeyboardOptions)
 
 
 async def test_a_long_choice_list_scrolls_with_a_thin_grey_bar():
@@ -895,10 +859,9 @@ async def test_a_long_choice_list_scrolls_with_a_thin_grey_bar():
         await pilot.pause()
         hints = app.query_one("#command-hints", OptionList)
         assert hints.show_vertical_scrollbar and hints.scrollbar_size_vertical == 1
-        bar = hints.region.right - 2  # The column left of the list's right padding.
+        bar = hints.region.right - 2
         strips = app.screen._compositor.render_strips()[hints.region.y : hints.region.bottom]
         thumb = [segment for strip in strips for segment in strip.crop(bar, bar + 1) if segment.style.reverse]
-        # The thumb is drawn reversed in the rules' grey, not as the theme's near-black block.
         assert thumb and all(segment.style.color.name == RULE_COLOR for segment in thumb)
         assert all(segment.style.bgcolor.is_default for segment in thumb)
 
@@ -920,7 +883,6 @@ async def test_picker_panels_hide_input_row_preserve_draft_and_avoid_stacked_rul
             panel = app.query_one("#model-panel")
             assert panel.display and not app.query_one("#input-row").display
             strips = [strip.text.strip() for strip in app.screen._compositor.render_strips()]
-            # No double-stacked horizontal border directly above #model-panel's top border.
             assert strips[panel.region.y].startswith("──")
             if panel.region.y > 0:
                 assert not strips[panel.region.y - 1].startswith("──")
@@ -928,7 +890,6 @@ async def test_picker_panels_hide_input_row_preserve_draft_and_avoid_stacked_rul
             await pilot.pause()
             assert not panel.display and app.query_one("#input-row").display and field.has_focus
 
-        # Double-Esc /rewind and choose() preserve unsent draft when a picker opens directly.
         await pilot.press("escape", "escape")
         await pilot.pause()
         assert app.query_one("#model-panel").display and not app.query_one("#input-row").display
@@ -985,7 +946,6 @@ async def test_ctrl_o_toggles_thinking_and_tool_output_details(tmp_path):
         await asyncio.wait_for(app._reply_task, timeout=5)
         await pilot.pause()
 
-        # Mount an extra tool row with 250 lines to verify the safe 200-line cap in detail view.
         huge = ToolEntry(ToolProgress(ToolCall("h1", "read_file", '{"path":"huge.txt"}'), "running"))
         await app.query_one("#chat").mount(huge)
         huge.complete(ToolResult("h1", "read_file", "\n".join(f"HUGE-{i:03d}" for i in range(1, 251))), 0.1)
@@ -994,13 +954,11 @@ async def test_ctrl_o_toggles_thinking_and_tool_output_details(tmp_path):
         think_entry = assistant_entries[0]
         read_row, edit_row, huge_row = list(app.query(ToolEntry))
 
-        # Collapsed by default.
         assert not app._show_details
         assert not think_entry.query_one(".thinking").display
         assert "OLD-15" not in str(read_row.render()) and "仅显示结果摘要" in str(read_row.render())
         assert "NEW-28" not in str(edit_row.render()) and "行 diff 未显示" in str(edit_row.render())
 
-        # Expand with Ctrl+O.
         await pilot.press("ctrl+o")
         await pilot.pause()
         assert app._show_details
@@ -1014,7 +972,6 @@ async def test_ctrl_o_toggles_thinking_and_tool_output_details(tmp_path):
         assert f"HUGE-{DETAIL_ROWS + 1:03d}" not in huge_rendered
         assert "还有 50 行输出未显示" in huge_rendered
 
-        # Collapse again with Ctrl+O.
         await pilot.press("ctrl+o")
         await pilot.pause()
         assert not app._show_details
@@ -1042,7 +999,6 @@ async def test_switch_model_overrides_model_enriches_catalog_and_updates_configs
     conv = Conversation(ConfiguredFake(initial_cfg), provider_configs=settings.providers, provider_factory=factory)
     app = MossCodeApp(conv, "main", settings=settings, model="custom-old-model", provider_factory=factory)
     async with app.run_test(size=(100, 30)) as pilot:
-        # Switch model within the same provider ("main"): should re-enrich from catalog and recreate provider.
         await app.switch_model("main", "claude-sonnet-4-6")
         await pilot.pause()
         assert len(created) == 1
@@ -1056,13 +1012,11 @@ async def test_switch_model_overrides_model_enriches_catalog_and_updates_configs
         assert conv._fork_provider_config("main").model == "claude-sonnet-4-6"
         assert conv.provider_info == ("main", "anthropic-messages", "claude-sonnet-4-6")
 
-        # Switching to the exact same provider AND model is a no-op.
         await app.switch_model("main", "claude-sonnet-4-6")
         await pilot.pause()
         assert len(created) == 1
-        assert "已在使用 main（claude-sonnet-4-6）" in str(app.query(".local-note")[-1].render())
+        assert "已在使用 main · claude-sonnet-4-6" in str(app.query(".local-note")[-1].render())
 
-        # Switching to another provider with an overridden model also updates settings and active provider.
         await app.switch_model("backup", "o4-mini")
         await pilot.pause()
         assert len(created) == 2
@@ -1070,7 +1024,6 @@ async def test_switch_model_overrides_model_enriches_catalog_and_updates_configs
         assert app.settings.select("backup").model == "o4-mini"
         assert conv._fork_provider_config("backup").model == "o4-mini"
 
-        # Switching back to a provider by name alone restores its configured model from config.yaml.
         await app.switch_model("main")
         await pilot.pause()
         assert len(created) == 3
@@ -1109,7 +1062,6 @@ def test_tui_reexports_all_extracted_tui_views_symbols():
 
     expected = (
         "ProviderSelectApp",
-        "PluginTrustApp",
         "ConfigTrustApp",
         "MCPTrustApp",
         "StreamingMarkdown",
@@ -1148,3 +1100,31 @@ async def test_run_resume_finishes_compact_row_on_provider_error():
         rows = list(app.query(CompactRow))
         assert len(rows) == 1 and rows[0].transcript is not None
         assert "预算已耗尽" in str(rows[0].transcript)
+
+
+async def test_switch_model_shows_context_aware_mid_conversation_hint():
+    from mosscode.messages import Message
+
+    p1 = ProviderConfig("main", "anthropic-messages", "claude-sonnet-4-6", api_key="sk-test", context_window=200_000)
+    p2 = ProviderConfig("backup", "openai-responses", "gpt-4.1-mini", api_key="sk-test-2", context_window=128_000)
+    settings = Settings((p1, p2), "main")
+    conv = Conversation(FakeProvider(), provider_configs=settings.providers, provider_factory=lambda _c: FakeProvider())
+    app = MossCodeApp(
+        conv, "main", settings=settings, model="claude-sonnet-4-6", provider_factory=lambda _c: FakeProvider()
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await app.switch_model("backup")
+        await pilot.pause()
+        first_note = str(app.query(".local-note")[-1].transcript)
+        assert "└ 已切换到 backup · gpt-4.1-mini。" in first_note
+        assert "对话历史保留" not in first_note
+        assert "对话中途切换模型可能影响上下文衔接与发挥" in first_note
+        assert "/clear" in first_note
+
+        conv._agent.history.append(Message("user", "分析当前架构"))
+        conv._agent.history.append(Message("assistant", "好的，先看入口模块。"))
+        await app.switch_model("main")
+        await pilot.pause()
+        mid_note = str(app.query(".local-note")[-1].transcript)
+        assert "└ 已切换到 main · claude-sonnet-4-6；对话历史保留。" in mid_note
+        assert "中途切换模型会丢失前序思考与缓存，可能影响发挥；新话题建议 /clear。" in mid_note

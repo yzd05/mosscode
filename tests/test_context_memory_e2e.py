@@ -157,7 +157,6 @@ async def test_e2e_main_repo_pinned_note_shared_with_real_git_worktree_via_runti
     )
     settings = Settings(providers=(provider_cfg,), default_provider="local-vllm")
 
-    # 1. Assemble main repo Conversation via runtime_factory and save a pinned architectural note.
     main_client = ScriptedChatClient(
         [
             {
@@ -208,7 +207,6 @@ async def test_e2e_main_repo_pinned_note_shared_with_real_git_worktree_via_runti
     assert save_finished.result.details["pinned"] is True
     assert "✎ 已记住：kv-cache-invariant（项目级）" == memory_line(save_finished.result.details).plain
 
-    # 2. Assemble linked git worktree Conversation via runtime_factory (in read-only `plan` mode!).
     assert git_common_root(worktree_repo) == main_repo.resolve()
     assert project_key(worktree_repo) != project_key(main_repo)
     assert project_dir(worktree_repo, home) != project_dir(main_repo, home)
@@ -279,7 +277,6 @@ async def test_e2e_main_repo_pinned_note_shared_with_real_git_worktree_via_runti
     assert "pinned: true" in read_res.output and "避免破坏服务端 KV 缓存" in read_res.output
     assert list_res.details["count"] == 1 and "kv-cache-invariant" in list_res.output
 
-    # TUI call & result formatters render read/search/list accurately.
     assert describe_call(ToolCall("s", "memory", '{"action":"search","query":"KV 缓存"}'))[:2] == (
         "Memory",
         "search KV 缓存",
@@ -288,45 +285,9 @@ async def test_e2e_main_repo_pinned_note_shared_with_real_git_worktree_via_runti
     assert "已读取笔记：kv-cache-invariant" in memory_line(read_res.details).plain
     assert "列出记忆笔记：共 1 条（项目级）" in memory_line(list_res.details).plain
 
-    # Read-only memory actions must NOT queue a "笔记 ... 已更新或删除" reminder on the next turn!
     await drain(wt_conv.reply("继续规划"))
     last_wire_msgs = wt_client.payloads[-1]["messages"]
     assert not any("已更新或删除" in str(m.get("content", "")) for m in last_wire_msgs)
-
-    # 3. Verify Agent Team worktree members (both in-process `build_runner` and pane `member_conversation`)
-    #    receive canonical repository `memory_instructions` and `memory_dirs` without approval prompts!
-    from mosscode.teams import Member, TeamStore
-    from mosscode.teams.process import member_conversation
-    from mosscode.teams.runtime import build_runner
-
-    team_store = TeamStore.at(tmp_path / "teams-root", "wt-team")
-    team_store.create("worktree memory test")
-    member = Member(
-        "worker-1",
-        "general",
-        transcript="transcripts/worker-1.jsonl",
-        worktree={"path": str(worktree_repo), "branch": "feat/memory-wt"},
-    )
-    team_store.modify(lambda t: t.members.append(member))
-    await main_conv.clear()
-    agent_def = main_conv.subagents.catalog.get("general")
-    inproc_runner = await build_runner(main_conv, team_store, member, agent_def, worktree_repo, "repo-wt-feature")
-    assert "[kv-cache-invariant](kv-cache-invariant.md) [常驻]" in inproc_runner.loop.instructions
-    note_path = main_conv.memory.directory("project") / "kv-cache-invariant.md"
-    read_note = await inproc_runner.loop.registry.execute(
-        ToolCall("rn", "read_file", json.dumps({"path": str(note_path)}))
-    )
-    assert not read_note.is_error and "避免破坏服务端 KV 缓存" in read_note.output
-    await inproc_runner.close()
-
-    pane_conv = member_conversation(settings, provider_cfg, worktree_repo, interactive=False, home=home)
-    try:
-        assert pane_conv.memory is not None
-        assert pane_conv.memory.directory("project") == main_conv.memory.directory("project")
-        await pane_conv._load_context()
-        assert "[kv-cache-invariant](kv-cache-invariant.md) [常驻]" in pane_conv.memory_instructions
-    finally:
-        await pane_conv.close()
 
     await main_conv.close()
     await wt_conv.close()
@@ -357,18 +318,15 @@ async def test_e2e_multiturn_chat_completions_midnight_modes_skills_rewind_and_s
         protocol="openai-chat-completions",
         model="qwen-coder",
         context_window=100_000,
-        max_output_tokens=20_000,  # effective = 80,000, auto_threshold = 67,000
+        max_output_tokens=20_000,
         max_retries=0,
     )
     settings = Settings(providers=(provider_cfg,), default_provider="local-vllm", persist_sessions=True)
 
     client = ScriptedChatClient(
         [
-            # Turn 1 (Day 1, default): provider omits usage -> status shows `估算`
             {"text": "第一轮：服务端未返回用量的本地网关回复。", "usage": None},
-            # Turn 2 (Day 1, default): provider reports usage -> status transitions to `服务端返回`
             {"text": "第二轮：已返回精确 Token 用量。", "usage": {"prompt_tokens": 12_000, "completion_tokens": 200}},
-            # Turn 3 (Day 2 after midnight + acceptEdits): loads `guide-sop` and finishes with usage
             {
                 "tool_calls": [{"id": "sk_1", "name": "load_skill", "arguments": {"name": "guide-sop"}}],
                 "usage": {"prompt_tokens": 12_500, "completion_tokens": 100},
@@ -377,7 +335,6 @@ async def test_e2e_multiturn_chat_completions_midnight_modes_skills_rewind_and_s
                 "text": "第三轮：跨午夜并切换为 acceptEdits，已加载 guide-sop。",
                 "usage": {"prompt_tokens": 14_000, "completion_tokens": 300},
             },
-            # Turn 4: first attempt returns empty reply (triggers <reply-recovery>), retry loads heavy-sop (~60 KB)
             {"text": "", "usage": {"prompt_tokens": 13_800, "completion_tokens": 0}},
             {
                 "tool_calls": [{"id": "sk_2", "name": "load_skill", "arguments": {"name": "heavy-sop"}}],
@@ -407,31 +364,26 @@ async def test_e2e_multiturn_chat_completions_midnight_modes_skills_rewind_and_s
         provider=provider,
     )
 
-    # Pre-turn snapshot includes exact `<environment>` tokens even before Turn 1 starts!
     pre_snap = conv.context_snapshot()
     assert pre_snap.source == "estimated"
     assert pre_snap.tokens >= estimate_text(conv._environment().text) > 0
     assert _context_line(conv) == "尚未发送请求"
 
-    # Turn 1 -> `估算`
     await drain(conv.reply("开始第一轮"))
     snap_t1 = conv.context_snapshot()
     assert snap_t1.source == "estimated" and snap_t1.anchored_tokens is None
     line_t1 = _context_line(conv)
     assert "Token（" in line_t1 and "，估算），自动压缩阈值 67,000；已压缩 0 次" in line_t1
 
-    # Turn 2 -> `服务端返回` (12,000 + 200 = 12,200)
     await drain(conv.reply("继续第二轮"))
     snap_t2 = conv.context_snapshot()
     assert snap_t2 == ContextSnapshot(tokens=12_200, source="reported", anchored_tokens=12_200, delta_tokens=0)
     assert _context_line(conv) == "12,200 / 80,000 Token（15%，服务端返回），自动压缩阈值 67,000；已压缩 0 次"
 
-    # Cross midnight (2026-11-17 -> 2026-11-18) AND switch `default -> acceptEdits`!
     current["day"] = real_date(2026, 11, 18)
     conv.set_permission_mode("acceptEdits")
     await drain(conv.reply("跨午夜后第三轮"))
 
-    # Verify KV-cache prefix invariance across Payloads 0, 1, and 2 (Turn 1, Turn 2, and Turn 3 call 1)!
     p0, p1, p2 = client.payloads[0], client.payloads[1], client.payloads[2]
     assert p0["messages"][:2] == p1["messages"][:2] == p2["messages"][:2]
     assert p0["tools"] == p1["tools"] == p2["tools"]
@@ -439,21 +391,18 @@ async def test_e2e_multiturn_chat_completions_midnight_modes_skills_rewind_and_s
     assert env_json["date"] == "2026-11-17"
     assert env_json["permission_mode"] == "default"
 
-    # Tail user message in Payload 2 coalesced user prompt + mode reminder + midnight date reminder into ONE user turn!
     tail_user = p2["messages"][-1]
     assert tail_user["role"] == "user"
     assert "跨午夜后第三轮" in tail_user["content"]
     assert "当前权限档位已切换为 acceptEdits。" in tail_user["content"]
     assert "当前日期已变为 2026-11-18。" in tail_user["content"]
 
-    # After Turn 3 completes: `guide-sop` is active and anchored (`服务端返回` = 14,300).
     assert conv.active_skills == ("guide-sop",)
     assert conv.context_snapshot() == ContextSnapshot(
         tokens=14_300, source="reported", anchored_tokens=14_300, delta_tokens=0
     )
     assert _context_line(conv) == "14,300 / 80,000 Token（18%，服务端返回），自动压缩阈值 67,000；已压缩 0 次"
 
-    # Unload `guide-sop` via `/skills unload guide-sop` -> transitions to `服务端 + 估算` with negative delta!
     ui = FakeUI()
     parsed = parse_input("/skills unload guide-sop", ws.commands)
     await dispatch(CommandContext(conv, ui, ws.commands), parsed)
@@ -464,31 +413,23 @@ async def test_e2e_multiturn_chat_completions_midnight_modes_skills_rewind_and_s
     report_mixed = status_report(CommandContext(conv, ui, ws.commands))
     assert f"服务端 14,300 + 估算 {snap_after_unload.delta_tokens:+,}" in report_mixed
 
-    # Re-load `guide-sop` before Turn 4 so `/rewind` before Turn 4 can verify full skill/tool snapshot restoration!
     conv._load_skill("guide-sop", "")
     assert conv.active_skills == ("guide-sop",)
 
-    # Turn 4: empty reply triggers `<reply-recovery>` retry, then loads 60 KB `heavy-sop` + exclusive tool.
     await drain(conv.reply("第四轮加载重型规程"))
     assert conv.active_skills == ("guide-sop", "heavy-sop")
     assert conv.registry.get("skill__heavy_sop__check") is not None
 
-    # Check every single wire payload obeys strict chat-template rules:
-    # 1) No `system` message ever appears after the first non-system message.
-    # 2) No two consecutive `user` messages ever appear.
     for idx, payload in enumerate(client.payloads):
         roles = [m["role"] for m in payload["messages"]]
         first_non_sys = next(i for i, r in enumerate(roles) if r != "system")
         assert all(r != "system" for r in roles[first_non_sys:]), (idx, roles)
         assert all(not (a == b == "user") for a, b in zip(roles, roles[1:])), (idx, roles)
 
-    # Specifically verify the retry payload folded `<reply-recovery>` into the trailing `user` message.
     retry_payload = client.payloads[5]
     assert "<reply-recovery>" in retry_payload["messages"][-1]["content"]
     assert retry_payload["messages"][-1]["role"] == "user"
 
-    # `/rewind` before Turn 4 restores `active_skills == ("guide-sop",)`, unregisters `skill__heavy_sop__check`,
-    # and invalidates the context meter back to `估算`!
     turn4_point = conv.rewind_points()[0]
     assert turn4_point.message.text == "第四轮加载重型规程"
     await conv.rewind(turn4_point.message.id, code=False, conversation=True)
@@ -557,19 +498,16 @@ async def test_e2e_fork_subagent_preserves_parent_prefix_after_midnight_and_mode
     conv.set_permission_mode("acceptEdits")
     await conv.ask("跨午夜后派发 Fork 子 Agent")
 
-    # Request 0: Day 1 main; Request 1: Day 2 main (spawns fork); Request 2: Fork sub-agent; Request 3: Day 2 main finish.
     assert len(provider.requests) == 4
     main_req = provider.requests[1]
     fork_req = provider.requests[2]
 
-    # Fork sub-agent reuses main's exact system prompt, `<environment>` (frozen date & mode), and tool definitions!
     assert fork_req[1] == main_req[1]
     assert fork_req[2] == main_req[2]
     fork_env = json.loads(fork_req[1].supplements[0].text)
     assert fork_env["date"] == "2026-11-17"
     assert fork_env["permission_mode"] == "default"
 
-    # Fork history starts with main's exact message prefix and does NOT re-emit standing date/mode reminders!
     main_msgs, fork_msgs = main_req[0], fork_req[0]
     assert fork_msgs[: len(main_msgs)] == main_msgs
     trailing_reminders = [m for m in fork_msgs[len(main_msgs) :] if m.synthetic == "reminder"]

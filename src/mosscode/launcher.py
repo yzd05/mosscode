@@ -13,23 +13,17 @@ from pathlib import Path
 from .version import version as version
 
 OUTPUT_FORMATS = ("text", "json", "stream-json")
-SUBCOMMANDS = ("setup", "login", "config", "doctor", "models", "key", "plugin", "sandbox", "acp")
+SUBCOMMANDS = ("setup", "config", "doctor", "models", "key", "sandbox", "acp")
 NAMES = ("moss", "mosscode")
-USAGE = (
-    "%(prog)s [选项] [PROMPT]\n       %(prog)s setup | login | config | doctor | models | key | plugin | sandbox | acp"
-)
+USAGE = "%(prog)s [选项] [PROMPT]\n       %(prog)s setup | config | doctor | models | key | sandbox | acp"
 DESCRIPTION = "MossCode：终端中的 coding agent。在项目目录中运行即可开始。"
 EXAMPLES = """\
 子命令：
   setup [--add]         创建用户级配置 ~/.mosscode/config.yaml，或追加 Provider
-  login [openrouter|copilot|status|logout]
-                        通过浏览器 OAuth PKCE 或设备码登录模型服务
-  config [--web]        查看配置概要，或启动仅限本机访问的临时 Web 配置面板
+  config [--config 路径] 查看当前生效的模型配置概要
   doctor [--ping]       检查安装、配置和依赖工具；默认不发送请求，加 --ping 探测连通性
   models [关键词|update] 查找模型目录中的窗口和价格，或下载最新目录
   key set|delete 名称    在系统凭据管理器中保存或删除 API 密钥
-  plugin install|list|update|remove|enable|disable
-                        安装和管理插件（Skill、命令、子 Agent、MCP、Hook）
   sandbox cleanup [项目] 移除 Windows 受限令牌沙箱加在目录上的访问控制
   acp                   启动 Agent Client Protocol (ACP) 编辑器服务（stdio JSON-RPC）
 
@@ -40,7 +34,7 @@ EXAMPLES = """\
   Get-Content error.log | moss -p "解释这个错误"
   moss -c                                恢复本项目最近的会话
 
-moss 与 mosscode 是同一个命令。要把 setup、login、config、doctor、models、key、plugin、sandbox 或 acp 当作消息发送，写成 moss -- doctor。
+moss 与 mosscode 是同一个命令。要把 setup、config、doctor、models、key、sandbox 或 acp 当作消息发送，写成 moss -- doctor。
 """
 
 
@@ -108,11 +102,6 @@ def parser() -> argparse.ArgumentParser:
         help="本次运行信任项目级 Hook 文件（不写入确认记录），用于无界面模式",
     )
     parser.add_argument(
-        "--trust-project-plugins",
-        action="store_true",
-        help="本次运行信任项目声明的插件（不写入确认记录），用于无界面模式",
-    )
-    parser.add_argument(
         "--trust-project-config",
         action="store_true",
         help="本次运行信任项目的 .mosscode/config.yaml（不写入确认记录），用于无界面模式",
@@ -122,11 +111,6 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="本次运行信任项目的 .mosscode/mcp.yaml 和导入的 .mcp.json（不写入确认记录），用于无界面模式",
     )
-    # A team member in a pane of its own; started by the lead, not by hand.
-    parser.add_argument("--team-dir", help=argparse.SUPPRESS)
-    parser.add_argument("--team-member", help=argparse.SUPPRESS)
-    # The project configuration the lead was using, by its content: the member takes no other.
-    parser.add_argument("--team-config-digest", help=argparse.SUPPRESS)
     return parser
 
 
@@ -134,9 +118,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse and check the combinations; exits with 2 on a mistake, as argparse does."""
     command = parser()
     args = command.parse_args(argv)
-    if (args.team_dir is None) != (args.team_member is None):
-        command.error("--team-dir 和 --team-member 需要一起使用。")
-    if args.prompt is not None:  # The task is the value of -p or the positional prompt, not both.
+    if args.prompt is not None:
         if args.prompt and args.initial is not None:
             command.error("无界面任务只能给一个：-p 的值或位置参数 PROMPT。")
         if not args.prompt and args.initial is not None:
@@ -180,10 +162,6 @@ def _subcommand(name: str, argv: list[str]) -> int:
         from .setup import main as setup
 
         return setup(argv)
-    if name == "login":
-        from .login_command import main as login
-
-        return login(argv)
     if name == "config":
         from .config_command import main as config
 
@@ -196,10 +174,6 @@ def _subcommand(name: str, argv: list[str]) -> int:
         from .key_command import main as key
 
         return key(argv)
-    if name == "plugin":
-        from .plugin_command import main as plugin
-
-        return plugin(argv)
     if name == "sandbox":
         from .sandbox_command import main as sandbox
 
@@ -218,7 +192,7 @@ def main(argv: list[str] | None = None) -> None:
     if argv and argv[0] in SUBCOMMANDS:
         raise SystemExit(_subcommand(argv[0], argv[1:]))
     args = parse_arguments(argv)
-    if args.team_dir is None and not args.list_providers:
+    if not args.list_providers:
         if args.prompt is not None:
             args.prompt = with_stdin(args.prompt)
             if not args.prompt.strip():
@@ -229,7 +203,6 @@ def main(argv: list[str] | None = None) -> None:
     if args.prompt is None and not args.list_providers:
         from .terminal_theme import settle
 
-        # The interface colors are fixed when it is imported, so the background has to be known first.
         settle()
     from .cli import run
 

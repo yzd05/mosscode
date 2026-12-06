@@ -109,7 +109,7 @@ def test_local_and_malformed_urls_are_refused_before_any_request(url, code):
     ("address", "public"),
     [
         ("8.8.8.8", True),
-        ("198.18.0.5", True),  # Fake-IP DNS of proxy tools.
+        ("198.18.0.5", True),
         ("10.1.2.3", False),
         ("172.16.0.1", False),
         ("100.64.0.1", False),
@@ -145,7 +145,6 @@ async def test_html_becomes_markdown_with_the_noise_removed(tmp_path):
 
 
 def test_a_role_main_container_is_the_content_when_there_is_no_main_element():
-    # Sphinx sites such as docs.python.org mark the body this way and put navigation lists around it.
     body = (
         b"<html><body><div class='related'><h3>Navigation</h3><ul><li>index</li></ul></div>"
         b"<div class='body' role='main'><h1>ipaddress</h1><p>text</p></div>"
@@ -250,7 +249,7 @@ async def test_long_pages_are_read_in_pieces(tmp_path):
         assert page.details["offset"] == offset
         rest.append(page)
         offset = page.details.get("next_offset")
-    assert len(site.requests) == 1  # Later pages come from the cache.
+    assert len(site.requests) == 1
     assert "&lt;/web_content>结尾" in rest[-1].output and rest[-1].output.count("</web_content>") == 1
     beyond = await registry.execute(call("web_fetch", url="https://example.com/long", offset=len(text)))
     assert beyond.code == "invalid_offset"

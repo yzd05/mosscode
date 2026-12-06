@@ -37,7 +37,7 @@ _KEY_VALUE_ROW = re.compile(r"^  (\S(?:.*?\S)?)\s{2,}(.+)$")
 _HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("会话与上下文", ("help", "status", "session", "rename", "clear", "compact", "memory")),
     ("模式、模型与规划", ("plan", "do", "permissions", "model", "thinking", "goal", "todo")),
-    ("扩展与诊断", ("mcp", "skills", "agents", "hooks", "plugins", "tasks")),
+    ("扩展与诊断", ("mcp", "skills", "agents", "hooks", "tasks")),
 )
 
 _EXCLUDED_HINTS: dict[str, str] = {
@@ -47,7 +47,6 @@ _EXCLUDED_HINTS: dict[str, str] = {
     "resume": "请点击编辑器聊天面板右上角的历史会话图标切换或恢复过往会话。",
     "rewind": "对话与文件回退面板仅用于终端交互界面；在编辑器中可使用 Git 或本地历史记录恢复文件。",
     "worktree": "Git 工作树交互管理命令仅用于终端界面；你仍可在不同工作树目录中直接打开新的 ACP 会话。",
-    "team": "Agent 团队多面板视图仅用于终端交互界面。",
 }
 
 ACP_DESCRIPTION_OVERRIDES: dict[str, str] = {

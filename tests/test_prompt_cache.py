@@ -24,7 +24,6 @@ def with_cache(frames, protocol):
             if event["type"] == "message_start":
                 event["message"]["usage"].update(cache_read_input_tokens=80, cache_creation_input_tokens=20)
             if event["type"] == "message_delta":
-                # Cumulative update overwrites 80/20, retaining start input if omitted.
                 event["usage"].update(cache_read_input_tokens=100, cache_creation_input_tokens=30)
         elif protocol == "openai-responses" and event["type"] == "response.completed":
             event["response"]["usage"].update(input_tokens_details={"cached_tokens": 8, "cache_write_tokens": 2})
@@ -69,14 +68,12 @@ async def test_actual_sdk_cache_stats_and_separate_system_instructions(tmp_path,
                 blocks, ensure_ascii=False
             )
             assert len(payload["messages"]) == 1 and payload["messages"][0]["role"] == "user"
-            # The reminder is part of the history, so the history breakpoint sits on it.
             user = payload["messages"][0]["content"]
             assert len(user) == 2 and user[0]["text"] == "用户任务" and "cache_control" not in user[0]
             assert user[1]["text"].startswith("<system-reminder>") and user[1]["cache_control"] == {"type": "ephemeral"}
         else:
             content = payload["input"] if protocol == "openai-responses" else payload["messages"]
             role = "developer" if protocol == "openai-responses" else "system"
-            # Nothing follows the conversation: the reminder is its last message, not an instruction after it.
             if protocol == "openai-responses":
                 assert [m["role"] for m in content[-2:]] == ["user", "user"]
                 assert content[-2]["content"] == "用户任务" and content[-1]["content"].startswith("<system-reminder>")
@@ -87,8 +84,7 @@ async def test_actual_sdk_cache_stats_and_separate_system_instructions(tmp_path,
             assert "cache_control" not in json.dumps(payload)
             stable = payload["instructions"] if protocol == "openai-responses" else content[0]["content"]
             assert "<environment>" not in stable and "<system-reminder>" not in stable
-        assert "`read_file`" in stable and "`exit_plan_mode`" in stable and "`write_file`" not in stable
-        # Tool rules travel once, in the API tool descriptions.
+        assert "read_file" in tools and "`read_file`" not in stable and "`exit_plan_mode`" not in stable
         rule = "修改或覆盖已有文件前必须先用 read_file 读取"
         assert rule not in stable and rule in json.dumps(payload["tools"], ensure_ascii=False)
         assert all(b.closed for b in bodies)
@@ -107,7 +103,6 @@ def _unmarked(value):
 
 @pytest.mark.parametrize("protocol,cls,frames,path", CASES)
 async def test_each_request_starts_with_the_whole_previous_request_and_its_reply(tmp_path, protocol, cls, frames, path):
-    # Services that cache on their own (DeepSeek) reuse only a prefix an earlier request ended with.
     provider, requests, _ = adapter(protocol, cls, lambda: SSEBody(frames()))
     try:
         registry = create_default_registry(tmp_path, permission_mode="bypassPermissions", load_permissions=False)
@@ -121,14 +116,14 @@ async def test_each_request_starts_with_the_whole_previous_request_and_its_reply
         await conv.ask("三")
         key = "input" if protocol == "openai-responses" else "messages"
         rest = [_unmarked({name: value for name, value in body.items() if name != key}) for _, body in requests]
-        assert rest == [rest[0]] * 3  # Instructions, tools and environment do not change.
+        assert rest == [rest[0]] * 3
         sent = [_unmarked(body[key]) for _, body in requests]
         for before, after in zip(sent, sent[1:]):
             assert after[: len(before)] == before and after[len(before)]["role"] == "assistant"
         told = [json.dumps(after[len(before) :], ensure_ascii=False) for before, after in zip([[]] + sent, sent)]
         assert "<todo-list>" in told[0] and "计划模式" in told[0] and "距上次对话" in told[0]
         assert "<todo-list>" in told[1] and "[>] 2. 乙" in told[1] and "计划模式" not in told[1]
-        assert "<" not in told[2]  # The list did not change: nothing to tell.
+        assert "<" not in told[2]
     finally:
         await provider.close()
 
@@ -139,7 +134,6 @@ async def test_each_request_starts_with_the_whole_previous_request_and_its_reply
 async def test_anthropic_explicit_cache_capability_switch(explicit, official, marked):
     protocol, cls, frames, _ = CASES[0]
     provider, requests, _ = adapter(protocol, cls, lambda: SSEBody(frames()))
-    # Relays such as CC Switch forward the breakpoints to Anthropic, so any address is marked unless turned off.
     provider.config = replace(provider.config, prompt_cache=explicit, base_url=None)
     if official:
         provider.client.base_url = "https://api.anthropic.com"
@@ -186,9 +180,6 @@ async def test_cache_totals_are_known_lower_bound_after_missing_request():
     assert (total.input_tokens, total.cached_input_tokens, total.cache_write_tokens) == (22, 8, 2)
     assert (total.missing_cached, total.missing_cache_write, total.requests) == (1, 1, 3)
     assert cache_hit_rate(total) is None
-
-
-# Default breakpoints on any address -------------------------------------------------------
 
 
 def _gateway(reject):
@@ -241,7 +232,7 @@ async def test_a_service_refusing_the_breakpoints_gets_the_request_without_them_
         assert any(isinstance(e, Completed) for e in await _ask(provider))
         assert [_marked(body) for body in requests] == [True, False]
         await _ask(provider)
-        assert [_marked(body) for body in requests] == [True, False, False]  # Not tried again.
+        assert [_marked(body) for body in requests] == [True, False, False]
     finally:
         await provider.close()
 
@@ -252,7 +243,7 @@ async def test_a_service_refusing_the_breakpoints_gets_the_request_without_them_
         ((400, "model not found"), [True]),
         ((400, "prompt is too long: 300000 tokens"), [True]),
         ((401, "cache_control"), [True]),
-        ((400, "cache_control: still broken"), [True, False]),  # Fails without them too: not their fault.
+        ((400, "cache_control: still broken"), [True, False]),
     ],
 )
 async def test_other_refusals_are_reported_and_breakpoints_stay(error, sent):

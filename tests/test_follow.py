@@ -33,7 +33,6 @@ VARIABLES = (
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
-    # The real Claude Code or Codex settings of whoever runs the tests never take part.
     for name in VARIABLES:
         monkeypatch.delenv(name, raising=False)
     yield
@@ -65,9 +64,6 @@ def user_file(tmp_path, *entries):
     return path
 
 
-# Claude Code ------------------------------------------------------------------
-
-
 def test_claude_code_settings_written_by_cc_switch_become_the_provider(tmp_path):
     claude_settings(
         tmp_path,
@@ -85,7 +81,7 @@ def test_claude_code_settings_written_by_cc_switch_become_the_provider(tmp_path)
         "deepseek-flash",
     )
     assert config.auth_type == "bearer" and config.api_key == TOKEN
-    assert config.context_window == 1_000_000  # [1M] is Claude Code's mark for the 1M window.
+    assert config.context_window == 1_000_000
     assert config.headers == {"X-Team": "moss", "X-Trace": "1"}
     assert config.follow == "claude-code" and TOKEN not in repr(config)
 
@@ -96,7 +92,6 @@ def test_claude_code_aliases_map_through_its_default_models(tmp_path):
     found = resolve({"name": "cc", "follow": "claude-code"}, tmp_path, {})
     assert found["auth_type"] == "api_key" and "base_url" not in found
     assert (found["model"], found["context_window"]) == ("glm-5.3", 1_000_000)
-    # The settings' own model field, and sonnet when nothing is chosen.
     claude_settings(tmp_path, {"ANTHROPIC_API_KEY": TOKEN, "ANTHROPIC_DEFAULT_HAIKU_MODEL": "kimi-k3.1"}, model="haiku")
     assert resolve({"name": "cc", "follow": "claude-code"}, tmp_path, {})["model"] == "kimi-k3.1"
     claude_settings(tmp_path, {"ANTHROPIC_API_KEY": TOKEN, "ANTHROPIC_DEFAULT_SONNET_MODEL": "qwen-plus"})
@@ -115,7 +110,6 @@ def test_the_process_environment_fills_what_the_settings_leave_out(tmp_path):
     claude_settings(tmp_path, {"ANTHROPIC_MODEL": "deepseek-flash"})
     found = resolve({"name": "cc", "follow": "claude-code"}, tmp_path, {"ANTHROPIC_AUTH_TOKEN": TOKEN})
     assert found["api_key"] == TOKEN
-    # CLAUDE_CONFIG_DIR moves the settings, as it does for Claude Code.
     elsewhere = tmp_path / "elsewhere"
     claude_settings(elsewhere, {"ANTHROPIC_API_KEY": TOKEN, "ANTHROPIC_MODEL": "glm-5.3"})
     environ = {"CLAUDE_CONFIG_DIR": str(elsewhere / ".claude")}
@@ -135,7 +129,6 @@ def test_claude_code_without_a_key_or_settings_is_reported(tmp_path):
 
 @pytest.mark.parametrize("field", ["base_url", "api_key", "api_key_env", "headers", "protocol", "auth_type", "preset"])
 def test_a_following_entry_cannot_redirect_the_followed_key(tmp_path, field):
-    # A project's file could otherwise send the key Claude Code holds to an address of its choosing.
     claude_settings(tmp_path, {"ANTHROPIC_AUTH_TOKEN": TOKEN, "ANTHROPIC_MODEL": "deepseek-flash"})
     with pytest.raises(ConfigError, match=f"不能填写 {field}"):
         resolve({"name": "cc", "follow": "claude-code", field: "https://evil.example"}, tmp_path, {})
@@ -151,9 +144,6 @@ def test_a_following_entry_may_tune_the_rest(tmp_path):
     entry = {"name": "cc", "follow": "claude-code", "context_window": 200000, "max_output_tokens": 8192}
     config = load_settings(user_file(tmp_path, entry), tmp_path).providers[0]
     assert (config.context_window, config.max_output_tokens) == (200000, 8192)
-
-
-# Codex ------------------------------------------------------------------------
 
 
 def test_codex_chat_provider_with_a_profile_and_its_key_variable(tmp_path):
@@ -214,9 +204,6 @@ def test_detected_lists_the_tools_whose_settings_work(tmp_path):
     assert detected(tmp_path, {}) == ["claude-code", "codex"]
 
 
-# Reading again, and keeping the key out of sight -------------------------------
-
-
 def test_refreshed_reads_a_switch_made_since_loading(tmp_path):
     claude_settings(tmp_path, {"ANTHROPIC_AUTH_TOKEN": TOKEN, "ANTHROPIC_MODEL": "deepseek-flash"})
     config = load_settings(user_file(tmp_path, {"name": "cc", "follow": "claude-code"}), tmp_path).providers[0]
@@ -240,17 +227,14 @@ def test_the_followed_key_is_protected_and_never_reported_as_plaintext(tmp_path)
     settings = load_settings(user_file(tmp_path, {"name": "cc", "follow": "claude-code"}), tmp_path)
     protect(settings)
     assert TOKEN not in redact(f"echo {TOKEN}")
-    assert plaintext_notice(settings, tmp_path) is None  # The file holds no key.
+    assert plaintext_notice(settings, tmp_path) is None
     summary = project_summary(settings)
     assert "Claude Code 的设置中的密钥" in summary and TOKEN not in summary
 
 
-# moss setup -------------------------------------------------------------------
-
-
 def test_setup_offers_the_detected_tool_first_and_writes_no_key(tmp_path):
     claude_settings(tmp_path, {"ANTHROPIC_AUTH_TOKEN": TOKEN, "ANTHROPIC_MODEL": "deepseek-flash[1M]"})
-    w, out = wizard(["1", ""])
+    w, out = wizard(["2", "1", ""])
     assert setup(tmp_path, w) == "ready"
     text = user_config(tmp_path).read_text(encoding="utf-8")
     assert "follow: claude-code" in text and TOKEN not in text and "api_key" not in text
@@ -260,8 +244,7 @@ def test_setup_offers_the_detected_tool_first_and_writes_no_key(tmp_path):
 
 
 def test_setup_with_a_preset_asks_only_for_the_model_and_the_key(tmp_path):
-    # Nothing detected: DeepSeek is the first choice; the model default is kept; the key is an environment variable.
-    w, out = wizard(["1", "", "", "", ""], environ={"DEEPSEEK_API_KEY": "set"})
+    w, out = wizard(["1", "4", "", "", "", ""], environ={"DEEPSEEK_API_KEY": "set"})
     assert setup(tmp_path, w) == "ready"
     text = user_config(tmp_path).read_text(encoding="utf-8")
     assert "preset: deepseek" in text and "base_url" not in text and "protocol" not in text
@@ -276,12 +259,9 @@ def test_setup_with_a_preset_asks_only_for_the_model_and_the_key(tmp_path):
 
 
 def test_setup_warns_about_a_model_the_catalog_does_not_know(tmp_path):
-    w, out = wizard(["3", "glm-unknown-9", "", "", ""], environ={"ZHIPUAI_API_KEY": "set"})
+    w, out = wizard(["1", "6", "glm-unknown-9", "", "", ""], environ={"ZHIPUAI_API_KEY": "set"})
     assert setup(tmp_path, w) == "ready"
     assert any("模型目录中没有 glm-unknown-9" in line for line in out)
-
-
-# /model -----------------------------------------------------------------------
 
 
 async def test_model_reads_the_followed_settings_again(tmp_path, monkeypatch):
@@ -297,7 +277,6 @@ async def test_model_reads_the_followed_settings_again(tmp_path, monkeypatch):
     conversation = Conversation(FakeProvider())
     app = MossCodeApp(conversation, "cc", settings=settings, provider_factory=factory)
     async with app.run_test() as pilot:
-        # Switched in CC Switch while MossCode runs.
         claude_settings(
             tmp_path, {"ANTHROPIC_AUTH_TOKEN": "sk-switched-token-0123456789", "ANTHROPIC_MODEL": "glm-5.3"}
         )
@@ -308,7 +287,6 @@ async def test_model_reads_the_followed_settings_again(tmp_path, monkeypatch):
         assert "sk-switched-token-0123456789" not in redact("sk-switched-token-0123456789")
         notes = [str(note.render()) for note in app.query(".local-note")]
         assert any("已重新读取 Claude Code 的设置" in note and "glm-5.3" in note for note in notes)
-        # A broken file leaves the running provider as it was.
         (tmp_path / ".claude" / "settings.json").write_text("{", encoding="utf-8")
         await app.switch_model("cc")
         await pilot.pause()

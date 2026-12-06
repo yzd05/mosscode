@@ -72,7 +72,7 @@ MossCode 自己放进去的链接和复制的文件不算改动。检查失败�
 | 分支 | `mosscode/<名称>` |
 | 元数据 | `<仓库根>/.mosscode/worktrees/.meta/<名称>.json`：名称、路径、分支、基准提交、创建时间、手动或临时、链接与复制的文件、使用中的进程与任务 |
 
-- 名称中的 `/` 在目录名和分支名中换成 `+`：`team/alice` 的目录为 `team+alice`，分支为 `mosscode/team+alice`。
+- 名称中的 `/` 在目录名和分支名中换成 `+`：`feat/alice` 的目录为 `feat+alice`，分支为 `mosscode/feat+alice`。
 - 第一次创建时在 `.git/info/exclude` 中加一行 `/.mosscode/worktrees/`，主目录的 `git status` 不会显示工作树。不修改 `.gitignore` 和 `.git/config`。
 - 主仓库的 git hooks（如 `pre-commit`）在工作树中同样生效。
 

@@ -393,7 +393,6 @@ async def execute(data, manifest, args):
         write_json(job_dir / "normalized.json", previous)
         raise ValueError(guard.reason)
     job = await Job.create(native)
-    # Read the pinned Harbor trial identities, but leave dispatch and resume entirely to Harbor.
     counts, index = {}, {}
     for trial in job._trial_configs:
         spec = next(a for a in manifest["agents"] if a["config_hash"] == digest(trial.agent.model_dump(mode="json")))

@@ -26,7 +26,7 @@ from test_cli import setup_cli
 from test_commands import FakeUI, context, run
 from test_context import NO_SUMMARY_REPLY, summary_reply
 from test_sessions import assistant, drain, make, user, write_session
-from test_skills import places  # noqa: F401  (fixture)
+from test_skills import places  # noqa: F401
 from waiting import until
 
 PY = "${PYTHON}"
@@ -88,12 +88,9 @@ def names(seen):
     return [item[0] for item in seen]
 
 
-# Configuration -------------------------------------------------------------------------------
-
-
 def test_three_files_append_in_order(tmp_path):
     root = project(tmp_path)
-    for (_source, path, _plugin), hook_id in zip(hook_paths(root), ("u1", "p1", "l1")):
+    for (_source, path), hook_id in zip(hook_paths(root), ("u1", "p1", "l1")):
         write_hooks(path, {"id": hook_id, "event": "turn_end", "action": {"type": "command", "command": "x"}})
     hooks = HookEngine(root, trust_project=True)
     assert [h.id for h in hooks.hooks] == ["u1", "p1", "l1"]
@@ -164,9 +161,6 @@ def test_static_reject_needs_no_action_and_async_follows_the_event(tmp_path):
     assert not hook.background
 
 
-# Condition parsing ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "expression,event,message",
     [
@@ -194,9 +188,6 @@ def test_quotes_keep_operators_and_templates_are_checked(tmp_path):
         parse_hook(
             {"id": "t", "event": "session_start", "action": {"type": "prompt", "message": "{{path}}"}}, "user", tmp_path
         )
-
-
-# Condition evaluation ------------------------------------------------------------------------
 
 
 def matches(expression, event="pre_tool_use", **fields):
@@ -234,9 +225,6 @@ def test_commands_and_args():
     assert matches("tool == Bash || tool == Read", tool="read_file")
 
 
-# Trust ---------------------------------------------------------------------------------------
-
-
 def test_project_files_need_trust_by_content(tmp_path):
     root = project(tmp_path)
     write_hooks(hook_paths(root)[0][1], {"id": "u", "event": "turn_end", "action": {"type": "command", "command": "x"}})
@@ -251,9 +239,9 @@ def test_project_files_need_trust_by_content(tmp_path):
     assert hooks.pending_trust() == () and hooks.untrusted
     hooks.trust(hooks.untrusted[0])
     assert [h.id for h in hooks.hooks] == ["u", "p"]
-    assert [h.id for h in HookEngine(root).hooks] == ["u", "p"]  # Remembered by hash.
+    assert [h.id for h in HookEngine(root).hooks] == ["u", "p"]
     write_hooks(path, {"id": "p", "event": "turn_end", "action": {"type": "command", "command": "y"}})
-    assert [h.id for h in HookEngine(root).hooks] == ["u"]  # Changed content: asked again.
+    assert [h.id for h in HookEngine(root).hooks] == ["u"]
 
 
 def test_trust_flag_writes_no_record(tmp_path):
@@ -273,8 +261,6 @@ async def test_the_model_cannot_write_hook_files(tmp_path, name):
     result = await execute(tools, "write_file", path=f".mosscode/{name}", content="hooks: []")
     assert result.code == "policy_protected" and "Hook" in result.output
 
-
-# Command actions -----------------------------------------------------------------------------
 
 PROBE = """import json, os, sys
 data = json.load(sys.stdin)
@@ -323,7 +309,6 @@ async def test_stdin_environment_cwd_and_argv(tmp_path):
 
 
 async def test_numeric_argv_parts_become_text(tmp_path):
-    # YAML reads `[git, log, -3]` as a number in the last slot.
     hooks = engine(
         tmp_path,
         {
@@ -393,9 +378,6 @@ async def test_missing_command_and_nonzero_exit_fail(tmp_path):
     assert "找不到命令" in hooks.recent[0].detail and hooks.recent[1].exit_code == 1
     assert "退出码为 1：炸了" in hooks.recent[1].detail
     assert len(hooks.take_notices()) == 2
-
-
-# Http actions --------------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -511,7 +493,6 @@ async def test_failures_and_no_redirects(tmp_path, server):
         ),
     )
     await hooks.fire(post_tool(command="x"))
-    # Windows retries a refused connection for about two seconds, so that one may also end as a timeout.
     outcomes = [
         (r.hook, r.outcome if r.hook != "refused" else r.outcome in {"failed", "timeout"}, r.status)
         for r in hooks.recent
@@ -526,9 +507,6 @@ async def test_failures_and_no_redirects(tmp_path, server):
     assert all("s3" not in r.detail for r in hooks.recent)
 
 
-# Prompt and agent actions --------------------------------------------------------------------
-
-
 async def test_prompt_templates_and_agent_placeholder(tmp_path):
     hooks = engine(
         tmp_path,
@@ -539,7 +517,7 @@ async def test_prompt_templates_and_agent_placeholder(tmp_path):
         "post_tool_use", "main", "write_file", {"path": "a.py"}, Operation("write_file", "a.py"), hooks.root
     )
     assert (await hooks.fire(event)).notes == (("note", "改了 a.py（write_file）"),)
-    await hooks.drain(1)  # Agent actions always run in the background.
+    await hooks.drain(1)
     await hooks.fire(event)
     await hooks.drain(1)
     assert [r.outcome for r in hooks.recent] == ["ok", "skipped", "ok", "skipped"]
@@ -548,9 +526,6 @@ async def test_prompt_templates_and_agent_placeholder(tmp_path):
     await hooks.fire(event)
     await hooks.drain(1)
     assert len(hooks.take_notices()) == 1
-
-
-# Engine --------------------------------------------------------------------------------------
 
 
 async def test_order_and_the_first_rejection_stops(tmp_path):
@@ -568,7 +543,7 @@ async def test_order_and_the_first_rejection_stops(tmp_path):
     )
     assert outcome.rejection == ("second", "Hook second 拒绝了此调用：不许执行命令")
     assert outcome.notes == (("first", "一"),) and not marker.exists()
-    assert hooks.take_notices() == []  # A rejection is the hook's job, not a failure.
+    assert hooks.take_notices() == []
     outcome = await hooks.fire(
         tool_event("pre_tool_use", "main", "read_file", {"path": "a"}, Operation("read_file", "a"), hooks.root)
     )
@@ -607,7 +582,7 @@ async def test_once(tmp_path):
     assert hooks.recent == type(hooks.recent)() and hooks.status(hooks.find("first-time")) == "已启用"
     await hooks.fire(turn_start(prompt="go"))
     await hooks.fire(turn_start(prompt="go"))
-    assert [r.outcome for r in hooks.recent] == ["failed"]  # A failure still counts as its one run.
+    assert [r.outcome for r in hooks.recent] == ["failed"]
     assert hooks.status(hooks.find("first-time")) == "once 已执行"
     hooks.new_session()
     await hooks.fire(turn_start(prompt="go"))
@@ -631,9 +606,6 @@ async def test_background_hooks_do_not_block_and_drain_cancels(tmp_path):
     await hooks.drain(0.5)
     assert [r.outcome for r in hooks.recent] == ["cancelled"]
     assert hooks.take_notices() == []
-
-
-# Log and notices -----------------------------------------------------------------------------
 
 
 async def test_log_lines_and_one_notice_per_turn(tmp_path, server):
@@ -674,9 +646,6 @@ async def test_log_lines_and_one_notice_per_turn(tmp_path, server):
     }
     assert lines[0]["outcome"] == "failed" and lines[0]["status"] == 500 and lines[2]["outcome"] == "rejected"
     assert "secret" not in text and "MOSSCODE_" not in text
-
-
-# Tools and permissions -----------------------------------------------------------------
 
 
 def guard(**extra):
@@ -798,7 +767,6 @@ async def test_post_hooks_annotate_results_and_force_a_reread(tmp_path):
 
 
 async def test_tool_row_shows_the_hook_change(tmp_path):
-    # The row shows only the first output line and the diff, so the notice gets its own line.
     from mosscode.conversation import Conversation
     from mosscode.messages import ToolProgress, ToolResult
     from mosscode.tui import MossCodeApp, ToolEntry
@@ -827,9 +795,6 @@ async def test_no_notice_when_the_file_is_untouched(tmp_path):
     assert not result.is_error
 
 
-# Fork sub-agents ----------------------------------------------------------------------------
-
-
 async def test_fork_views_report_their_agent(tmp_path):
     hooks = engine(
         tmp_path,
@@ -848,7 +813,7 @@ async def test_fork_views_report_their_agent(tmp_path):
     assert result.code != "hook_rejected"
 
 
-async def test_fork_skill_runs_fire_tool_events_only(tmp_path, places):  # noqa: F811 (fixture)
+async def test_fork_skill_runs_fire_tool_events_only(tmp_path, places):  # noqa: F811
     from mosscode.builtin_commands import BUILTIN
     from test_skills import fork_run, fork_skill, load
 
@@ -869,7 +834,6 @@ async def test_fork_skill_runs_fire_tool_events_only(tmp_path, places):  # noqa:
     tools = create_default_registry(hooks.root, permission_mode="bypassPermissions", load_permissions=False)
     conversation = make(tmp_path, provider, registry=tools, skills=load(places, reserved=BUILTIN.names()), hooks=hooks)
     await fork_run(conversation, "/rev a.py")
-    # subagent_start on the main side; subagent_stop runs in the background.
     assert [n for n in names(seen) if n != "subagent_stop"] == [
         "session_start",
         "turn_start",
@@ -884,8 +848,6 @@ async def test_fork_skill_runs_fire_tool_events_only(tmp_path, places):  # noqa:
         assert "TURN-NOTE" not in " ".join(item.text for item in request[1].supplements)
     await conversation.close()
 
-
-# Cancellation -------------------------------------------------------------------------------
 
 WAIT = "import pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text('started'); time.sleep(30)"
 
@@ -928,9 +890,6 @@ async def test_cancelling_post_hooks_keeps_the_result(tmp_path):
     assert '<hook-notification hook="note">' in result.output
 
 
-# Injection ----------------------------------------------------------------------------------
-
-
 def supplements(request):
     return {item.kind: item.text for item in request[1].supplements}
 
@@ -958,7 +917,6 @@ async def test_where_hook_text_goes(tmp_path):
     first, second, third = map(supplements, provider.requests[:3])
     assert first == second == third and "hook-notification" not in first
     assert "=== Hook ss" in first["hook-context"] and "SS new" in first["hook-context"]
-    # Turn and pre-send output is told as the last message of the request, once per change, and kept in the history.
     told = [request[0][-1] for request in provider.requests[:3]]
     assert all(m.synthetic == REMINDER and "<hook-notification>" in m.text for m in told)
     assert "TS 甲" in told[0].text and "PS 1" in told[0].text
@@ -1017,9 +975,6 @@ async def test_prefix_and_request_positions_for_every_protocol(index):
             assert texts[3].startswith("问题\n\n<hook-notification>")
 
 
-# Event timing -------------------------------------------------------------------------------
-
-
 async def test_one_turn_in_order(tmp_path):
     hooks = engine(tmp_path)
     seen = record(hooks)
@@ -1064,9 +1019,6 @@ async def test_errors_and_compaction(tmp_path):
     await conversation.close()
 
 
-# Session events -----------------------------------------------------------------------------
-
-
 async def test_session_events(tmp_path):
     saved = write_session(tmp_path, [user("一"), assistant("二")])
     hooks = engine(tmp_path)
@@ -1107,9 +1059,6 @@ async def test_continue_starts_with_resume_and_close_waits(tmp_path):
     assert seen[0][2] == {"source": "resume"} and marker.exists()
 
 
-# /hooks -------------------------------------------------------------------------------------
-
-
 async def test_hooks_command(tmp_path, server):
     base, _ = server
     root = project(tmp_path)
@@ -1134,7 +1083,6 @@ async def test_hooks_command(tmp_path, server):
     ui = await run(context(conversation), "/hooks")
     report = ui.notes[-1]
     assert report.startswith("Hook（已启用 1 条）") and "用户级" in report and "项目级" in report
-    # Paths as the user knows them; condition and action on their own indented lines.
     shown = str(Path(".mosscode", "hooks.yaml"))
     assert f"用户级  {Path('~', shown)}\n  web · turn_end · 已启用\n      请求  POST {base}/ok\n" in report
     assert (
@@ -1194,7 +1142,7 @@ async def test_tui_asks_before_session_start(tmp_path, key, trusted):
     async with app.run_test() as pilot:
         await until(lambda: app._pick is not None)
         await pilot.pause()
-        assert seen == []  # session_start waits for the answer.
+        assert seen == []
         await pilot.press(key)
         await until(lambda: seen)
         assert names(seen) == ["session_start"] and app._pick is None
@@ -1207,9 +1155,6 @@ def test_headless_hooks_command_exits_with_code_2(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2 and capsys.readouterr().err.startswith("/hooks 只能在交互界面中使用。")
-
-
-# -p -----------------------------------------------------------------------------------------
 
 
 def cli_project(tmp_path, monkeypatch, *hooks, user_hooks=()):

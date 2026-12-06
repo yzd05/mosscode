@@ -12,7 +12,6 @@ from test_agent import SequenceProvider, call, response
 from test_permission_modes import RemoteTool
 from test_permissions import approve, registry
 
-# web_fetch is offered in plan mode too; every fetch still asks.
 PLAN_TOOLS = {"read_file", "glob", "grep", "repo_map", "execute_command", "exit_plan_mode", "web_fetch", "todo_write"}
 CATASTROPHIC = ["rm -rf /", "Remove-Item C:\\ -Recurse -Force", "format C:", "dd if=x of=/dev/sda", "shutdown -h now"]
 RISKY = ["rm -rf build", "Remove-Item build -Recurse -Force", "git reset --hard", "git push --force", "git clean -fd"]
@@ -95,7 +94,6 @@ async def test_exit_plan_mode_headless_requires_approval_and_stays_in_plan(tmp_p
 )
 async def test_plan_choices_set_the_next_mode(tmp_path, entered_from, choice, after):
     reg = plan_registry(tmp_path, entered_from)
-    # Rules never decide whether planning ends.
     reg.permissions.layers[2] = (parse_rule("Bash(*)", "allow"),)
     result, request = await approve(reg, call("exit_plan_mode", plan="## 步骤\n1. 修改"), choice)
     assert request.choices == PLAN_CHOICES and request.operation.tool == "exit_plan_mode"
@@ -137,10 +135,8 @@ async def test_plan_approval_switches_tools_within_one_task(tmp_path):
     codes = [r.code for m in conv.history if m.role == "tool" for r in m.tool_results]
     assert codes == ["plan_blocked", None, None]
     assert (tmp_path / "a").read_text() == "planned" and conv.mode == "normal"
-    # A conversation adds the task tools for background commands.
     offered = PLAN_TOOLS | {"task_output", "task_stop"}
     assert [{t.name for t in r[2]} == offered for r in provider.requests] == [True, True, False, False]
-    # The environment supplement follows the switch within the same task.
     assert '"acceptEdits"' in provider.requests[2][1].supplements[0].text
 
 

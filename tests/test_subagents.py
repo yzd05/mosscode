@@ -19,8 +19,6 @@ from mosscode.tools.files import FileState
 from test_agent import call, response
 from test_sessions import drain, make
 
-# Helpers ------------------------------------------------------------------------------------------
-
 
 def write_agent(base: Path, name: str, front: str = "", body: str = "你是测试用的子 Agent。") -> Path:
     base.mkdir(parents=True, exist_ok=True)
@@ -91,9 +89,6 @@ def main_requests(provider, marker="SUB-"):
     return [r for r in provider.requests if marker not in r[1].stable and not is_fork(r[0])]
 
 
-# Definitions --------------------------------------------------------------------------------
-
-
 def test_three_places_override_and_problems(tmp_path, isolated_home):
     project = project_of(tmp_path)
     user = isolated_home / ".mosscode" / "agents"
@@ -157,9 +152,6 @@ async def test_unknown_type_and_missing_provider(tmp_path):
     await conv.close()
 
 
-# A definition sub-agent --------------------------------------------------------------------------
-
-
 async def test_definition_runs_in_a_blank_conversation(tmp_path):
     write_agent(agents_dir(tmp_path), "worker", "tools: Read, Grep\n", "SUB-WORKER")
     (project_of(tmp_path) / "AGENTS.md").write_text("PROJECT-RULE", encoding="utf-8")
@@ -190,7 +182,6 @@ async def test_definition_runs_in_a_blank_conversation(tmp_path):
     assert {"agent", "task_output", "task_stop"} <= {tool.name for tool in main[0][2]}
     result = tool_results_of(main[1])[0]
     assert result.output.startswith("WORKER-DONE") and "工具调用 1 次" in result.output and not result.is_error
-    # Usage counted in the task and the session; its own transcript.
     task = conv.tasks.get("t1")
     assert task.status == "completed" and task.usage.input_tokens == 30
     assert conv.total_usage.input_tokens == 40
@@ -206,8 +197,6 @@ async def test_a_sub_agent_keeps_its_images_beside_its_own_transcript(tmp_path_f
 
     from mosscode.session import load_session
 
-    # .../projects/<key>/sessions/<id>/subagents/t1/images/<sha>.png is the deepest path the suite writes; under
-    # tmp_path (named after this long test) an in-repo basetemp of 10+ characters pushes it past Windows' MAX_PATH.
     tmp_path = tmp_path_factory.mktemp("img")
     write_agent(agents_dir(tmp_path), "worker", "tools: Read\n", "SUB-WORKER")
     Image.new("RGB", (4, 3), "red").save(project_of(tmp_path) / "shot.png")
@@ -257,9 +246,6 @@ async def test_max_turns_and_global_limit(tmp_path):
     await conv.close()
 
 
-# Fork -------------------------------------------------------------------------------------------
-
-
 async def test_fork_shares_the_prefix_and_is_refused_nesting(tmp_path):
     def script(messages, system, tools):
         if is_fork(messages):
@@ -290,7 +276,6 @@ async def test_fork_shares_the_prefix_and_is_refused_nesting(tmp_path):
     forks = [r for r in provider.requests if is_fork(r[0])]
     first, second = forks[0], forks[1]
     parent_messages, parent_system, parent_tools = main[0]
-    # The same system prompt, prefix supplements and tools; history up to the assistant message.
     for messages, system, tools in (first, second):
         assert system.stable == parent_system.stable and tools == parent_tools
         prefix = lambda s: [item for item in s.supplements if item.kind in PREFIX_KINDS]
@@ -304,9 +289,6 @@ async def test_fork_shares_the_prefix_and_is_refused_nesting(tmp_path):
     await conv.close()
 
 
-# File state -------------------------------------------------------------------------------------
-
-
 async def test_file_state_per_sub_agent(tmp_path):
     from test_agent import call as make_call
 
@@ -316,15 +298,12 @@ async def test_file_state_per_sub_agent(tmp_path):
     assert not (await main.execute(make_call("read_file", "r", path="a.txt"))).is_error
     fresh = main.for_agent(agent="subagent", agent_type="w", permissions=main.permissions)
     edited = await fresh.execute(make_call("edit_file", "e", path="a.txt", old_text="one", new_text="two"))
-    assert edited.is_error  # Never read in this sub-agent.
+    assert edited.is_error
     fork = main.for_agent(agent="fork", agent_type="fork", permissions=main.permissions, state=main.file_state().copy())
     assert not (await fork.execute(make_call("edit_file", "e", path="a.txt", old_text="one", new_text="two"))).is_error
     stale = await main.execute(make_call("edit_file", "e", path="a.txt", old_text="two", new_text="three"))
     assert stale.code == "stale_read"
     assert main.file_state() is not fork.file_state() and isinstance(fresh.file_state(), FileState)
-
-
-# Permissions --------------------------------------------------------------------------------
 
 
 def test_effective_mode():
@@ -364,7 +343,6 @@ async def test_plan_session_blocks_general_writes(tmp_path):
             and messages[0].text == "写文件"
         ):
             pass
-        # The child's first request: its prompt, then the plan-mode reminder it inherits.
         if asked(messages) == "写文件" and all(m.role == "user" for m in messages):
             return response(calls=[call("write_file", "w", path="a.txt", content="x")])
         if messages[0].text == "写文件":
@@ -406,8 +384,7 @@ async def test_foreground_approval_goes_to_the_shared_queue_and_detach_denies(tm
             conv.registry.permissions.respond(event.id, "session")
     assert len(requests) == 1 and requests[0].source == "子 Agent writer · 写一个"
     assert (project_of(tmp_path) / "one.txt").exists()
-    assert conv.registry.permissions.session == []  # Its grant stays in the sub-agent.
-    # Moving to the background answers a waiting approval with "deny".
+    assert conv.registry.permissions.session == []
     provider.requests.clear()
     stream = conv.reply("再来")
     async for event in stream:
@@ -417,9 +394,6 @@ async def test_foreground_approval_goes_to_the_shared_queue_and_detach_denies(tm
     assert "已转入后台" in tool_results_of(main_requests(provider)[1])[0].output
     assert conv.tasks.get("t2").result.startswith("写完：approval_required")
     await conv.close()
-
-
-# Parallel ---------------------------------------------------------------------------------------
 
 
 def test_adjacent_agent_calls_group(tmp_path):
@@ -462,9 +436,6 @@ async def test_three_agents_run_at_once(tmp_path):
     results = tool_results_of(main_requests(provider)[1])
     assert [r.output.split("\n")[0] for r in results] == ["结果 0", "结果 1", "结果 2"]
     await conv.close()
-
-
-# Background and notifications -------------------------------------------------------------
 
 
 async def test_background_limits_and_auto_background(tmp_path):
@@ -553,7 +524,6 @@ async def test_notifications_idle_and_busy(tmp_path):
     assert sent[-1].synthetic == NOTIFICATION and "<task-notification>" in sent[-1].text
     assert "任务：t1" in sent[-1].text and "后台结论" in sent[-1].text and "已完成" in sent[-1].text
     assert conv.notifications == () and await drain(conv.notify()) == []
-    # Busy: merged at the next iteration boundary, once.
     gate.clear()
     ready.clear()
     events = await drain(conv.reply("忙"))
@@ -585,9 +555,6 @@ async def test_stopped_tasks_never_notify(tmp_path):
     assert stop.output == "已停止任务 t1。" and "已取消" in output.output
     assert conv.tasks.get("t1").status == "cancelled" and conv.notifications == ()
     await conv.close()
-
-
-# Transcripts, cancellation and session switches -------------------------------------------
 
 
 async def test_no_transcript_without_persistence_and_resume_ignores_tasks(tmp_path):
@@ -652,9 +619,6 @@ async def test_cancel_foreground_and_clear_cancels_background(tmp_path):
     await conv.clear()
     assert background.status == "cancelled" and conv.tasks.tasks == {} and conv.notifications == ()
     await conv.close()
-
-
-# Hooks -------------------------------------------------------------------------------
 
 
 def hook_engine(tmp_path, *hooks):
@@ -758,7 +722,7 @@ async def test_agent_action_runs_in_the_background(tmp_path):
     assert all("检查通过" not in m.text for m in conv.history)
     log = [json.loads(line) for line in hooks.log_path.read_text(encoding="utf-8").splitlines()]
     outcomes = [(r["hook"], r["outcome"]) for r in log]
-    assert ("review", "ok") in outcomes and ("review", "skipped") in outcomes  # The nested one.
+    assert ("review", "ok") in outcomes and ("review", "skipped") in outcomes
     assert "检查通过" in next(r["detail"] for r in log if r["outcome"] == "ok")
     assert conv.tasks.get("t2") is None
     await conv.close()
@@ -794,9 +758,6 @@ async def test_agent_action_timeout(tmp_path):
 def test_task_label():
     task = Task("t1", "agent", "subagent", "explore", "查找配置", "p")
     assert task.label == "explore · 查找配置" and task.status == "running"
-
-
-# Commands ---------------------------------------------------------------------------
 
 
 def hanging_conversation(tmp_path, gate=None):
@@ -915,18 +876,15 @@ async def test_clear_and_exit_ask_first(tmp_path):
     await run(ctx, "/clear")
     title = ui.calls[-1][1]
     assert ui.calls[-1][0] == "choose" and "1 个后台任务" in title and ui.calls[-1][3] == 1
-    await ui.pick(1)  # 返回
+    await ui.pick(1)
     assert conv.tasks.get("t1").status == "running" and ("clear_screen",) not in ui.calls
     await run(ctx, "/exit")
     await ui.pick(0)
     assert ui.calls[-1] == ("exit",) and conv.tasks.get("t1").status == "cancelled"
     assert ui.notes[-1] == "└ 已取消 1 个后台任务。"
-    await run(ctx, "/clear")  # Nothing running: no question.
+    await run(ctx, "/clear")
     assert ("clear_screen",) in ui.calls
     await conv.close()
-
-
-# -p --------------------------------------------------------------------------------------------
 
 
 async def test_headless_waits_and_delivers_notifications(tmp_path):
@@ -944,9 +902,6 @@ async def test_headless_waits_and_delivers_notifications(tmp_path):
     assert last.synthetic == NOTIFICATION and "子结论" in last.text
     assert conv.history[-1].text == "收到通知" and not conv.tasks.running()
     await conv.close()
-
-
-# The TUI ------------------------------------------------------------------------------
 
 
 async def wait_until(pilot, check, limit=5.0):
@@ -1015,7 +970,7 @@ async def test_exit_after_cancelling_drops_late_notes(tmp_path):
         await pilot.press("ctrl+q")
         await wait_until(pilot, lambda: app.query_one("#model-panel").display)
         app.query_one("#models").highlighted = 0
-        await pilot.press("enter")  # 取消这些任务并继续: the cancelled task's note arrives after exit began.
+        await pilot.press("enter")
         await wait_until(pilot, lambda: app._exit)
     assert conv.tasks.get("t1").status == "cancelled"
 
@@ -1029,7 +984,7 @@ async def test_tasks_and_status_work_during_a_run(tmp_path):
         await app._start_request("前台")
         await wait_until(pilot, lambda: conv.tasks.get("t1") is not None)
         field = app.query_one("#prompt", PromptArea)
-        field.post_message(PromptArea.Submitted(field, "/help"))  # Other commands still wait.
+        field.post_message(PromptArea.Submitted(field, "/help"))
         await pilot.pause()
         assert "其他命令请在完成后发送" in str(app.query_one("#status").render())
         for command in ("/status", "/tasks", "/tasks stop t1"):
@@ -1040,7 +995,7 @@ async def test_tasks_and_status_work_during_a_run(tmp_path):
         assert any(note.startswith("任务（1）") for note in notes)
         assert "└ 已停止任务 t1（w · 子任务）；不会再收到它的通知。" in notes
         assert conv.tasks.get("t1").status == "cancelled" and conv.history[-1].text == "主对话完成"
-        assert any("子 Agent" in note and "权限" in note for note in notes)  # /status
+        assert any("子 Agent" in note and "权限" in note for note in notes)
 
 
 async def test_definition_subagent_receives_frozen_memory_section(tmp_path):

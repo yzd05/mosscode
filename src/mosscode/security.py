@@ -20,13 +20,10 @@ from .paths import (
 )
 
 
-# These are known-danger signatures, not an OS sandbox; they also run on each parsed subcommand.
-# Keep static expressions bounded; configuration cannot replace them.
 def _compile(entries):
     return tuple((re.compile(pattern, re.IGNORECASE), reason) for pattern, reason in entries)
 
 
-# System-level damage outside any project: never authorizable.
 CATASTROPHIC_COMMANDS = _compile(
     (
         (
@@ -44,7 +41,6 @@ CATASTROPHIC_COMMANDS = _compile(
     )
 )
 
-# Destructive but sometimes intended: always confirmed, never granted by rules or modes.
 RISKY_COMMANDS = _compile(
     (
         (
@@ -167,8 +163,6 @@ def starts_with(command: str, prefix: str) -> bool:
     return bool(head) and words[: len(head)] == head
 
 
-# Inspection commands that run without approval. Conservative on purpose: every
-# argument must stay inside the project and options that run programs are refused.
 READ_ONLY_GIT = {"status", "diff", "log", "show", "blame", "rev-parse", "ls-files", "describe", "shortlog"}
 GIT_LISTING = {"branch", "remote"}
 LISTING_FLAGS = {"-a", "-r", "-v", "-vv", "--list", "--show-current", "--all", "--remotes", "--verbose"}
@@ -210,7 +204,7 @@ def _forbidden_option(program: str, word: str) -> bool:
         return word.startswith(("--output", "--ext-diff"))
     if program == "tail":
         return word.startswith("--follow") or _short_flag(word, "fF")
-    if program == "rg":  # --pre and --search-zip run other programs.
+    if program == "rg":
         return word == "--pre" or word.startswith(("--pre=", "--search-zip")) or _short_flag(word, "z")
     if program == "find":
         return word in FIND_ACTIONS
@@ -237,13 +231,12 @@ def read_only_command(command: str) -> bool:
         if arguments[0] in GIT_LISTING:
             return all(word in LISTING_FLAGS for word in arguments[1:])
         if arguments[0] not in READ_ONLY_GIT:
-            return False  # Also refuses global options such as `git -c`.
+            return False
     elif program not in READ_ONLY_PROGRAMS:
         return False
     return all(not _forbidden_option(program, word) and _inside_argument(word) for word in arguments)
 
 
-# Never offered as a prefix grant: they run whatever follows.
 WRAPPERS = {
     "sudo",
     "doas",
@@ -269,7 +262,6 @@ WRAPPERS = {
     "invoke-expression",
     "iex",
 }
-# Need a following word: `python -m pytest`, `deno test`, `npm run test`.
 INTERPRETERS = {"python", "python3", "py", "node", "ruby", "perl", "php", "deno", "bun"}
 MULTI_COMMANDS = {
     "git",
@@ -328,7 +320,6 @@ def simple_command(command: str) -> bool:
         if quote:
             if char == quote:
                 quote = None
-            # Backslash quoting differs across shells; prefer confirmation.
             elif char == "\\" and quote == '"':
                 return False
         elif char in "'\"":
@@ -338,7 +329,6 @@ def simple_command(command: str) -> bool:
     return quote is None
 
 
-# Proxy tools in fake-IP mode (Clash, Surge) answer every DNS query from this benchmark range.
 FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
@@ -350,7 +340,6 @@ def public_address(value: str) -> bool:
     except ValueError:
         return False
     if isinstance(address, ipaddress.IPv6Address):
-        # Addresses that carry an IPv4 one are judged by it.
         embedded = address.ipv4_mapped or address.sixtofour or (address.teredo or (None, None))[1]
         if embedded is None and address in NAT64:
             embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)

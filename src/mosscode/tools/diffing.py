@@ -3,7 +3,7 @@
 import difflib
 
 DIFF_LIMIT = 200
-DIFF_INPUT_LIMIT = 20000  # Lines per side; larger files skip the quadratic matcher.
+DIFF_INPUT_LIMIT = 20000
 
 
 def unified_diff(before: str, after: str, name: str, *, limit: int = DIFF_LIMIT) -> str:

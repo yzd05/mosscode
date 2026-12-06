@@ -11,7 +11,7 @@ from .process import run_process
 
 SKIP_DIRS = (".git", ".venv", "venv", "node_modules", "__pycache__")
 WORKTREES = (".mosscode", "worktrees")
-WORKTREE_DIRS = (WORKTREES, (".claude", "worktrees"))  # Skipped unless the search starts inside one.
+WORKTREE_DIRS = (WORKTREES, (".claude", "worktrees"))
 GLOB_LIMIT = 200
 
 
@@ -34,7 +34,6 @@ def rg_command():
     executable = shutil.which("rg")
     if executable is None:
         raise ToolFailure("search_unavailable", "搜索工具需要 ripgrep（rg），请安装并加入 PATH。")
-    # .gitignore applies even outside a git repository, matching the fallback.
     return [executable, "--hidden", "--no-require-git"]
 
 
@@ -57,7 +56,6 @@ def inside_worktrees(path: Path) -> bool:
 
 
 def skip_globs(path: Path | None = None):
-    # Later rg globs override earlier ones, so exclusions follow user filters.
     globs = [arg for name in SKIP_DIRS for arg in ("-g", f"!**/{name}/**")]
     for parent, child in WORKTREE_DIRS:
         if path is None or not _inside_pair(path, (parent, child)):
@@ -79,7 +77,6 @@ class SearchTool(Tool):
     read_only = True
 
     def base(self, path: Path) -> str | None:
-        # The fallback reads .gitignore files from the project root down to `path`.
         return str(self.root) if path.is_relative_to(self.root) else None
 
 
@@ -110,7 +107,7 @@ class Glob(SearchTool):
             )
         lines = details["stdout"].splitlines()
         if details["truncated"] and lines:
-            lines.pop()  # The last path may be only a captured prefix.
+            lines.pop()
         files = newest_first(found for line in lines if (found := self.read_path(str(path / line))).is_file())
         truncated = details["truncated"] or len(files) > GLOB_LIMIT
         shown = [self.display(item) for item in files[:GLOB_LIMIT]]

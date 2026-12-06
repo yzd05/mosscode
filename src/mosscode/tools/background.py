@@ -16,11 +16,11 @@ from .base import ToolFailure
 from .output_text import decode_output
 
 DEFAULT_LIMIT, MAX_LIMIT = 8, 64
-TIMEOUT_LIMIT = 3600  # The most a background command's own timeout may ask for.
-HEADLESS_TIME_LIMIT = 600.0  # -p must end: a background command without its own timeout gets this much.
+TIMEOUT_LIMIT = 3600
+HEADLESS_TIME_LIMIT = 600.0
 LOG_LIMIT = 256 * 1024 * 1024
-HEAD_KEEP = 16 * 1024  # Start of the output kept in memory so failure headers stay available without rereading disk.
-KEEP = 64 * 1024  # The end of the output kept in memory, so notifications need not reread the file.
+HEAD_KEEP = 16 * 1024
+KEEP = 64 * 1024
 HEAD_LINES = 15
 NOTIFY_LINES, NOTIFY_CHARS = 20, 2000
 OUTPUT_LINES, OUTPUT_CHARS = 50, 8000
@@ -32,7 +32,7 @@ class CommandLog:
 
     def __init__(self, path: Path, *, limit: int | None = None):
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = open(path, "xb")  # noqa: SIM115 - open for the command's whole life.
+        self._file = open(path, "xb")  # noqa: SIM115
         self.path = path
         self.limit = limit or LOG_LIMIT
         self.size = 0
@@ -64,7 +64,7 @@ class CommandLog:
     def _append(self, data: bytes) -> None:
         try:
             self._file.write(data)
-            self._file.flush()  # Readers (read_file, the user) see output as it arrives.
+            self._file.flush()
         except (OSError, ValueError):
             return
         self.size += len(data)
@@ -184,15 +184,12 @@ def started(task: Task, *, moved: bool = False, auto: float | None = None) -> st
     info = task.command
     limit = f"时间限制 {info.time_limit:.0f} 秒；" if info.time_limit else ""
     if moved and auto is not None:
-        # The result is usually what the model waits for: task_output's wait gets it in this turn, while
-        # ending the turn would cost a request for a reply nobody reads.
         return (
             f"命令运行超过 {auto:g} 秒，已自动转入后台：任务 {task.id}，命令继续运行，输出（包括已收到的部分）写入 "
             f"{info.log.path}（用 read_file 读取）。{limit}有不依赖它结果的工作就先做，命令结束时你会收到 "
             "<task-notification>；需要它的结果才能继续时，用 task_output 的 wait 等它结束，不要用 sleep。"
         )
     if moved:
-        # Without saying who moved it, models guess a reason ("a time limit") and then wait on it anyway.
         return (
             f"用户按 Ctrl+B 把命令转入了后台：任务 {task.id}，命令继续运行，输出（包括已收到的部分）写入 "
             f"{info.log.path}（用 read_file 读取）。{limit}用户不想等它结束：先继续其他工作，没有其他工作就结束本轮，"
@@ -226,10 +223,10 @@ class BackgroundCommands:
     ):
         self.tasks = tasks
         self.limit = limit
-        self.time_limit = time_limit  # None: no limit (the interactive UI).
+        self.time_limit = time_limit
         self.session = session
         self.record = record
-        self.auto_background = auto_background  # Seconds; 0: foreground commands stay until they end.
+        self.auto_background = auto_background
         self._foreground: set[asyncio.Event] = set()
 
     def running(self) -> list[Task]:
@@ -241,8 +238,6 @@ class BackgroundCommands:
                 "too_many_tasks",
                 f"后台命令已达上限（{self.limit} 个）；先用 task_output 查看、用 task_stop 停止不再需要的命令，再启动新的。",
             )
-
-    # Starting ------------------------------------------------------------------------------
 
     def open(
         self,
@@ -301,11 +296,9 @@ class BackgroundCommands:
         else:
             folder = Path(tempfile.gettempdir()) / "mosscode-commands"
         path, n = folder / f"{task_id}.log", 2
-        while path.exists():  # A resumed session numbers its tasks from t1 again.
+        while path.exists():
             path, n = folder / f"{task_id}-{n}.log", n + 1
         return path
-
-    # Running -------------------------------------------------------------------------------
 
     def _end(self, task: Task, process: asyncio.Task, reason: str) -> None:
         if not task.command.end_reason:
@@ -319,7 +312,7 @@ class BackgroundCommands:
             if not done:
                 self._end(task, process, "time_limit")
             await asyncio.gather(process, return_exceptions=True)
-        except asyncio.CancelledError:  # task_stop, /tasks stop, or the session ending.
+        except asyncio.CancelledError:
             process.cancel()
             await asyncio.gather(process, return_exceptions=True)
             info.log.note("命令已被停止。")
@@ -343,11 +336,10 @@ class BackgroundCommands:
         log._notify_head = log.head_lines(HEAD_LINES, NOTIFY_LINES, NOTIFY_CHARS)
         info.tail = log.last_lines(NOTIFY_LINES, NOTIFY_CHARS)
         if details is not None:
-            # Like a foreground command's stderr: where sandbox start failures and denials show.
             details = {**details, "stdout": "", "stderr": log.last_lines(200, 20000)}
         try:
             info.notes = finish(details)
-        except Exception:  # Notes are a courtesy; the result stands without them.
+        except Exception:
             info.notes = []
         if info.end_reason == "time_limit":
             reason = f"超过时间限制（{info.time_limit:.0f} 秒），命令已被结束"
@@ -370,8 +362,6 @@ class BackgroundCommands:
         jobs = [self.tasks.stop(task.id) for task in self.running() if task.command.owner == owner]
         if jobs:
             await asyncio.gather(*jobs, return_exceptions=True)
-
-    # ctrl+b ------------------------------------------------------------------------------
 
     def foreground(self) -> asyncio.Event:
         """A foreground command of the main conversation waits on this as well as on its process."""

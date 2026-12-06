@@ -56,7 +56,7 @@ def _node(root: Path) -> dict | None:
         return None
     script = package.get("scripts", {}).get("test") if isinstance(package, dict) else None
     if not isinstance(script, str) or not script.strip() or "no test specified" in script:
-        return None  # npm init's placeholder fails on purpose; it is not a test suite.
+        return None
     for lock, tool in (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn")):
         if (root / lock).is_file():
             return {"kind": "node", "command": f"{tool} test", "evidence": f"package.json 的 scripts.test；{lock}"}
@@ -88,7 +88,7 @@ def detect(root: Path) -> list[dict]:
 
 
 def main() -> None:
-    sys.stdin.read()  # The arguments object; this tool takes none.
+    sys.stdin.read()
     print(json.dumps(detect(Path.cwd()), ensure_ascii=False))
 
 

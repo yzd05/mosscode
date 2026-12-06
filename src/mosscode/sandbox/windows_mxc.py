@@ -57,7 +57,7 @@ def check(wxc: Path) -> str:
     if isinstance(stored.get(key), str):
         return stored[key]
     problem = _probe(wxc) or _self_test(wxc)
-    if not problem:  # Failures are retried next time: they are often fixed by an update or a restart.
+    if not problem:
         _store(key, problem)
     return problem
 
@@ -90,7 +90,6 @@ def _cached() -> dict:
 
 
 def _store(key: str, value) -> None:
-    # Only the current launcher and Windows build matter; older entries are dropped.
     current = key.removeprefix("proxy|")
     kept = {k: v for k, v in _cached().items() if k.removeprefix("proxy|") == current}
     try:
@@ -154,9 +153,7 @@ def _base_request() -> dict:
     return {
         "version": "1.0.0",
         "containment": "processcontainer",
-        # Hosts' loopback stays closed: a local proxy there would carry commands to the internet.
         "network": {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}},
-        # PowerShell and most console programs fail to start without user-interface access.
         "ui": {"disable": False, "clipboard": "none", "injection": False},
         "telemetry": {"enabled": False},
         "fallback": {"allowDaclMutation": False},
@@ -168,8 +165,6 @@ def request(command_line: str, cwd: Path, env: dict[str, str], policy, proxy: st
     existing = [p for p in policy.protected if p.exists()]
     network = {}
     if proxy is not None:
-        # Proxy-only egress: WFP lets the container reach that one loopback port and nothing else. Without a
-        # packaged proxy identity MXC requires host loopback and private-network capability to be granted.
         network = {
             "network": {"egress": {"default": "deny"}, "ingress": {"default": "allow", "hostLoopback": "allow"}},
             "runtimeConfig": {"networkProxy": proxy},

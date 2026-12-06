@@ -15,14 +15,14 @@ from .limits import stream
 from .messages import CONTINUE, NOTIFICATION, REMINDER, Completed, ContentBlock, Message, ProviderError
 from .prompts import Supplement
 
-GOAL = "goal"  # Message.synthetic of the message that starts a continuation turn.
+GOAL = "goal"
 MAX_CONDITION = 4000
 DEFAULT_MAX_TURNS = 30
-IDLE_LIMIT = 3  # Consecutive turns without a tool call.
-FAILURE_LIMIT = 3  # Consecutive evaluations that failed or could not be read.
-INPUT_TOKENS = 16_000  # The conversation tail the evaluator reads.
-RESULT_CHARS = 1000  # Per tool result.
-RESULTS_SHOWN = 20  # The newest tool results keep their text; older ones only their name.
+IDLE_LIMIT = 3
+FAILURE_LIMIT = 3
+INPUT_TOKENS = 16_000
+RESULT_CHARS = 1000
+RESULTS_SHOWN = 20
 ARGUMENT_CHARS = 300
 REASON_CHARS = 500
 
@@ -49,14 +49,14 @@ class Verdict:
 @dataclass
 class Goal:
     condition: str
-    budget: int  # Turns allowed before pausing; resuming from that pause allows as many again.
-    tokens: int = 0  # Session tokens when the goal was set (or restored).
+    budget: int
+    tokens: int = 0
     started: float = field(default_factory=monotonic)
     turns: int = 0
     idle: int = 0
     failures: int = 0
-    reason: str = ""  # The latest evaluator reason.
-    paused: str = ""  # Why the automatic turns stopped; empty while they run.
+    reason: str = ""
+    paused: str = ""
 
     @property
     def active(self) -> bool:
@@ -69,7 +69,7 @@ class GoalStep:
 
     action: Literal["continue", "met", "impossible", "paused", "deferred", "none"]
     note: str = ""
-    prompt: str = ""  # The next turn's message, for continue.
+    prompt: str = ""
 
 
 def check_condition(text: str) -> str:
@@ -123,7 +123,7 @@ def conversation_tail(messages: Sequence[Message], limit: int = INPUT_TOKENS) ->
     kept, used = [], 0
     for message in reversed(messages):
         if message.synthetic == REMINDER:
-            continue  # The agent's own notes (the checklist, the goal itself) are not evidence.
+            continue
         block = _render(message, shown)
         cost = estimate_text(block) + 1
         if kept and used + cost > limit:
@@ -148,7 +148,7 @@ def parse_verdict(text: str) -> Verdict:
     match = re.search(r"\{.*\}", text, re.DOTALL)
     if match is None:
         raise ValueError("判断结果不是 JSON。")
-    raw = json.loads(match.group(), strict=False)  # Models sometimes put a raw newline in the reason.
+    raw = json.loads(match.group(), strict=False)
     if not isinstance(raw, dict) or raw.get("verdict") not in {"met", "not_met", "impossible"}:
         raise ValueError("判断结果不合法。")
     reason = raw.get("reason", "")

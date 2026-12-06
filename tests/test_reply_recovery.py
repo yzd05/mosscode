@@ -67,9 +67,8 @@ async def test_an_empty_reply_is_dropped_and_the_same_request_sent_again():
     assert events[-1] == RunStopped("completed", "", 1)
     first, second, third = provider.requests
     assert notes(first) == [] and "请继续" in notes(second)[0] and notes(third) == notes(second)
-    # The note follows the history: the cached prefix is the same byte for byte.
     assert prefix(first) == prefix(second) == prefix(third)
-    assert conv.total_usage.requests == 3 and conv.total_usage.output_tokens == 3  # The dropped reply counts too.
+    assert conv.total_usage.requests == 3 and conv.total_usage.output_tokens == 3
 
 
 async def test_after_tool_results_the_note_points_at_them(tmp_path):
@@ -103,7 +102,6 @@ async def test_a_reply_cut_after_some_text_is_continued_where_it_stopped():
     assert error is None and not any(isinstance(e, ReplyRetry) for e in events)
     assert [m.role for m in conv.history] == ["user", "assistant", "user", "assistant", "user", "assistant"]
     assert [m.synthetic for m in conv.history if m.role == "user"] == [None, CONTINUE, CONTINUE]
-    # Each piece stays in the history as written; the request to go on is the last message sent.
     assert [m.text for m in conv.history if m.role == "assistant"] == ["第一段，", "第二段，", "结尾。"]
     second = provider.requests[1][0]
     assert second[-2].text == "第一段，" and "从中断处直接接着写" in second[-1].text
@@ -119,8 +117,7 @@ async def test_after_three_continuations_the_turn_stops_at_the_output_limit():
     events, error = await run(conv)
     assert error is None and len(provider.requests) == 4
     assert events[-1].reason == "max_tokens" and "已自动续写 3 次" in events[-1].notice
-    assert conv.history[-1].text == "段3"  # The last cut piece is kept, as before.
-    # The next turn starts afresh: its own cut reply is continued again.
+    assert conv.history[-1].text == "段3"
     provider.responses = [cut("再一段"), response("完")]
     assert await conv.ask("继续") == "再一段完"
 
@@ -187,7 +184,6 @@ async def test_the_interface_shows_each_piece_with_a_note_between():
         await pilot.pause()
         replies = [e for e in app.query(ChatEntry) if e.speaker != "You"]
         assert [e.body for e in replies] == ["前半", "后半"]
-        # The cut piece has no done summary; the note says what happened instead.
         assert replies[0].completed_elapsed is None and replies[1].completed_elapsed is not None
         notes = [str(note.render()) for note in app.query(".local-note")]
         assert "↻ 回复达到输出上限，自动续写（1/3）" in notes
@@ -213,8 +209,8 @@ async def test_after_two_retries_the_turn_ends_with_a_diagnosis(replies, expecte
     events, error = await run(conv)
     assert error is not None and error.code == "empty_reply" and len(provider.requests) == 3
     assert events[-1].reason == "error" and all(part in events[-1].notice for part in expected)
-    assert list(conv.history) == []  # Neither the empty replies nor the unanswered prompt.
-    assert await conv.ask("再试") == "不会用到"  # The session still works.
+    assert list(conv.history) == []
+    assert await conv.ask("再试") == "不会用到"
 
 
 @pytest.mark.parametrize("stop", ["refusal", "content_filter"])
@@ -232,7 +228,6 @@ async def test_one_time_reminders_go_with_the_repeated_request():
     await run(conv)
     told = [[m.text for m in r[0] if m.synthetic == REMINDER] for r in provider.requests]
     assert told[0] == told[1] and len(told[0]) == 1 and "距离上次对话已经很久" in told[0][0]
-    # Kept once in the history, with the message it came with.
     assert [m.text for m in conv.history if m.synthetic == REMINDER] == told[0]
     assert all(s.kind != "system-reminder" for r in provider.requests for s in r[1].supplements)
 
@@ -273,7 +268,7 @@ async def test_the_interface_drops_the_discarded_thinking_and_shows_the_retry():
         assert "回复在思考阶段就达到了输出上限，重新请求（1/2）" in str(app.query_one("#status").render())
         replies = [e for e in app.query(ChatEntry) if e.speaker != "You"]
         assert len(replies) == 1 and replies[0].thinking == ""
-        assert answer_rows(app, replies[0]) == ["等待回复…"]
+        assert not replies[0].display and answer_rows(app, replies[0]) == []
         release.set()
         await app._reply_task
         await pilot.pause()

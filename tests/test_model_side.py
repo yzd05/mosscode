@@ -21,8 +21,6 @@ from test_agent import SequenceProvider, call, response
 from test_providers import SSEBody, anthropic_frames
 from test_tools import python_command
 
-# Plain-text tool results.
-
 
 async def test_command_failure_is_plain_text_with_stdout_once(tmp_path):
     registry = create_default_registry(tmp_path, permission_mode="bypassPermissions", load_permissions=False)
@@ -50,9 +48,6 @@ async def test_invalid_arguments_list_fields_for_the_model(tmp_path):
     assert "- offset：" in result.output and "- invented：" in result.output
 
 
-# Truncated tool calls are never executed.
-
-
 async def test_truncated_tool_call_is_not_executed_and_loop_continues(tmp_path):
     cut = Completed(
         Message("assistant", (), tool_calls=(ToolCall("w", "write_file", '{"path": "big.txt", "con'),)), "max_tokens"
@@ -68,9 +63,6 @@ async def test_truncated_tool_call_is_not_executed_and_loop_continues(tmp_path):
     assert result.code == "output_truncated" and result.details == {"executed": False}
     assert len(provider.requests) == 2 and events[-1].reason == "completed"
     assert provider.requests[1][0][-1].tool_results[0].model_text().startswith("错误 [output_truncated]")
-
-
-# Retry only before the first event of a request.
 
 
 class FlakyProvider(SDKProvider):
@@ -164,9 +156,6 @@ async def test_real_sdk_overloaded_529_then_success():
         await provider.close()
 
 
-# Config lookup and limits.
-
-
 def write_yaml(path, **extra):
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {
@@ -189,7 +178,7 @@ def test_config_lookup_order_and_missing_error(tmp_path):
     assert "moss setup" in str(error.value)
     user = write_yaml(home / ".mosscode" / "config.yaml")
     assert find_config(cwd, home) == user
-    write_yaml(cwd / "config.yaml")  # A project's own config.yaml is not ours.
+    write_yaml(cwd / "config.yaml")
     assert find_config(cwd, home) == user
     project = write_yaml(cwd / ".mosscode" / "config.yaml")
     assert find_config(cwd, home) == project
@@ -220,9 +209,6 @@ async def test_configured_iteration_limit_applies(tmp_path):
     assert len(provider.requests) == 3
 
 
-# AGENTS.md / CLAUDE.md project instructions.
-
-
 def instruction_tree(tmp_path):
     home, parent = tmp_path / "home", tmp_path / "repo"
     project = parent / "pkg"
@@ -244,9 +230,8 @@ def test_instruction_order_priority_and_truncation(tmp_path):
         (parent / "CLAUDE.md").resolve(),
         (project / "AGENTS.md").resolve(),
     ]
-    assert files[0] == ours[0] and files[-2:] == ours[1:] and not problems  # The checkout's own may sit between.
+    assert files[0] == ours[0] and files[-2:] == ours[1:] and not problems
     assert all("取代" not in f.text for f in files)
-    # A multibyte character cut at the size limit is dropped, not reported.
     (project / "AGENTS.md").write_bytes(("中" * (INSTRUCTION_LIMIT // 3 + 10)).encode())
     (parent / "CLAUDE.md").write_bytes(b"\xff\xfe broken")
     files, problems = load_instructions(project, home)
@@ -282,12 +267,9 @@ async def test_without_context_root_nothing_is_loaded(tmp_path):
     assert "git" not in json.loads(provider.requests[0][1].supplements[0].text)
 
 
-# Git snapshot.
-
-
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_git_snapshot_repo_and_non_repo(tmp_path, monkeypatch):
-    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))  # Git still searches the ceiling itself.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
     plain = tmp_path / "plain"
     plain.mkdir()
     assert git_snapshot(plain) == {"is_repo": False}
@@ -310,7 +292,7 @@ def test_git_failure_does_not_interrupt(tmp_path, monkeypatch):
 
 
 async def test_git_fact_reaches_environment(tmp_path, monkeypatch):
-    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))  # Git still searches the ceiling itself.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
     provider = SequenceProvider(response("好"))
     conv = Conversation(provider, context_root=tmp_path, instructions_home=tmp_path / "home")
     await conv.ask("任务")

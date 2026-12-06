@@ -76,8 +76,6 @@ class TodoList:
         if len(entries) > MAX_ITEMS:
             raise TodoError(f"清单最多 {MAX_ITEMS} 项。")
         known = {item.id for item in self.items}
-        # Models often resend the whole list without ids; an unchanged item keeps its number then,
-        # unless the same call names that id itself.
         named = {item_id for item_id, _, _ in entries if item_id is not None}
         unnamed: dict[str, list[str]] = {}
         for item in self.items:

@@ -47,8 +47,6 @@ from test_subagents import (
     write_agent,
 )
 
-# Helpers ------------------------------------------------------------------------------------------
-
 
 def git(cwd, *args):
     done = subprocess.run(
@@ -80,9 +78,6 @@ def manager_of(project, **options) -> WorktreeManager:
 
 def branches(project) -> list[str]:
     return git(project, "branch", "--list", "mosscode/*", "--format=%(refname:short)").split()
-
-
-# Names ----------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name", ["feature/a", "agent-1a2b3c4d", "v1.2", "a_b"])
@@ -127,9 +122,6 @@ async def test_flat_names_and_case_clash(tmp_path):
     assert caught.value.code == "invalid_name"
 
 
-# Creating -------------------------------------------------------------------------------------
-
-
 async def test_create_records_everything_and_keeps_the_main_status_clean(tmp_path):
     project = repo(tmp_path)
     manager = manager_of(project)
@@ -143,7 +135,6 @@ async def test_create_records_everything_and_keeps_the_main_status_clean(tmp_pat
     assert (project / ".git" / "info" / "exclude").read_text(encoding="utf-8").count("/.mosscode/worktrees/") == 1
     assert "/.mosscode/worktrees/" in exclude
     assert git(project, "status", "--porcelain") == ""
-    # The branch exists already: an error and nothing left behind.
     git(project, "branch", "mosscode/taken")
     with pytest.raises(WorktreeError) as caught:
         await manager.create("taken")
@@ -178,9 +169,6 @@ async def test_subdirectory_project(tmp_path):
     assert (manager.root_in(created.meta) / "m.py").is_file()
 
 
-# Resuming -----------------------------------------------------------------------------------------
-
-
 async def test_resume_reads_the_filesystem_only(tmp_path, monkeypatch):
     project = repo(tmp_path)
     manager = manager_of(project)
@@ -211,14 +199,11 @@ async def test_broken_worktree_is_reported_not_deleted_and_setup_finishes(tmp_pa
     again = await manager.create("demo")
     assert again.resumed and (path / ".mosscode" / "permissions.local.yaml").is_file()
     assert load_meta(manager.meta_path("demo")).setup_done
-    (path / ".git").unlink()  # Hidden on Windows: replace rather than overwrite.
+    (path / ".git").unlink()
     (path / ".git").write_text("garbage", encoding="utf-8")
     with pytest.raises(WorktreeError) as caught:
         await manager.create("demo")
     assert caught.value.code == "worktree_invalid" and path.is_dir()
-
-
-# Setup ----------------------------------------------------------------------------------------
 
 
 async def test_local_files_include_and_links(tmp_path):
@@ -238,7 +223,6 @@ async def test_local_files_include_and_links(tmp_path):
     link = path / "node_modules"
     assert link.is_symlink() or link.is_junction()
     assert (link / "lib" / "index.js").is_file() and created.meta.links == ["node_modules"]
-    # Neither the copies nor the link are changes of the worktree.
     assert not manager.changes(created.meta).any
 
 
@@ -249,7 +233,7 @@ async def test_links_fall_back_to_a_junction_without_the_symlink_privilege(tmp_p
     (project / "node_modules" / "lib" / "index.js").write_text("x", encoding="utf-8")
     (project / "local.bin").write_text("x", encoding="utf-8")
 
-    def refuse(*args, **kwargs):  # What Windows says without Developer Mode or the privilege.
+    def refuse(*args, **kwargs):
         raise OSError(None, "客户端没有所需的特权。", None, 1314)
 
     monkeypatch.setattr("mosscode.worktree.setup.os.symlink", refuse)
@@ -303,9 +287,6 @@ async def test_git_hooks_run_and_config_stays(tmp_path):
     git(path, "commit", "-q", "-m", "b")
     assert (path / "hook-ran.txt").is_file()
     assert (project / ".git" / "config").read_text(encoding="utf-8") == config
-
-
-# Changes and deleting -------------------------------------------------------------------------
 
 
 async def test_change_counting(tmp_path):
@@ -382,9 +363,6 @@ async def test_failed_delete_is_retried_by_clean(tmp_path, monkeypatch):
     assert report.removed == [created.meta.name] and not Path(created.meta.path).exists()
 
 
-# Cleaning -----------------------------------------------------------------------------------------
-
-
 async def test_clean_removes_only_old_unused_unchanged_ephemeral_worktrees(tmp_path):
     project = repo(tmp_path)
     manager = manager_of(project)
@@ -426,9 +404,6 @@ async def test_stale_hours_zero_starts_no_cleanup(tmp_path):
     conv = conversation(tmp_path, ScriptProvider(lambda *a: response("好")), worktree_stale_hours=0)
     assert conv.start_worktree_cleanup(lambda report: None) is False
     await conv.close()
-
-
-# Isolated sub-agents ---------------------------------------------------------------------------
 
 
 def isolated_script(kind, *, agent_type="writer", isolation=None, background=False):
@@ -628,9 +603,6 @@ async def test_dirty_main_directory_is_mentioned(tmp_path):
     await conv.close()
 
 
-# Search and instructions -----------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("ripgrep", [True, False])
 async def test_search_skips_worktrees_unless_asked(tmp_path, monkeypatch, ripgrep):
     if ripgrep and shutil.which("rg") is None:
@@ -645,7 +617,7 @@ async def test_search_skips_worktrees_unless_asked(tmp_path, monkeypatch, ripgre
     claude_inner.mkdir(parents=True)
     (claude_inner / "claude_copy.txt").write_text("needle", encoding="utf-8")
     tools = create_default_registry(project, permission_mode="bypassPermissions", load_permissions=False)
-    if not ripgrep:  # After the registry: the shell is found with shutil.which too.
+    if not ripgrep:
         from mosscode.tools import search
 
         monkeypatch.setattr(search.shutil, "which", lambda name: None)
@@ -696,9 +668,6 @@ def test_instructions_above_the_main_project_still_load_in_a_worktree(tmp_path):
     assert candidates(project, tmp_path) == [tmp_path / "AGENTS.md", project / "AGENTS.md"]
 
 
-# Hooks ------------------------------------------------------------------------------------------------
-
-
 async def test_hook_fields(tmp_path):
     repo(tmp_path)
     write_agent(agents_dir(tmp_path), "writer", "isolation: worktree\n", "SUB-W")
@@ -731,9 +700,6 @@ async def test_hook_fields(tmp_path):
     agent = next(e for e in seen if e.name == "post_tool_use" and e.fields.get("tool") == "agent")
     assert "worktree" not in agent.fields
     await conv.close()
-
-
-# Commands ------------------------------------------------------------------------------------------
 
 
 async def test_worktree_command(tmp_path, monkeypatch):
@@ -777,7 +743,6 @@ async def test_tasks_detail_and_headless(tmp_path):
     assert "工作树" in ui.notes[-1] and "已删除" in ui.notes[-1] and "mosscode/agent-" in ui.notes[-1]
     await run(context(conv, ui=ui), "/agents writer")
     assert "隔离" in ui.notes[-1] and "worktree" in ui.notes[-1]
-    # Everything the isolated sub-agent is given counts as available, its own todo list included.
     assert conv.registry.get("todo_write") is not None
     assert "todo_write" in ui.notes[-1].split("可用工具")[1].splitlines()[0]
     assert "隔离时不可用" not in ui.notes[-1]
@@ -786,9 +751,6 @@ async def test_tasks_detail_and_headless(tmp_path):
         cli._headless_input("/worktree", BUILTIN)
     assert caught.value.code == 2
     assert parse_input("/worktree list", BUILTIN).command.name == "worktree"
-
-
-# Configuration ---------------------------------------------------------------------------------------
 
 
 def write_config(tmp_path, **extra):
@@ -838,8 +800,8 @@ async def test_live_row_names_the_worktree_only_when_the_task_has_one():
 
     async with App().run_test() as pilot:
         for asked, isolated, expected in [
-            (True, False, "writer · 改"),  # Plan mode skipped the worktree.
-            (False, True, "writer · 工作树 · 改"),  # The definition asked for it.
+            (True, False, "writer · 改"),
+            (False, True, "writer · 工作树 · 改"),
             (True, True, "writer · 工作树 · 改"),
         ]:
             extra = {"isolation": "worktree"} if asked else {}
@@ -847,6 +809,6 @@ async def test_live_row_names_the_worktree_only_when_the_task_has_one():
                 ToolProgress(call("agent", "a1", description="改", prompt="p", agent_type="writer", **extra), "running")
             )
             await pilot.app.mount(row)
-            assert row.detail == "writer · 改"  # Nothing is claimed before the task starts.
+            assert row.detail == "writer · 改"
             row.progress(Task("t1", "agent", "subagent", "writer", "改", "p", isolated=isolated))
             assert row.detail == expected and row.transcript.plain.startswith(f"● Agent({expected})")

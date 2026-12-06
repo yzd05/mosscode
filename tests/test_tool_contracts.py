@@ -17,7 +17,7 @@ from mosscode.tools.shell import ShellNotFound, _is_wsl, git_bash, resolve_shell
 from test_permissions import approve
 from test_tools import SHELL, call, python_command
 
-BS = chr(92)  # A literal backslash, kept out of escape-processing paths.
+BS = chr(92)
 
 
 def registry(root, mode="bypassPermissions", **options):
@@ -32,9 +32,6 @@ def policy_registry(root, mode="default", *, load=False, user=None):
 def no_rg(monkeypatch):
     original = shutil.which
     monkeypatch.setattr("mosscode.tools.search.shutil.which", lambda name: None if name == "rg" else original(name))
-
-
-# read_file output
 
 
 async def test_read_line_numbers_defaults_and_notes(tmp_path):
@@ -55,9 +52,6 @@ async def test_read_line_numbers_defaults_and_notes(tmp_path):
     assert many.details["next_offset"] == 2001 and "offset=2001" in many.output
 
 
-# Reads outside the project
-
-
 async def test_outside_read_asks_and_writes_stay_blocked(tmp_path):
     root = tmp_path / "project"
     root.mkdir()
@@ -76,7 +70,6 @@ async def test_outside_read_asks_and_writes_stay_blocked(tmp_path):
     ):
         assert (await reg.execute(denied)).code == "path_blocked"
     assert outside.read_text(encoding="utf-8") == "外部内容" and not (tmp_path / "new.txt").exists()
-    # bypassPermissions reads directly; relative allow rules never cover outside paths.
     assert "外部内容" in (await registry(root).execute(request)).output
     relaxed = policy_registry(root)
     relaxed.permissions.layers[2] = (parse_rule("Read(**)", "allow"),)
@@ -105,9 +98,6 @@ async def test_outside_read_permanent_rule_reloads(tmp_path):
         parse_rule("Read(../secret)", "allow")
 
 
-# Editing
-
-
 async def test_replace_all_hint_and_crlf_multiline(tmp_path):
     reg = registry(tmp_path)
     path = tmp_path / "names.py"
@@ -134,19 +124,17 @@ async def test_read_before_modify_and_stale_detection(tmp_path):
     assert (await reg.execute(edit)).code == "not_read"
     assert (await reg.execute(call("write_file", path="code.py", content="x"))).code == "not_read"
     await reg.execute(call("read_file", path="code.py"))
-    path.write_text("a = 1\nb = 2\n", encoding="utf-8")  # External change after the read.
+    path.write_text("a = 1\nb = 2\n", encoding="utf-8")
     assert (await reg.execute(edit)).code == "stale_read"
     assert path.read_text(encoding="utf-8") == "a = 1\nb = 2\n"
     await reg.execute(call("read_file", path="code.py"))
     assert not (await reg.execute(edit)).is_error
-    # Its own writes keep the record current, so consecutive edits work.
     assert not (await reg.execute(call("edit_file", path="code.py", old_text="b = 2", new_text="b = 3"))).is_error
     assert not (await reg.execute(call("write_file", path="fresh.py", content="new\n"))).is_error
     assert path.read_text(encoding="utf-8") == "a = 2\nb = 3\n"
 
 
 async def test_external_append_in_another_encoding_reports_stale_read_first(tmp_path):
-    # Windows PowerShell 5.1 Add-Content appends in the ANSI code page (GBK on Chinese systems).
     reg = registry(tmp_path)
     path = tmp_path / "notes.txt"
     path.write_text("笔记\n第二条记录\n", encoding="utf-8")
@@ -171,14 +159,10 @@ async def test_edit_summary_keeps_diff_local(tmp_path):
     assert overwrite.output == "已覆盖 a.txt：3 行 → 1 行。" and "-三" in overwrite.details["diff"]
 
 
-# Command output and timeout
-
-
 async def test_command_keeps_head_and_tail(tmp_path):
     reg = registry(tmp_path)
     script = "import sys; sys.stdout.write('HEAD' + 'x' * 100000 + 'TAIL')"
     result = await reg.execute(call("execute_command", command=python_command(script), timeout=30))
-    # Without a session directory, layer 1 keeps a head-and-tail preview.
     assert not result.is_error and result.details["truncated"]
     assert "\nHEAD" in result.output and result.output.rstrip().endswith("TAIL")
     assert "中间省略" in result.output and len(result.output.encode("utf-8")) < 40000
@@ -191,16 +175,12 @@ def test_command_timeout_bounds():
         CommandParams(command="x", timeout=601)
 
 
-# Shell selection
-
-
 @pytest.mark.skipif(SHELL.kind == "powershell", reason="需要 bash")
 async def test_bash_syntax_exit_code_utf8_and_backslashes(tmp_path):
     reg = registry(tmp_path)
     result = await reg.execute(call("execute_command", command="echo $((1+2)); echo 中文; exit 4", timeout=30))
     assert result.code == "nonzero_exit" and result.details["exit_code"] == 4
     assert "3" in result.output and "中文" in result.output
-    # MSYS re-parses its command line; the command must reach bash unchanged.
     text = "a" + BS * 2 + "b"
     echoed = await reg.execute(call("execute_command", command=f"printf '%s' '{text}'", timeout=30))
     assert echoed.output.strip() == text
@@ -255,9 +235,6 @@ def test_config_shell_key(tmp_path):
     path.write_text(base + "shell: 3\n", encoding="utf-8")
     with pytest.raises(ConfigError):
         load_settings(path)
-
-
-# Search
 
 
 def ignore_tree(root):
@@ -360,7 +337,6 @@ def test_fallback_brace_expansion():
     assert expand_braces("*.{py,md}") == ["*.py", "*.md"]
     assert expand_braces("a{b,c{d,e}}f") == ["abf", "acdf", "acef"]
     assert expand_braces("{,a}b") == ["b", "ab"]
-    # Unbalanced or comma-free braces stay literal; later pairs still expand.
     assert expand_braces("{a,b") == ["{a,b"] and expand_braces("a}") == ["a}"]
     assert expand_braces("{a{b,c}") == ["{ab", "{ac"] and expand_braces("x{y}z") == ["x{y}z"]
 

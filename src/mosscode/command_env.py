@@ -22,22 +22,20 @@ from pathlib import Path
 
 from .credentials import child_environment
 
-# Parts of a variable name that mark a credential. AUTH alone is left out: XAUTHORITY is a path GUI tools need.
 SECRET_NAME = re.compile(
     r"TOKEN(?!IZER)|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|(^|_)KEY$|(^|_)PAT$|COOKIE",
     re.IGNORECASE,
 )
 SECRET_VALUE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"|^eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]+$"  # JWT
+    r"|^eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]+$"
     r"|^(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}$|^github_pat_\w{20,}$"
     r"|^glpat-[\w-]{20,}$|^xox[abposr]-[\w-]{10,}$|^sk-[\w-]{20,}$|^npm_[A-Za-z0-9]{30,}$"
     r"|^AKIA[0-9A-Z]{16}$|^AIza[\w-]{30,}$"
-    r"|^[a-z][a-z0-9+.-]*://[^/:@\s]+:[^/@\s]+@"  # A URL with a password in it.
+    r"|^[a-z][a-z0-9+.-]*://[^/:@\s]+:[^/@\s]+@"
 )
-# Proxies stay even with a password in the URL: without them nothing in the command reaches the network.
 PROXY_NAMES = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY"}
-OWN_PREFIX = "MOSSCODE_"  # Set by MossCode for the command itself, such as the command text for Git Bash.
+OWN_PREFIX = "MOSSCODE_"
 TEMP_NAMES = ("TMPDIR", "TEMP", "TMP")
 NON_INTERACTIVE_DEFAULTS = {
     "GIT_TERMINAL_PROMPT": "0",
@@ -46,7 +44,7 @@ NON_INTERACTIVE_DEFAULTS = {
     "PAGER": "cat",
     "GIT_PAGER": "cat",
 }
-STALE_SECONDS = 7 * 24 * 3600  # Temp directories a crashed process left behind.
+STALE_SECONDS = 7 * 24 * 3600
 
 _keep: tuple[str, ...] = ()
 _drop: tuple[str, ...] = ()
@@ -118,7 +116,7 @@ def command_environment(env: Mapping[str, str] | None) -> dict[str, str]:
     temp = str(private_temp())
     for name in list(cleaned):
         if name.upper() in TEMP_NAMES:
-            del cleaned[name]  # Windows names ignore case; one spelling of each is enough.
+            del cleaned[name]
     cleaned.update(dict.fromkeys(TEMP_NAMES, temp))
     present = {name.upper() for name in cleaned}
     for name, value in NON_INTERACTIVE_DEFAULTS.items():

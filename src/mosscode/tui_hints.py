@@ -14,7 +14,6 @@ from .appearance import MUTED_COLOR, OPERATION_COLOR
 from .clipboard import ClipboardError, is_image_file
 from .commands import Hint
 from .images import ImageError, load_image
-from .mcp_surface import mcp_mention_candidates
 from .mentions import FileIndex, partial_mention, quoted
 from .tui_views import Attachment, PromptArea
 
@@ -25,7 +24,6 @@ class _PromptInputMixin:
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id == "prompt":
             value = event.text_area.text
-            # Esc suppresses this edit only, not a matching command typed later.
             if value != self._dismissed_prompt:
                 self._dismissed_prompt = None
             self._refresh_hints(value)
@@ -57,13 +55,11 @@ class _PromptInputMixin:
 
     def on_prompt_area_image_paste(self, event: PromptArea.ImagePaste) -> None:
         if not getattr(getattr(self.conversation.provider, "config", None), "accepts_images", True):
-            # Ctrl+V still pastes text and dragged-in paths stay as text; only an explicit Alt+V or a drag says why.
             if event.otherwise is not None:
                 event.otherwise()
             if event.otherwise is None or event.files is not None:
                 self._hint(f"当前模型不支持图片（providers.{self.provider_name}.images）")
             return
-        # The clipboard owner can stall; reading it must not hold up the interface.
         self.run_worker(self._attach_images(event), group="image-paste")
 
     async def _attach_images(self, event: PromptArea.ImagePaste) -> None:
@@ -143,7 +139,7 @@ class _PromptInputMixin:
         hints.clear_options()
         width = min(24, max(10, (self.size.width - 8) // 2))
         if self._mention_cursors:
-            width = min(72, max(10, self.size.width - 16))  # Paths need the room more than the description.
+            width = min(72, max(10, self.size.width - 16))
         for hint in self._hint_choices:
             row = Table.grid(padding=(0, 2), expand=True)
             row.add_column(width=width, no_wrap=True, overflow="ellipsis")
@@ -158,43 +154,32 @@ class _PromptInputMixin:
         self.call_later(self._fit_chat)
 
     def _mention_hints(self, value: str) -> tuple[list[Hint], list[int]]:
-        """Files, directories and MCP resources for the @ mention being typed before the cursor."""
+        """Files and directories for the @ mention being typed before the cursor."""
         field = self.query_one("#prompt", PromptArea)
         if "@" not in value or value != field.text or value.lstrip().startswith("!"):
-            return [], []  # A ! command's @ is the shell's.
+            return [], []
         cursor = field.document.get_index_from_location(field.cursor_location)
         before, after = value[:cursor], value[cursor:]
         typed = partial_mention(before)
         if typed is None:
             return [], []
         index = self._mention_index()
-        start, query = typed
-        if index is not None and query in index.paths and not query.endswith("/"):
-            return [], []  # Already a whole file's path: nothing left to choose.
-        if before[start + 1 : start + 2] == '"' and after[:1] == '"':
-            after = after[1:]  # The closing quote of the mention being replaced.
-        file_candidates = index.candidates(query) if index is not None else []
-        permissions = self.conversation.registry.permissions if self.conversation.registry is not None else None
-        mcp_candidates = mcp_mention_candidates(
-            self.conversation.mcp_manager,
-            query,
-            permissions=permissions,
-            limit=max(0, 12 - len(file_candidates)) if not query else 12,
-        )
-        if not file_candidates and not mcp_candidates:
+        if index is None:
             return [], []
-        items: list[tuple[str, str, bool]] = []
-        if ":" in query:
-            items.extend(mcp_candidates)
-            items.extend((p, "目录" if p.endswith("/") else "", p.endswith("/")) for p in file_candidates)
-        else:
-            items.extend((p, "目录" if p.endswith("/") else "", p.endswith("/")) for p in file_candidates)
-            items.extend(mcp_candidates)
+        start, query = typed
+        if query in index.paths and not query.endswith("/"):
+            return [], []
+        if before[start + 1 : start + 2] == '"' and after[:1] == '"':
+            after = after[1:]
+        file_candidates = index.candidates(query)
+        if not file_candidates:
+            return [], []
         hints, cursors = [], []
-        for path, desc, keep_open in items[:12]:
+        for path in file_candidates[:12]:
+            keep_open = path.endswith("/")
+            desc = "目录" if keep_open else ""
             inserted = "@" + quoted(path) + ("" if keep_open or after[:1].isspace() else " ")
             hints.append(Hint(before[:start] + inserted + after, desc, path))
-            # Inside a quoted directory or server prefix the cursor stays before the quote, so its entries come next.
             cursors.append(start + len(inserted) - (1 if keep_open and inserted.endswith('"') else 0))
         return hints, cursors
 
@@ -215,7 +200,7 @@ class _PromptInputMixin:
             self._indexing = False
         try:
             self.call_from_thread(self._index_loaded)
-        except RuntimeError:  # The app closed meanwhile.
+        except RuntimeError:
             pass
 
     def _index_loaded(self) -> None:
@@ -227,7 +212,6 @@ class _PromptInputMixin:
             self._refresh_hints(field.text)
 
     def on_text_area_selection_changed(self, event: TextArea.SelectionChanged) -> None:
-        # Moving the cursor onto or off a mention changes what the menu offers, without any edit.
         if event.text_area.id == "prompt" and "@" in event.text_area.text:
             self._refresh_hints(event.text_area.text)
 
@@ -253,12 +237,10 @@ class _PromptInputMixin:
             if not isinstance(field, PromptArea) or field.id != "prompt" or field.disabled:
                 return False
             if self._hint_value != field.value:
-                # TextArea.Changed arrives via the message queue; sync hints before Enter/Tab priority checks.
                 if field.value != self._dismissed_prompt:
                     self._dismissed_prompt = None
                 self._refresh_hints(field.value)
             if not self._hint_choices:
-                # After Esc closed the menu, Tab still completes a unique command prefix.
                 return action == "complete_hint" and parameters != (False,) and self._unique_hint() is not None
             if action == "complete_hint" and parameters == (False,):
                 hints = self.query_one("#command-hints", OptionList)
@@ -295,14 +277,13 @@ class _PromptInputMixin:
         elif self._mention_cursors:
             completion, cursor = self._hint_choices[hints.highlighted].value, self._mention_cursors[hints.highlighted]
             field = self.query_one("#prompt", PromptArea)
-            self._dismissed_prompt = None  # A directory goes on to its own entries.
+            self._dismissed_prompt = None
             field.value = completion
             field.move_cursor(field.document.get_location_from_index(cursor))
             self._refresh_hints(completion)
             return
         else:
             completion = self._hint_choices[hints.highlighted].value
-        # Tab continues into the argument candidates of commands that have them.
         if tab and self.commands.takes_completion(self._command_context(), completion):
             completion += " "
         self._dismissed_prompt = None if completion.endswith(" ") else completion

@@ -16,8 +16,8 @@ from .limits import stream
 from .memory import SCOPE_LABELS, SCOPES, MemoryStore
 from .messages import Completed, ContentBlock, Message, ProviderError
 
-INPUT_TOKENS = 12_000  # New messages; only the newest part is kept beyond this.
-NOTES_TOKENS = 4_000  # Full text of existing notes, newest first, for deduplication.
+INPUT_TOKENS = 12_000
+NOTES_TOKENS = 4_000
 FAILURE_LIMIT = 3
 EXIT_WAIT = 5.0
 
@@ -71,7 +71,6 @@ class Extracted:
 def render(message: Message) -> str:
     """Like compaction.render, but tool results and call arguments are never included."""
     if message.role == "user":
-        # A prompt command's template is not the user's words.
         return "[用户]\n" + message.shown
     if message.role == "assistant":
         parts = ["[助手]\n" + message.text] if message.text.strip() else []
@@ -83,7 +82,6 @@ def render(message: Message) -> str:
 
 
 def conversation_text(messages: Sequence[Message], limit: int = INPUT_TOKENS) -> str:
-    # Synthetic messages (compaction summaries) may carry tool-derived text; leave them out.
     blocks = [render(m) for m in messages if not m.synthetic]
     kept, used = [], 0
     for block in reversed(blocks):
@@ -96,7 +94,6 @@ def conversation_text(messages: Sequence[Message], limit: int = INPUT_TOKENS) ->
     omitted = len(blocks) - len(kept)
     lead = [f"（更早的 {omitted} 条消息超出长度上限，已省略）"] if omitted else []
     text = "\n\n".join(lead + kept)
-    # Prevent untrusted or quoted text inside messages from closing the prompt's XML tag early.
     return re.sub(r"</conversation>", r"<\/conversation>", text, flags=re.IGNORECASE)
 
 

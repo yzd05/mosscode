@@ -17,11 +17,8 @@ from .messages import ToolCall, ToolDefinition, ToolResult
 from .paths import SecurityError, project_path, resolve_path
 from .redaction import redact, redact_value
 
-# The call a tool is executing, for tools that need its id (the agent tool's row in the UI).
 CURRENT_CALL: ContextVar[ToolCall | None] = ContextVar("mosscode_current_call", default=None)
-# The registry running it: its session stores images, its images flag says whether the model sees them.
 CURRENT_REGISTRY: ContextVar[ToolRegistry | None] = ContextVar("mosscode_current_registry", default=None)
-# A details key for the images a tool returns; the registry moves them to ToolResult.images.
 IMAGES = "_images"
 
 
@@ -196,7 +193,7 @@ def bounded_output(output, details):
     return output, details
 
 
-HOOK_NOTE_LIMIT = 8000  # Hook text added to one tool result.
+HOOK_NOTE_LIMIT = 8000
 
 
 def with_hook_notes(result: ToolResult, notes, modified_by: str | None) -> ToolResult:
@@ -213,7 +210,7 @@ def with_hook_notes(result: ToolResult, notes, modified_by: str | None) -> ToolR
     details = result.details
     if modified_by:
         blocks.append(f"文件已被 Hook {modified_by} 修改（如格式化）；再次编辑前请重新读取。")
-        details = {**details, "hook_modified": modified_by}  # The tool row shows it; the output may be cut there.
+        details = {**details, "hook_modified": modified_by}
     return replace(result, output=result.output + "\n\n" + "\n\n".join(blocks), details=details)
 
 
@@ -243,9 +240,9 @@ class Tool(ABC):
     prompt_guidelines: tuple[str, ...] = ()
     timeout = 30.0
     read_only = False
-    plan_only = False  # Offered only in plan mode (exit_plan_mode).
-    plan_commands = False  # Offered in plan mode; the policy admits only read-only commands.
-    plan_allowed = False  # Offered and allowed in plan mode although not read-only (memory).
+    plan_only = False
+    plan_commands = False
+    plan_allowed = False
 
     def validate_arguments(self, raw):
         return self.params_model.model_validate(raw)
@@ -281,16 +278,11 @@ class Tool(ABC):
 
 
 async def file_io(function, *args):
-    # A cancelled Python thread cannot roll back filesystem changes. Settle it
-    # before returning so the runtime can retain the actual outcome in history.
     worker = asyncio.create_task(asyncio.to_thread(function, *args))
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
         return await asyncio.shield(worker)
-
-
-DEFAULT_WITHHELD_MESSAGE = "工具 {name} 当前已被禁用。"
 
 
 class ToolRegistry:
@@ -306,22 +298,16 @@ class ToolRegistry:
             self.register(tool)
         first = next(iter(self._tools.values()), None)
         self.permissions: ToolPermissions = permissions or AllowAllPermissions(first.root if first else Path.cwd())
-        # Set by the application; without it oversized results are cut to a preview, not stored.
         self.session = None
-        self.hooks: ToolHookSink | None = None  # The HookEngine, set by the application.
-        self.agent = "main"  # "fork" or "subagent" in a sub-agent's view.
-        self.agent_type = ""  # The definition name, "fork" or "skill:<name>".
-        self.forbidden: frozenset[str] = frozenset()  # Offered (fork cache) but refused when called.
-        self.nested = False  # Started by a hook's agent action; its tool events run no agent action.
-        self.worktree = ""  # The worktree a sub-agent works in, relative to the repository.
-        self.images = True  # Whether the current model accepts images; the agent loop keeps it current.
-        # A sub-agent or member keeps its images beside its own transcript, where reloading it looks for them.
+        self.hooks: ToolHookSink | None = None
+        self.agent = "main"
+        self.agent_type = ""
+        self.forbidden: frozenset[str] = frozenset()
+        self.nested = False
+        self.worktree = ""
+        self.images = True
         self.image_dir: Path | None = None
-        # withheld(tool) -> True keeps a tool for sub-agents and members but neither offers nor runs it here.
-        self.withheld = None
-        self.withheld_message = DEFAULT_WITHHELD_MESSAGE
-        self.commands = None  # The session's BackgroundCommands; None runs every command in the foreground.
-        # Who its background commands end with: "" for the main conversation, else a sub-agent task id or member:<name>.
+        self.commands = None
         self.task_id = ""
         self._todos_factory = todos_factory
         self.todos: TodoStore = todos_factory() if todos_factory is not None else _NullTodoStore()
@@ -364,10 +350,7 @@ class ToolRegistry:
         return self._tools.get(name)
 
     def names(self) -> tuple[str, ...]:
-        return tuple(name for name, tool in self._tools.items() if not self._withheld(tool))
-
-    def _withheld(self, tool: Tool) -> bool:
-        return self.withheld is not None and self.withheld(tool)
+        return tuple(self._tools)
 
     def unregister(self, name: str) -> None:
         self._tools.pop(name, None)
@@ -399,7 +382,6 @@ class ToolRegistry:
         view.session, view.hooks, view.agent, view.agent_type = self.session, self.hooks, agent, agent_type
         view.images = self.images
         view.commands, view.task_id = self.commands, self.task_id
-        view.withheld_message = self.withheld_message
         view.forbidden = frozenset(forbidden)
         for name, tool in self._tools.items():
             if keep is not None and not keep(name):
@@ -411,7 +393,7 @@ class ToolRegistry:
                 if not checkpoints and hasattr(tool, "checkpoints"):
                     tool.checkpoints = None
             view._tools[name] = tool
-        for tool in extra:  # Replace same-named ones.
+        for tool in extra:
             if tool.root != permissions.root:
                 raise ValueError("工具与权限策略必须使用同一个项目根目录。")
             view._tools[tool.name] = tool
@@ -422,13 +404,12 @@ class ToolRegistry:
         return next((tool.state for tool in self._tools.values() if getattr(tool, "state", None) is not None), None)
 
     def definitions(self, *, read_only: bool = False, plan: bool = False) -> tuple[ToolDefinition, ...]:
-        # Plan mode offers read-only tools, read-only commands and the tool that submits the plan.
         def offered(tool):
             if plan:
                 return tool.read_only or tool.plan_only or tool.plan_commands or tool.plan_allowed
             return not tool.plan_only and (not read_only or tool.read_only)
 
-        return tuple(tool.definition() for tool in self._tools.values() if offered(tool) and not self._withheld(tool))
+        return tuple(tool.definition() for tool in self._tools.values() if offered(tool))
 
     def is_read_only(self, name: str) -> bool:
         tool = self.get(name)
@@ -442,12 +423,11 @@ class ToolRegistry:
         return bound_result(call.name, call.id, output, details, self.session)
 
     async def _invoke(self, call: ToolCall, tool: Tool, params: Params) -> ToolResult:
-        CURRENT_CALL.set(call)  # Runs in its own task: the values never leak to the caller.
+        CURRENT_CALL.set(call)
         CURRENT_REGISTRY.set(self)
         try:
             output, details = await tool.execute(params)
             details, images = _split_images(details)
-            # Hidden before _bound, which writes long output to the session directory.
             output, details = self._bound(call, redact(output), redact_value(details))
             return ToolResult(call.id, call.name, output, details=details, images=images)
         except ToolFailure as exc:
@@ -471,15 +451,6 @@ class ToolRegistry:
         tool = self.get(call.name)
         if tool is None:
             return ToolResult(call.id, call.name, "未知工具。", True, "unknown_tool")
-        if self._withheld(tool):
-            return ToolResult(
-                call.id,
-                call.name,
-                self.withheld_message.format(name=call.name),
-                True,
-                "coordinator_withheld",
-                {"executed": False},
-            )
         if call.name in self.forbidden:
             return ToolResult(
                 call.id,
@@ -490,7 +461,6 @@ class ToolRegistry:
                 {"executed": False},
             )
         if read_only and not tool.read_only:
-            # Explicit caller restriction, separate from the approval-based plan mode.
             return ToolResult(call.id, call.name, "本次调用限定只读工具；此调用未执行。", True, "plan_blocked")
         try:
             raw = json.loads(call.arguments, parse_constant=reject_json_constant)
@@ -552,7 +522,7 @@ class ToolRegistry:
         arguments: dict[str, Any] = {"path": path, "offset": offset} | ({"limit": limit} if limit else {})
         call = ToolCall("mention", "read_file", json.dumps(arguments, ensure_ascii=False))
         tool = self.get("read_file")
-        if tool is None or self._withheld(tool):
+        if tool is None:
             return ToolResult(call.id, call.name, "当前没有启用 read_file。", True, "unknown_tool")
         try:
             params = tool.validate_arguments(arguments)
@@ -577,7 +547,7 @@ class ToolRegistry:
                 raise ExecutionCancelled(with_hook_notes(result, notes, None)) from None
             notes.extend(outcome.notes)
             if before is not None and outcome.ran and _stamp(watched) != before:
-                modified = outcome.ran[-1]  # FileState keeps the tool's own stamp: the next edit must reread.
+                modified = outcome.ran[-1]
         return with_hook_notes(result, notes, modified)
 
     def _event(self, name, tool_name, raw, operation, root, result=None):
@@ -615,5 +585,4 @@ class ToolRegistry:
                 )
             if isinstance(exc, asyncio.CancelledError):
                 raise ExecutionCancelled(outcome) from None
-            # Local file operations may finish during cancellation cleanup.
             return replace(outcome, details={**outcome.details, "deadline_exceeded": True})

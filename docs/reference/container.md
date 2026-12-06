@@ -56,11 +56,9 @@ docker run --rm -it `
 - `-v mosscode-home:/home/moss/.mosscode`：命名卷，保存配置、会话和记忆，删除容器后仍在；不想保留就去掉这一行。
 - `-e DEEPSEEK_API_KEY`：只写变量名，Docker 从当前环境取值，密钥不出现在命令行中。
 
-第一次启动时卷中没有配置，`moss` 进入[引导](cli.md#setup)：凭据选“环境变量”，变量名与 `-e` 传入的一致。之后的参数直接写在镜像名后面，例如 `mosscode --version`、`mosscode -p "列出 src 下的模块"`（无界面模式不需要 `-t`，用 `-i` 可以接管道输入）。
+通过 `-e DEEPSEEK_API_KEY` 传入标准密钥环境变量时，即使卷中尚无 `config.yaml`，`moss` 也可直接零配置启动；如需持久化多个服务或自定义参数，可运行 `moss setup`（见[命令行](cli.md#setup)）。之后的参数直接写在镜像名后面，例如 `mosscode --version`、`mosscode -p "列出 src 下的模块"`（无界面模式不需要 `-t`，用 `-i` 可以接管道输入）。
 
 也可以不用卷，把一份只含 `api_key_env` 的配置只读挂载进去：`-v "<配置路径>:/etc/mosscode.yaml:ro"`，再在镜像名后加 `--config /etc/mosscode.yaml`。
-
-镜像中没有 tmux，Agent 团队的成员在进程内运行（见 [团队](teams.md)）。
 
 ## Dev Container
 

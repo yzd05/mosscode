@@ -24,6 +24,7 @@ from test_sandbox import command
 
 WINDOWS = sys.platform == "win32"
 LINUX = sys.platform.startswith("linux")
+DARWIN = sys.platform == "darwin"
 
 
 def project(tmp_path):
@@ -52,9 +53,6 @@ def position(argv, *items, last=False):
     return found[-1] if last else found[0]
 
 
-# bubblewrap ---------------------------------------------------------------------------------------
-
-
 def test_bubblewrap_mounts_in_an_order_that_keeps_protected_paths_on_top(tmp_path):
     policy, home, temp = wide_policy(tmp_path)
     root = policy.root
@@ -72,7 +70,6 @@ def test_bubblewrap_mounts_in_an_order_that_keeps_protected_paths_on_top(tmp_pat
     assert position(argv, "--ro-bind", "/dev/null", str(home / ".netrc"))
     for name in (".mosscode", ".git/config"):
         assert position(argv, "--ro-bind", str(root / name), str(root / name)) > anchor
-    # Protected paths that do not exist yet are not mounted (prepare watches them instead).
     assert str(root / ".claude") not in argv
     assert argv[position(argv, "--chdir") + 1] == str(root)
     assert argv[-9:] == ["--", "/usr/bin/python3", "-I", "-S", "-c", bwrap.LAUNCHER, "exec", "--", "echo", "hi"][-9:]
@@ -81,7 +78,6 @@ def test_bubblewrap_mounts_in_an_order_that_keeps_protected_paths_on_top(tmp_pat
 
 
 def test_the_bridge_starts_the_exec_step_as_runnable_code(monkeypatch):
-    # The launcher runs with -c, where there is no __file__; the bridge must hand the exec step its own source.
     namespace = {"__name__": "launcher"}
     exec(compile(bwrap.LAUNCHER, "<launcher>", "exec"), namespace)
     assert namespace["SOURCE"] == Path(linux_exec.__file__).read_text(encoding="utf-8")
@@ -131,19 +127,16 @@ def run_filter(program: bytes, nr: int, arch: int, arg0: int = 0) -> int:
     [("x86_64", 0xC000003E, 41), ("aarch64", 0xC00000B7, 198)],
 )
 def test_the_seccomp_filter_refuses_unix_sockets_and_other_abis(monkeypatch, machine, arch, socket_nr):
-    monkeypatch.setattr(socket, "AF_UNIX", 1, raising=False)  # Windows' socket module has none.
+    monkeypatch.setattr(socket, "AF_UNIX", 1, raising=False)
     program = linux_exec.seccomp_program(machine)
     allow, refuse = linux_exec.RET_ALLOW, linux_exec.RET_EPERM
-    assert run_filter(program, socket_nr, arch, arg0=1) == refuse  # socket(AF_UNIX, ...)
-    assert run_filter(program, socket_nr, arch, arg0=2) == allow  # socket(AF_INET, ...)
+    assert run_filter(program, socket_nr, arch, arg0=1) == refuse
+    assert run_filter(program, socket_nr, arch, arg0=2) == allow
     assert run_filter(program, 0, arch) == allow
     assert run_filter(program, linux_exec.IO_URING_SETUP, arch) == refuse
-    assert run_filter(program, socket_nr, 0x40000003, arg0=1) == refuse  # 32-bit x86 system calls
+    assert run_filter(program, socket_nr, 0x40000003, arg0=1) == refuse
     if machine == "x86_64":
         assert run_filter(program, socket_nr | linux_exec.X32_BIT, arch, arg0=1) == refuse
-
-
-# Seatbelt -----------------------------------------------------------------------------------------
 
 
 def test_the_seatbelt_profile_denies_after_it_allows(tmp_path):
@@ -155,10 +148,9 @@ def test_the_seatbelt_profile_denies_after_it_allows(tmp_path):
     assert f"(subpath {q(root)})" in lines[allow] and f"(subpath {q(temp)})" in lines[allow]
     assert '(subpath "/private/tmp")' in lines[allow] and '(literal "/dev/null")' in lines[allow]
     deny = next(i for i, line in enumerate(lines) if line.startswith("(deny file-write* "))
-    assert deny > allow  # The later rule wins.
+    assert deny > allow
     for name in (".git/hooks", ".git/config", ".mosscode", ".claude"):
         assert f"(subpath {q(root / name)})" in lines[deny]
-    # The folder holding protected paths cannot be renamed; the project root itself stays writable.
     assert f"(literal {q(root / '.git')})" in lines[deny] and f"(literal {q(root)})" not in lines[deny]
     reads = lines.index(next(line for line in lines if line.startswith("(deny file-read-data")))
     assert f"(subpath {q(home / '.ssh')})" in lines[reads] and f"(subpath {q(home / '.mosscode')})" in lines[reads]
@@ -167,9 +159,6 @@ def test_the_seatbelt_profile_denies_after_it_allows(tmp_path):
     assert seatbelt.profile(policy).splitlines()[-1] == "(deny network*)"
     assert seatbelt.command(["ls"], policy, exe="/usr/bin/sandbox-exec")[:2] == ["/usr/bin/sandbox-exec", "-p"]
     assert q('a"b\\c') == '"a\\"b\\\\c"'
-
-
-# Restricted token: records and entries ------------------------------------------------------------
 
 
 def test_token_entries_allow_the_roots_and_deny_existing_protected_paths(tmp_path):
@@ -230,13 +219,10 @@ def test_sandbox_cleanup_elsewhere_has_nothing_to_do(capsys):
     assert main(["cleanup"]) == 0 and "没有需要清理" in capsys.readouterr().out
 
 
-# Choosing a backend -------------------------------------------------------------------------------
-
-
 def detect(monkeypatch, platform, backend="auto", **results):
     monkeypatch.setattr(sys, "platform", platform)
     box = Sandbox(SandboxConfig(mode="on", backend=backend))
-    box._open = []  # No ACL scan in these tests.
+    box._open = []
     for name in ("bubblewrap", "seatbelt", "mxc", "token"):
         result = results.get(name)
 
@@ -290,7 +276,6 @@ def test_the_partial_level_is_described_as_writes_only(tmp_path, monkeypatch):
 @pytest.mark.parametrize("state, asked", [("partial", True), ("full", False)])
 async def test_only_the_full_level_skips_approval(tmp_path, monkeypatch, state, asked):
     box = sandbox.configure(SandboxConfig(mode="on"))
-    # MXC and the token switch Windows to PowerShell; elsewhere any backend name will do.
     backend = ("token" if state == "partial" else "mxc") if WINDOWS else "bubblewrap"
     monkeypatch.setattr(box, "_detect", lambda: Status(state, backend))
     monkeypatch.setattr(
@@ -305,11 +290,8 @@ async def test_only_the_full_level_skips_approval(tmp_path, monkeypatch, state, 
     assert (result.code == "approval_required") is asked
     tool = reg.get("execute_command")
     assert any("只限制写入" in line for line in tool.prompt_guidelines) is asked
-    if WINDOWS:  # Git Bash cannot start under a restricted token either.
+    if WINDOWS:
         assert tool.command_shell.kind == "powershell"
-
-
-# The real backends --------------------------------------------------------------------------------
 
 
 def remove_tree(path: Path) -> None:
@@ -415,7 +397,6 @@ needs_token = pytest.mark.skipif(not token_usable(), reason="needs Windows where
 def token_box(tmp_path_factory):
     base = tmp_path_factory.mktemp("token")
     root, home, temp = project(base)
-    # Elevated runners' private pytest directories can grant only Administrators; LUA tokens lose that grant.
     user = subprocess.check_output(["whoami"], text=True).strip()
     subprocess.run(["icacls", str(root), "/grant", f"{user}:(OI)(CI)M"], check=True, capture_output=True)
     subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -525,3 +506,136 @@ def test_the_approval_panel_says_the_sandbox_only_limits_writes(monkeypatch):
     assert not _writes_only(SimpleNamespace(tool="write_file", unsandboxed=False))
     box.set_enabled(False)
     assert not _writes_only(run)
+
+
+def seatbelt_usable() -> bool:
+    found = seatbelt.find() if DARWIN else None
+    return bool(found) and not seatbelt.check(found)
+
+
+needs_seatbelt = pytest.mark.skipif(not seatbelt_usable(), reason="needs macOS with sandbox-exec")
+
+
+@needs_seatbelt
+def test_seatbelt_enforces_writes_reads_protected_paths_and_network(tmp_path):
+    root, home, temp = project(tmp_path)
+    secret_cfg = root / ".mosscode" / "config.yaml"
+    secret_cfg.write_text("api_key: SECRET_PROJ_CFG\n", encoding="utf-8")
+    (home / ".ssh" / "id_ed25519").write_text("SECRET_SSH_KEY\n", encoding="utf-8")
+    (root / ".env").write_text("SECRET_DOTENV\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    cfg = SandboxConfig(mode="on", deny_read=(str(home), str(root / ".env")))
+    policy = policy_for(root, cfg, temp, secrets=(secret_cfg,), home=home, reads_all=True)
+    exe = seatbelt.find()
+    assert exe is not None
+
+    def run_sb(argv):
+        wrapped = seatbelt.command(argv, policy, exe=exe)
+        return subprocess.run(wrapped, cwd=root, capture_output=True, text=True, timeout=30)
+
+    ok_write = run_sb(["/bin/sh", "-c", f"echo ok > allowed.txt && echo tmp > '{temp / 't.txt'}'"])
+    assert ok_write.returncode == 0, ok_write.stderr
+    assert (root / "allowed.txt").read_text(encoding="utf-8").strip() == "ok"
+
+    assert run_sb(["/bin/sh", "-c", f"echo bad > '{outside / 'bad.txt'}'"]).returncode != 0
+    assert run_sb(["/bin/sh", "-c", "echo bad > .git/hooks/pre-commit"]).returncode != 0
+    assert run_sb(["/bin/sh", "-c", "mv .git .git-moved"]).returncode != 0
+
+    for denied_target in (home / ".ssh" / "id_ed25519", secret_cfg, root / ".env"):
+        res = run_sb(["/bin/cat", str(denied_target)])
+        assert res.returncode != 0 and "SECRET_" not in res.stdout
+
+
+def test_nested_deny_read_home_root_and_symlinks_stay_confined(tmp_path):
+    base = tmp_path / "sbx"
+    home = base / "home"
+    proj = home / "proj"
+    (proj / ".git" / "hooks").mkdir(parents=True)
+    (proj / ".git" / "config").write_text("[credential]\nhelper = !echo SECRET_GIT\n", encoding="utf-8")
+    (proj / ".mosscode").mkdir(parents=True)
+    proj_secret = proj / ".mosscode" / "config.yaml"
+    proj_secret.write_text("api_key: SECRET_PROJ\n", encoding="utf-8")
+    (proj / ".env").write_text("TOKEN=SECRET_ENV\n", encoding="utf-8")
+
+    real_ssh = base / "dotfiles" / "ssh"
+    real_ssh.mkdir(parents=True)
+    (real_ssh / "id_ed25519").write_text("SECRET_SSH\n", encoding="utf-8")
+    (home / ".mosscode" / "tmp" / "t1").mkdir(parents=True)
+    (home / ".mosscode" / "config.yaml").write_text("api_key: SECRET_HOME\n", encoding="utf-8")
+    temp = home / ".mosscode" / "tmp" / "t1"
+
+    symlinks_supported = True
+    try:
+        os.symlink(str(real_ssh), str(home / ".ssh"))
+        os.symlink("../missing-mcp.json", str(proj / ".mcp.json"))
+    except OSError:
+        symlinks_supported = False
+
+    cfg = SandboxConfig(mode="on", deny_read=(str(home), str(proj / ".env"), str(proj / ".git" / "config")))
+    policy = policy_for(proj, cfg, temp, secrets=(proj_secret,), home=home, reads_all=True)
+
+    if symlinks_supported:
+        assert real_ssh.resolve() in policy.deny_read
+
+    sb_lines = seatbelt.profile(policy).splitlines()
+    read_rules = [line for line in sb_lines if "file-read-data" in line]
+    assert len(read_rules) == 3
+    assert read_rules[0].startswith("(deny file-read-data ")
+    assert read_rules[1].startswith("(allow file-read-data ")
+    assert read_rules[2].startswith("(deny file-read-data ")
+    assert seatbelt._q(proj.resolve() / ".env") in read_rules[2]
+    assert seatbelt._q(proj_secret.resolve()) in read_rules[2]
+
+    if symlinks_supported:
+        prep = Prepared(
+            ["true"],
+            {},
+            policy,
+            dangling=((proj / ".mcp.json", "../missing-mcp.json"),),
+        )
+        (proj / ".mcp.json").unlink()
+        (proj / ".mcp.json").write_text("{}", encoding="utf-8")
+        notes = prep.finish()
+        assert any("已恢复" in n for n in notes)
+        assert (proj / ".mcp.json").is_symlink() and not (proj / ".mcp.json").exists()
+
+    if bwrap_usable() and symlinks_supported:
+        exe = bwrap.find()
+        py = sandbox.safe_python(policy.writable)
+        assert exe and py
+        cmd = bwrap.command(
+            ["/bin/sh", "-c", "echo ok && (cat .env .mosscode/config.yaml .git/config 2>/dev/null || true)"],
+            proj.resolve(),
+            policy,
+            bwrap=exe,
+            python=py,
+            temp=temp.resolve(),
+        )
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0
+        assert done.stdout.strip() == "ok" and "SECRET_" not in done.stdout
+
+        home_policy = policy_for(
+            home,
+            SandboxConfig(mode="on"),
+            temp,
+            secrets=(home / ".mosscode" / "config.yaml",),
+            home=home,
+            reads_all=True,
+        )
+        home_cmd = bwrap.command(
+            [
+                "/bin/sh",
+                "-c",
+                f"echo w > '{temp.resolve() / 'ok.txt'}' && ! cat '{(home / '.mosscode' / 'config.yaml').resolve()}'",
+            ],
+            home.resolve(),
+            home_policy,
+            bwrap=exe,
+            python=py,
+            temp=temp.resolve(),
+        )
+        home_done = subprocess.run(home_cmd, capture_output=True, text=True, timeout=30)
+        assert home_done.returncode == 0 and "SECRET_HOME" not in home_done.stdout

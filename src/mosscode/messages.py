@@ -12,7 +12,7 @@ from .images import ImageRef
 @dataclass(frozen=True)
 class ContentBlock:
     kind: Literal["text", "thinking", "image"]
-    text: str  # For an image, its alt text.
+    text: str
     image: ImageRef | None = None
 
 
@@ -34,7 +34,6 @@ def user_content(text: str, images: Mapping[str, ImageRef] | None = None) -> tup
         used.add(match.group())
         blocks += [ContentBlock("text", text[start : match.end()]), ContentBlock("image", image.alt, image)]
         start = match.end()
-    # Anthropic rejects whitespace-only text blocks, e.g. the space typed after the last placeholder.
     if text[start:].strip() or not blocks:
         blocks.append(ContentBlock("text", text[start:]))
     return tuple(blocks)
@@ -48,16 +47,12 @@ def message_id() -> str:
 class Message:
     role: Literal["user", "assistant", "tool"]
     content: tuple[ContentBlock, ...]
-    # Retain protocol-native signed/opaque data for the same adapter only.
     protocol: str | None = None
     native: tuple[dict[str, Any], ...] = field(default=(), repr=False)
     tool_calls: tuple["ToolCall", ...] = ()
     tool_results: tuple["ToolResult", ...] = ()
-    # Written by the program, not typed by the user: "compact" marks a compaction boundary.
     synthetic: str | None = None
-    # A prompt command as typed ("/review 安全"); content holds the expanded template.
     command: str | None = None
-    # Given to messages the user typed when they join the history: /rewind and checkpoints refer to it.
     id: str | None = field(default=None, compare=False)
 
     @property
@@ -90,7 +85,6 @@ class Completed:
     message: Message
     stop_reason: str
     usage: Usage = field(default_factory=Usage)
-    # Text of this turn's earlier replies that were cut off and continued automatically.
     before: str = ""
 
     @property
@@ -104,7 +98,6 @@ class ToolDefinition:
     name: str
     description: str
     parameters: dict[str, Any]
-    # Local prompt contributions; adapters serialize only API-supported fields.
     prompt_summary: str = ""
     prompt_guidelines: tuple[str, ...] = ()
 
@@ -127,7 +120,6 @@ class ToolResult:
     images: tuple[ImageRef, ...] = ()
 
     def model_text(self) -> str:
-        # Details stay local (UI/tests); the model reads plain text only.
         if not self.is_error:
             return self.output
         return f"错误 [{self.code or 'error'}]：{self.output}"
@@ -166,13 +158,14 @@ class UsageTotals:
     cache_write_tokens: int = 0
     missing_cached: int = 0
     missing_cache_write: int = 0
-    cost_usd: float = 0.0  # Estimated from the model catalog's base prices.
-    missing_cost: int = 0  # Requests without a price: model not in the catalog, or counts not reported.
-    # Of the above, the one-off requests (note extraction, goal checks, summaries): each has a prompt of its own,
-    # so it cannot reuse what the conversation's requests cached.
+    cost_usd: float = 0.0
+    missing_cost: int = 0
     side_requests: int = 0
     side_input_tokens: int = 0
     side_cached_input_tokens: int = 0
+    last_input_tokens: int | None = None
+    last_cached_input_tokens: int | None = None
+    active_model_requests: int | None = None
 
 
 @dataclass(frozen=True)
@@ -206,7 +199,6 @@ class RunStopped:
     results: tuple[ToolResult, ...] = ()
 
 
-# A turn the agent ended itself before the model finished: its notice explains why and how to go on.
 STOPPED_EARLY = frozenset({"max_iterations", "max_tokens", "unknown_tools", "repeated_calls", "finish_check_failed"})
 
 
@@ -224,12 +216,10 @@ class TasksNotified:
     texts: tuple[str, ...]
 
 
-NOTIFICATION = "task-notification"  # Message.synthetic of a background task notification.
-MENTIONS = "file-mentions"  # Message.synthetic of what a typed message's @ mentions hold, right after it.
-SHELL = "shell-command"  # Message.synthetic of a command the user ran with ! and its output.
-CONTINUE = "continue"  # Message.synthetic asking the model to go on after a reply was cut off.
-# Message.synthetic of what the agent tells the model besides the conversation (the checklist, the goal, a mode
-# change), added to the history right before the request that first carries it.
+NOTIFICATION = "task-notification"
+MENTIONS = "file-mentions"
+SHELL = "shell-command"
+CONTINUE = "continue"
 REMINDER = "system-reminder"
 
 
@@ -287,9 +277,9 @@ class CompactFinished:
 @dataclass(frozen=True)
 class CompactFailed:
     reason: str
-    consecutive: int  # Consecutive automatic failures; 3 pauses automatic compaction.
+    consecutive: int
     paused: bool = False
-    code: Literal["failed", "nothing", "restore"] = "failed"  # restore: compacting a resumed session
+    code: Literal["failed", "nothing", "restore"] = "failed"
     manual: bool = False
 
 
@@ -298,7 +288,7 @@ class ResultsCleared:
     """Automatic compaction was due and clearing older tool results freed enough: no summary was written."""
 
     results: int
-    tokens: int  # Freed, by estimate.
+    tokens: int
 
 
 @dataclass(frozen=True)
@@ -309,7 +299,7 @@ class ContextCollapsed:
     """
 
     messages: int
-    before: int  # Context estimate, in tokens.
+    before: int
     after: int
     elapsed: float
     record: str | None = None
@@ -319,7 +309,7 @@ class ContextCollapsed:
 class Collapse:
     """In requests, the history from the end of the previous collapse up to `end` is replaced by `summary`."""
 
-    end: int  # An index into the history: the first message sent as it is.
+    end: int
     summary: Message
     record: str | None = None
 
@@ -360,7 +350,30 @@ def as_prompt(value: str | PromptRequest) -> PromptRequest:
     return value if isinstance(value, PromptRequest) else PromptRequest(value)
 
 
-# Supplements that stay the same between requests and belong to the cached prefix.
+_PROJECT_SECTION_MARKERS = (
+    "\n\n## 项目指令\n",
+    "\n\n## 记忆\n",
+    "\n\n## 技能\n",
+    "\n\n## 可用技能\n",
+    "\n\n## 子 Agent\n",
+    "\n\n## 团队\n",
+)
+
+
+def split_global_and_project_prompt(text: str) -> tuple[str, str]:
+    """Split a composed system prompt into (global_static, project_specific) at the first workspace section."""
+    if not text:
+        return "", ""
+    earliest: int | None = None
+    for marker in _PROJECT_SECTION_MARKERS:
+        idx = text.find(marker)
+        if idx != -1 and (earliest is None or idx < earliest):
+            earliest = idx
+    if earliest is None:
+        return text, ""
+    return text[:earliest], text[earliest + 2 :]
+
+
 PREFIX_KINDS = frozenset({"environment", "active-skills", "hook-context"})
 
 
@@ -391,5 +404,4 @@ class ProviderError(RuntimeError):
 
     def __init__(self, *args, code: str | None = None):
         super().__init__(*args)
-        # Machine-readable kind, e.g. "context_overflow"; the message stays the user-facing text.
         self.code = code

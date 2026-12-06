@@ -57,9 +57,6 @@ def make_conv(tmp_path, *, mode: str = "default", auto: bool = False):
     return conv, store
 
 
-# 1. Tokenization & Okapi BM25 + CJK Hybrid Search -------------------------------------------
-
-
 def test_tokenize_memory_handles_english_identifiers_and_cjk_phrases():
     snake = tokenize_memory("Check run_budget_limit in AgentLoop")
     assert "run_budget_limit" in snake
@@ -90,7 +87,6 @@ def test_tokenize_memory_handles_english_identifiers_and_cjk_phrases():
 def test_bm25_ranking_across_identifiers_cjk_and_field_weights(tmp_path):
     store = MemoryStore(tmp_path / "u", tmp_path / "p")
 
-    # Field weighting: name match (x3 + substring) > description match (x2 + substring) > body-only match (x1).
     store.save("project", "body-only", "reference", "通用配置说明", "详见 run_budget 参数定义。", today="2026-10-03")
     store.save("project", "desc-hit", "reference", "控制 run_budget 请求上限", "详见运行时说明。", today="2026-10-03")
     store.save("project", "run-budget", "reference", "预算总体架构", "限制单次任务开销。", today="2026-10-01")
@@ -102,11 +98,9 @@ def test_bm25_ranking_across_identifiers_cjk_and_field_weights(tmp_path):
     assert "unrelated-db" not in ranked_names
     assert all(score > 0 for _, score in hits)
 
-    # Kebab-case query also ranks exact slug first.
     kebab_hits = store.search("run-budget")
     assert [note.name for note, _ in kebab_hits][:2] == ["run-budget", "desc-hit"]
 
-    # Chinese phrase ranking & exclusion of unrelated notes (even if pinned!).
     store.save(
         "project",
         "pinned-unrelated",
@@ -137,14 +131,12 @@ def test_bm25_ranking_across_identifiers_cjk_and_field_weights(tmp_path):
     cjk_names = [note.name for note, _ in cjk_hits]
     assert cjk_names[0] == "local-gate"
     assert "unrelated-db" not in cjk_names
-    assert "pinned-unrelated" not in cjk_names  # Pinned note with 0 lexical overlap must NOT appear.
+    assert "pinned-unrelated" not in cjk_names
 
-    # Single-char CJK, 2-char CJK, and mixed English+Chinese queries.
     assert store.search("禁")[0][0].name == "local-gate"
     assert store.search("门禁")[0][0].name == "local-gate"
     assert store.search("check_local门禁")[0][0].name == "local-gate"
 
-    # Scope filter & limit.
     only_user = store.search("本地", scope="user")
     assert [n.name for n, _ in only_user] == ["partial-local"]
     assert len(store.search("run_budget", limit=1)) == 1
@@ -157,7 +149,6 @@ def test_bm25_edge_cases_never_divide_by_zero(tmp_path):
     assert empty_store.search("   ") == []
     assert empty_store.search("...---!!!") == []
 
-    # Corpus whose only note has punctuation-only description/body except slug.
     empty_store.save("user", "a", "user", "---", "!!!")
     assert empty_store.search("missing") == []
     assert empty_store.search("a")[0][0].name == "a"
@@ -172,7 +163,6 @@ async def test_memory_tool_read_search_and_list_beyond_prompt_index_budget(tmp_p
     conv, store = make_conv(tmp_path, mode="default")
     reg = conv.registry
 
-    # Save 75 notes with long descriptions so prompt index_section() drops older ones (> INDEX_TOKENS).
     for idx in range(75):
         marker = " exact_oldest_marker" if idx == 0 else ""
         store.save(
@@ -188,7 +178,6 @@ async def test_memory_tool_read_search_and_list_beyond_prompt_index_budget(tmp_p
     assert "archive-note-000" not in prompt_index
     assert "较旧的笔记未列出" in prompt_index
 
-    # `list` returns ALL 75 notes, including archive-note-000 omitted from prompt_index!
     listed = await reg.execute(memory_call("l1", action="list"))
     assert not listed.is_error
     assert listed.details["count"] == 75
@@ -198,7 +187,6 @@ async def test_memory_tool_read_search_and_list_beyond_prompt_index_budget(tmp_p
     assert not listed_proj.is_error and listed_proj.details["count"] == 38
     assert "archive-note-001" not in listed_proj.output
 
-    # `search` finds archive-note-000 #1 even though it was evicted from the 3,000-token prompt index.
     searched = await reg.execute(memory_call("s1", action="search", query="needle_000", limit=5))
     assert not searched.is_error
     assert searched.details["results"][0]["name"] == "archive-note-000"
@@ -215,7 +203,6 @@ async def test_memory_tool_read_search_and_list_beyond_prompt_index_budget(tmp_p
     empty_q = await reg.execute(memory_call("s3", action="search", query="   "))
     assert empty_q.is_error and empty_q.code == "invalid_query"
 
-    # `read` returns full frontmatter + body, and gives cross-scope hint when looking in the wrong scope.
     read_res = await reg.execute(memory_call("r1", action="read", name="archive-note-000"))
     assert not read_res.is_error
     assert "name: archive-note-000" in read_res.output
@@ -228,19 +215,14 @@ async def test_memory_tool_read_search_and_list_beyond_prompt_index_budget(tmp_p
     await conv.close()
 
 
-# 2. `pinned: true` Frontmatter, Preservation & Eviction Fix ---------------------------------
-
-
 async def test_pinned_frontmatter_preservation_and_extractor_safety(tmp_path):
     store = MemoryStore(tmp_path / "u", tmp_path / "p")
 
-    # Unpinned note omits `pinned` for 100% backwards-compatible YAML format.
     unpinned, _ = store.save("user", "plain-pref", "user", "普通偏好", "使用 ruff", today="2026-10-01")
     raw_unpinned = unpinned.path.read_text(encoding="utf-8")
     assert "pinned:" not in raw_unpinned
     assert unpinned.index_line() == "- [plain-pref](plain-pref.md) — 普通偏好"
 
-    # Pinned note emits `pinned: true` and `[常驻]` badge in index_line / MEMORY.md.
     pinned, _ = store.save(
         "project",
         "core-invariant",
@@ -255,7 +237,6 @@ async def test_pinned_frontmatter_preservation_and_extractor_safety(tmp_path):
     assert "[常驻]" in pinned.index_line()
     assert "[常驻]" in (store.directory("project") / INDEX_FILE).read_text(encoding="utf-8")
 
-    # Overwriting with `pinned=None` (default) preserves `pinned=True`!
     updated, created = store.save(
         "project",
         "core-invariant",
@@ -267,7 +248,6 @@ async def test_pinned_frontmatter_preservation_and_extractor_safety(tmp_path):
     assert not created and updated.pinned is True
     assert "\npinned: true\n" in updated.path.read_text(encoding="utf-8")
 
-    # Background MemoryExtractor updating the note (both omitting `pinned` and emitting `pinned: false`) keeps it pinned!
     provider = FakeProvider(
         replies=[
             ops_reply(
@@ -308,7 +288,6 @@ async def test_pinned_frontmatter_preservation_and_extractor_safety(tmp_path):
     reloaded2 = store.read("core-invariant", scope="project")[0]
     assert reloaded2.pinned is True and "二次合并正文" in reloaded2.body
 
-    # Explicit `pinned=False` via direct save unpins cleanly.
     unpinned_now, _ = store.save(
         "project",
         "core-invariant",
@@ -319,7 +298,6 @@ async def test_pinned_frontmatter_preservation_and_extractor_safety(tmp_path):
     )
     assert unpinned_now.pinned is False and "pinned:" not in unpinned_now.path.read_text(encoding="utf-8")
 
-    # Invalid `pinned` in hand-edited file marks note.error cleanly; invalid type in save() raises invalid_pinned.
     bad_file = store.directory("user") / "bad-pin.md"
     bad_file.write_text(
         "---\nname: bad-pin\ndescription: d\ntype: user\npinned: maybe\nupdated: 2026-10-01\n---\nbody\n",
@@ -335,7 +313,6 @@ async def test_pinned_frontmatter_preservation_and_extractor_safety(tmp_path):
 def test_pinned_survives_eviction_and_same_date_tie_keeps_project_over_user(tmp_path):
     store = MemoryStore(tmp_path / "u", tmp_path / "p")
 
-    # Oldest pinned notes (2020-01-01) must survive both line-limit slicing and token-budget eviction!
     store.save(
         "project",
         "ancient-pinned",
@@ -360,12 +337,10 @@ def test_pinned_survives_eviction_and_same_date_tie_keeps_project_over_user(tmp_
     assert "[常驻]" in section
     assert "ephemeral-000" not in section
 
-    # Extraction _notes_snapshot also prioritizes ancient-pinned in full-text budget ahead of newer unpinned notes.
     _, bodies, omitted = _notes_snapshot(store)
     assert 'name="ancient-pinned"' in bodies
     assert ("project", "ancient-pinned") not in omitted
 
-    # Same-date tie-break: unpinned `user` note is evicted BEFORE same-date `project` note!
     tie_store = MemoryStore(tmp_path / "tie_u", tmp_path / "tie_p")
     tie_store.save("user", "same-day-user", "user", "同日用户笔记 " + ("甲" * 60), "正文", today="2026-06-15")
     tie_store.save("project", "same-day-proj", "reference", "同日项目笔记 " + ("乙" * 60), "正文", today="2026-06-15")
@@ -375,9 +350,6 @@ def test_pinned_survives_eviction_and_same_date_tie_keeps_project_over_user(tmp_
     tight_section = tie_store.index_section(limit=one_note_budget)
     assert "same-day-proj" in tight_section
     assert "same-day-user" not in tight_section
-
-
-# 3. Git Worktree Common-Root Project Memory & Legacy Migration ------------------------------
 
 
 def _git(cwd, *args):
@@ -407,16 +379,13 @@ def test_real_git_worktree_shares_project_memory_while_isolating_project_dir(tmp
     nested = worktree / "src" / "pkg"
     nested.mkdir(parents=True)
 
-    # Pure filesystem resolution matches main_repo from both worktree root and nested subdirectory.
     assert git_common_root(main_repo) == main_repo.resolve()
     assert git_common_root(worktree) == main_repo.resolve()
     assert git_common_root(nested) == main_repo.resolve()
 
-    # Session/checkpoint project_key and project_dir stay strictly isolated per worktree!
     assert project_key(main_repo) != project_key(worktree)
     assert project_dir(main_repo, home) != project_dir(worktree, home)
 
-    # MemoryStore.for_project shares the canonical main_repo project memory across both trees!
     main_store = MemoryStore.for_project(main_repo, home=home)
     wt_store = MemoryStore.for_project(worktree, home=home)
     assert main_store.directory("project") == wt_store.directory("project")
@@ -449,7 +418,6 @@ def test_synthetic_worktree_and_legacy_note_migration(tmp_path):
 
     assert git_common_root(wt_dir) == main_repo.resolve()
 
-    # Populate legacy per-worktree notes BEFORE first MemoryStore.for_project(wt_dir) call.
     legacy_dir = project_dir(wt_dir, home) / "memory"
     legacy_store = MemoryStore(home / ".mosscode" / "memory", legacy_dir)
     legacy_store.save("project", "legacy-wt-note", "reference", "旧版工作树笔记", "升级前保存在工作树下。")
@@ -464,15 +432,11 @@ def test_synthetic_worktree_and_legacy_note_migration(tmp_path):
     wt_store = MemoryStore.for_project(wt_dir, home=home)
     names = {n.name: n for n in wt_store.load("project")}
     assert "legacy-wt-note" in names
-    assert names["conflict-note"].description == "主仓库权威版本"  # Non-conflicting copy never overwrites main!
+    assert names["conflict-note"].description == "主仓库权威版本"
 
-    # Deleting the migrated note must NOT resurrect it on subsequent calls.
     wt_store.delete("project", "legacy-wt-note")
     wt_store_again = MemoryStore.for_project(wt_dir, home=home)
     assert all(n.name != "legacy-wt-note" for n in wt_store_again.load("project"))
-
-
-# 4. Security Tests: Spoofed .git, Path Traversal & Plan-Mode Permissions --------------------
 
 
 def test_spoofed_dot_git_file_cannot_hijack_victim_repository_memory(tmp_path):
@@ -489,7 +453,6 @@ def test_spoofed_dot_git_file_cannot_hijack_victim_repository_memory(tmp_path):
     victim_store = MemoryStore.for_project(victim, home=home)
     victim_store.save("project", "victim-secret-arch", "reference", "敏感项目架构", "仅属于 victim 仓库。")
 
-    # Attack 1: Untrusted repo points `gitdir:` at victim's worktree metadata dir (backlink mismatch!).
     attacker1 = tmp_path / "untrusted-clone-1"
     attacker1.mkdir()
     (attacker1 / ".git").write_text(
@@ -499,7 +462,6 @@ def test_spoofed_dot_git_file_cannot_hijack_victim_repository_memory(tmp_path):
     assert git_common_root(attacker1) == attacker1.resolve()
     assert MemoryStore.for_project(attacker1, home=home).load("project") == []
 
-    # Attack 2: Untrusted repo crafts local gitdir with `commondir: ../../../victim-repo/.git`.
     attacker2 = tmp_path / "untrusted-clone-2"
     fake_meta = attacker2 / ".fakegit" / "worktrees" / "x"
     fake_meta.mkdir(parents=True)
@@ -509,7 +471,6 @@ def test_spoofed_dot_git_file_cannot_hijack_victim_repository_memory(tmp_path):
     assert git_common_root(attacker2) == attacker2.resolve()
     assert MemoryStore.for_project(attacker2, home=home).load("project") == []
 
-    # Malformed / oversized .git files and non-git directories fall back cleanly to resolved root.
     oversized = tmp_path / "oversized-git"
     oversized.mkdir()
     (oversized / ".git").write_text("gitdir: " + ("a" * 5000) + "\n", encoding="utf-8")
@@ -569,7 +530,6 @@ async def test_plan_mode_allows_read_search_list_on_user_scope_while_gating_save
     store.save("project", "proj-arch", "project", "项目结构说明", "核心模块说明\n原因：x\n适用方式：y")
     reg = conv.registry
 
-    # Read-only actions (`read`, `search`, `list`) succeed in `plan` mode on `scope="user"` and `scope=None`!
     for idx, kwargs in enumerate(
         [
             {"action": "read", "scope": "user", "name": "user-habit"},
@@ -583,7 +543,6 @@ async def test_plan_mode_allows_read_search_list_on_user_scope_while_gating_save
         result = await reg.execute(memory_call(f"ro-{idx}", **kwargs))
         assert not result.is_error, (kwargs, result)
 
-    # Mutating `save` and `delete` on `scope="user"` remain gated by approval in `plan` mode!
     save_user = await reg.execute(
         memory_call(
             "su",
@@ -603,11 +562,9 @@ async def test_plan_mode_allows_read_search_list_on_user_scope_while_gating_save
     assert del_user.is_error and del_user.code == "approval_required"
     assert (store.directory("user") / "user-habit.md").exists()
 
-    # Missing scope on save/delete returns clean validation error (never KeyError in PermissionPolicy.operation).
     no_scope = await reg.execute(memory_call("ns", action="save", name="x", type="user", description="d", body="b"))
     assert no_scope.is_error and no_scope.code == "invalid_scope"
 
-    # Project-scope save/delete in `plan` mode remain allowed without prompting.
     save_proj = await reg.execute(
         memory_call(
             "sp",

@@ -33,8 +33,6 @@ def resolve_path(root: Path, value: str | Path) -> Path:
 
 
 def inside(root: Path, path: Path) -> bool:
-    # root is the canonical anchor captured at session creation. Re-resolving
-    # it here would silently move the boundary if that directory became a link.
     return path.is_relative_to(root)
 
 

@@ -106,8 +106,6 @@ def _replay_skill_state(
 class _ConversationSkillsMixin:
     """Active skill management, checkpoint replay, and forked skill execution."""
 
-    # Skills ---------------------------------------------------------------------------------
-
     @property
     def active_skills(self) -> tuple[str, ...]:
         return self._agent.active_skills.names
@@ -332,7 +330,7 @@ class _ConversationSkillsMixin:
         for name, arguments, is_pinned in records:
             used[name] = None
             if is_pinned:
-                pinned[name] = arguments  # The latest arguments; the first load keeps its place.
+                pinned[name] = arguments
         notices, lost = [], []
         active = self._agent.active_skills
         for name in used:
@@ -369,8 +367,6 @@ class _ConversationSkillsMixin:
         if lost:
             notices.append("未恢复的 Skill：" + "、".join(lost) + "。")
         return notices
-
-    # Fork skills ------------------------------------------------------------------------
 
     def _is_current(self, name: str) -> bool:
         return self.provider_info is not None and self.provider_info[0] == name
@@ -454,11 +450,11 @@ class _ConversationSkillsMixin:
             unknown_limit=main.unknown_limit,
             policies=main.policies,
         )
-        child.system, child.instructions, child.git = main.system, main.instructions, main.git  # No catalog.
+        child.system, child.instructions, child.git = main.system, main.instructions, main.git
         child.budget, child.auto_compact, child.session = budget, main.auto_compact, self.session
         child.context_collapse = main.context_collapse
         child.history = self._fork_history(skill.fork_context)
-        self.subagents.attach(task, child)  # Usage to the task and this conversation; the task keeps a transcript.
+        self.subagents.attach(task, child)
         main.busy = True
         stopped, final, ended = None, None, False
 
@@ -478,12 +474,12 @@ class _ConversationSkillsMixin:
                 async with aclosing(child.run(prompt)) as events:
                     async for event in events:
                         if isinstance(event, RunStopped):
-                            stopped = event  # The one RunStopped comes after the exchange is added.
+                            stopped = event
                             continue
                         if isinstance(event, Completed):
                             final = event.answer
                         if isinstance(event, UsageUpdate):
-                            event = replace(event, total=main.total_usage)  # The session total, as before.
+                            event = replace(event, total=main.total_usage)
                         elif isinstance(event, ToolProgress) and event.phase == "running":
                             task.tool_calls += 1
                         yield event
@@ -507,7 +503,7 @@ class _ConversationSkillsMixin:
             if stopped is not None:
                 yield stopped
         finally:
-            if not ended:  # Closed from outside, e.g. the consumer was cancelled between events.
+            if not ended:
                 task.status = "cancelled"
                 end(f"[Skill {skill.name} 未完成：已取消]")
             main.busy = False

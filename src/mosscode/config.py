@@ -4,6 +4,7 @@ import hashlib
 import math
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -12,13 +13,10 @@ from urllib.parse import urlsplit
 import yaml
 
 from .catalog import ModelInfo, load_catalog, lookup, tokens_label
-from .cli_providers import CLI_BINARIES, CLI_LABELS, CLI_MODEL_ERROR, CLI_PROTOCOLS, is_valid_cli_model
 from .context import ContextBudget
 from .prompts import DEFAULT_SYSTEM_PROMPT, stable_prompt
 from .redaction import (
     CLEARTEXT_CREDENTIAL_URL_ERROR,
-    COPILOT_URL_ERROR,
-    is_approved_copilot_url,
     is_cleartext_remote_credential_url,
 )
 from .redaction import (
@@ -36,28 +34,88 @@ ALIASES = {
     "anthropic": "anthropic-messages",
     "openai": "openai-responses",
     "openai-compat": "openai-chat-completions",
-    "claude-cli": "cli-claude",
-    "codex-cli": "cli-codex",
-    "gemini-cli": "cli-gemini",
 }
+RETIRED_PROTOCOLS = frozenset({"cli-claude", "cli-codex", "cli-gemini", "claude-cli", "codex-cli", "gemini-cli"})
+RETIRED_AUTH_TYPES = frozenset({"cli", "github-copilot"})
 PROTOCOLS = set(ALIASES.values())
 OFFICIAL = {
     "anthropic-messages": "https://api.anthropic.com",
     "openai-responses": "https://api.openai.com/v1",
     "openai-chat-completions": "https://api.openai.com/v1",
-}  # Where the SDK goes without base_url.
-TEAMMATE_MODES = ("auto", "in-process", "windows-terminal", "tmux")
+}
 SEARCH_PROVIDERS = ("tavily",)
 CREDENTIAL_FIELDS = ("api_key", "api_key_env", "api_key_keyring")
-# Default output limit taken from the catalog at most: some models allow as much output as their whole window,
-# and the reply reserve comes out of the window.
 OUTPUT_CAP = 32_000
+
+_DEFAULT_PROVIDER_DISPLAY_NAMES: dict[str, str] = {
+    "codex": "Codex",
+    "claude": "Claude",
+    "deepseek": "DeepSeek",
+    "gemini": "Gemini",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "kimi": "Kimi",
+    "glm": "GLM",
+    "qwen": "Qwen",
+    "openrouter": "OpenRouter",
+    "ollama": "Ollama",
+    "lmstudio": "LM Studio",
+}
+
+
+def normalize_model_id(
+    model: str,
+    *,
+    preset: str | None = None,
+    base_url: str | None = None,
+) -> str:
+    """Strip Google's REST resource prefix (`models/...`) only for Google Gemini endpoints."""
+    cleaned = model.strip()
+    if cleaned.startswith("models/") and (
+        preset == "gemini" or "generativelanguage.googleapis.com" in str(base_url or "").lower()
+    ):
+        return cleaned.removeprefix("models/")
+    return cleaned
+
+
+def provider_display_name(
+    provider_or_name: Any,
+    *,
+    protocol: str = "",
+    preset: str | None = None,
+) -> str:
+    """Return a clean user-facing provider label without internal `-cli` or protocol suffixes."""
+    if hasattr(provider_or_name, "name"):
+        name = str(provider_or_name.name)
+    else:
+        name = str(provider_or_name)
+    mapped = _DEFAULT_PROVIDER_DISPLAY_NAMES.get(name.strip().lower())
+    return mapped if mapped else name
+
+
+def provider_source_label(provider: Any) -> str:
+    """Return a concise human-readable connection kind instead of raw protocol identifiers."""
+    if getattr(provider, "follow", None):
+        from .follow import SOURCES
+
+        follow = str(provider.follow)
+        return f"跟随 {SOURCES.get(follow, follow)}"
+    auth_type = str(getattr(provider, "auth_type", "") or "")
+    preset = getattr(provider, "preset", None)
+    base_url = getattr(provider, "base_url", None)
+    if auth_type == "none" or is_loopback_url(base_url):
+        return "本地免密钥"
+    if preset == "openrouter":
+        return "OpenRouter"
+    if preset:
+        return "官方 API"
+    return "API"
 
 
 def _validate_env_name(value: str | None) -> None:
     if value is not None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value) is None:
         raise ConfigError(
-            "api_key_env 请填写环境变量名称（例如 DEEPSEEK_API_KEY），不能填写密钥；直接填写密钥请使用 api_key。"
+            "api_key_env 请填写环境变量名称（例如 OPENAI_API_KEY），不能填写密钥；直接填写密钥请使用 api_key。"
         )
 
 
@@ -69,7 +127,7 @@ class ProviderConfig:
     base_url: str | None = None
     api_key_env: str | None = field(default=None, repr=False)
     api_key: str | None = field(default=None, repr=False)
-    api_key_keyring: str | None = None  # The entry name in the system credential manager.
+    api_key_keyring: str | None = None
     auth_type: str = "api_key"
     headers: dict[str, str] = field(default_factory=dict, repr=False)
     thinking: dict[str, Any] | None = None
@@ -82,22 +140,17 @@ class ProviderConfig:
     prompt_cache: bool | None = None
     context_window: int | None = None
     compact_threshold: int | None = None
-    images: bool | None = None  # Whether the model accepts images; None follows the protocol.
-    reasoning: bool | None = None  # Whether /thinking applies; None follows the model catalog.
-    catalog_model: str | None = None  # The model catalog entry, when the model name is an alias it does not list.
-    preset: str | None = None  # The vendor preset the entry is written with (presets.py).
-    follow: str | None = None  # claude-code / codex: address, key and model come from that tool (follow.py).
-    # A following provider's entry as written: read again, with the tool's settings, when /model picks it.
+    images: bool | None = None
+    reasoning: bool | None = None
+    catalog_model: str | None = None
+    preset: str | None = None
+    follow: str | None = None
     entry: tuple = field(default=(), compare=False, repr=False)
-    # Filled in when the configuration is read: the catalog entry and which fields came from it.
     catalog: ModelInfo | None = field(default=None, compare=False, repr=False)
     from_catalog: tuple[str, ...] = field(default=(), compare=False, repr=False)
 
     @property
     def accepts_images(self) -> bool:
-        if self.protocol in CLI_PROTOCOLS:
-            return False
-        # Many Chat Completions services (DeepSeek and the like) have text-only models.
         return self.images if self.images is not None else self.protocol != "openai-chat-completions"
 
     def window_note(self) -> str | None:
@@ -118,29 +171,12 @@ class ProviderConfig:
         return ContextBudget.for_provider(self.context_window, self.max_output_tokens, self.compact_threshold)
 
     def credential(self) -> str:
-        if self.auth_type == "cli":
-            if self.protocol not in CLI_PROTOCOLS:
-                raise ConfigError(f"{self.name}：auth_type: cli 仅用于 CLI 代理协议。")
-            return ""
         if self.auth_type == "none":
             if not is_loopback_url(self.base_url):
                 raise ConfigError(
                     f"{self.name}：auth_type: none 仅允许用于本机回环地址（localhost / 127.0.0.1 / ::1）。"
                 )
             return "mosscode-local"
-        if self.auth_type == "github-copilot":
-            _validate_env_name(self.api_key_env)
-            github_token = _stored(self.api_key_env, self.api_key_keyring, self.api_key, self.name)
-            if not github_token:
-                raise ConfigError(
-                    f"{self.name}：未找到 GitHub Copilot 授权令牌，请运行 moss login copilot 完成设备码登录。"
-                )
-            from .auth import AuthError, copilot_token_manager
-
-            try:
-                return copilot_token_manager.get_session_token(github_token)
-            except AuthError as exc:
-                raise ConfigError(f"{self.name}：{exc}", transient=exc.transient) from None
         _validate_env_name(self.api_key_env)
         value = _stored(self.api_key_env, self.api_key_keyring, self.api_key, self.name)
         if not value:
@@ -189,14 +225,14 @@ class WebSearchConfig:
 class SandboxConfig:
     """The sandbox: section; paths may start with ~."""
 
-    mode: str = "off"  # off / on
+    mode: str = "off"
     allow_write: tuple[str, ...] = ()
     allow_read: tuple[str, ...] = ()
     deny_read: tuple[str, ...] = ()
-    allow_unsandboxed: str = "ask"  # ask / never
-    wxc_exec: str | None = None  # Path to MXC's wxc-exec.exe when it is not on PATH.
-    network: str = "proxy"  # proxy: through MossCode's per-command proxy, domains approved; none: no network
-    backend: str = "auto"  # auto, or one of bubblewrap / seatbelt / mxc / token
+    allow_unsandboxed: str = "ask"
+    wxc_exec: str | None = None
+    network: str = "proxy"
+    backend: str = "auto"
 
 
 @dataclass(frozen=True)
@@ -213,28 +249,22 @@ class Settings:
     persist_sessions: bool = True
     memory: bool = True
     auto_memory: bool = True
-    memory_provider: str | None = None  # Background extraction; None uses the current provider.
-    agent_auto_background: float = 120.0  # Seconds before a foreground sub-agent moves on; 0 never.
-    agent_max_background: int = 4  # Running background tasks at most.
-    command_max_background: int = 8  # Running background commands at most; 0 turns them off.
-    command_auto_background: float = 30.0  # Seconds before a foreground command moves to the background; 0 never.
-    todo_tool: bool = True  # Offer todo_write, the model's task checklist.
-    goal_max_turns: int = 30  # /goal: automatic turns before it pauses; resuming allows as many again.
-    goal_provider: str | None = None  # /goal's evaluator; None uses memory_provider, then the current provider.
-    worktree_links: tuple[str, ...] = ()  # Paths relative to the repository linked into each worktree.
-    worktree_stale_hours: float = 24.0  # Unused sub-agent worktrees older than this go; 0 never.
-    team_max_members: int = 6  # Active members of one team at most (1–16).
-    teammate_mode: str = "auto"  # auto / in-process / windows-terminal / tmux.
-    coordinator_mode: bool = False  # Also needs MOSSCODE_COORDINATOR_MODE.
-    web_search: WebSearchConfig | None = None  # None: web_search is not offered.
-    claude_directories: bool = False  # Also read skills and sub-agents from .claude directories.
-    # Variable names (with *) that model-run commands keep despite looking like secrets, or lose anyway.
+    memory_provider: str | None = None
+    agent_auto_background: float = 120.0
+    agent_max_background: int = 4
+    command_max_background: int = 8
+    command_auto_background: float = 30.0
+    todo_tool: bool = True
+    goal_max_turns: int = 30
+    goal_provider: str | None = None
+    worktree_links: tuple[str, ...] = ()
+    worktree_stale_hours: float = 24.0
+    web_search: WebSearchConfig | None = None
+    claude_directories: bool = False
     command_env_keep: tuple[str, ...] = ()
     command_env_drop: tuple[str, ...] = ()
     sandbox: SandboxConfig = field(default_factory=lambda: SandboxConfig())
-    # Keys in a project's file that would have widened the sandbox or the command environment, so were not applied.
     ignored: tuple[str, ...] = ()
-    # SHA-256 of a project file's content: what the user confirms before the file is used. Empty for other files.
     project_digest: str = ""
 
     def select(self, name: str | None = None) -> ProviderConfig:
@@ -319,7 +349,6 @@ def _user_sections(home: Path | None) -> tuple[SandboxConfig, tuple[str, ...], t
     path = (Path.home() if home is None else home) / ".mosscode" / "config.yaml"
     if not path.is_file():
         return SandboxConfig(), (), ()
-    # Falling back to the defaults here would turn off a sandbox the user had turned on.
     problem = f"项目配置不能放宽沙箱和命令环境，这两项以用户配置 {path} 为准，但"
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -383,11 +412,9 @@ def _shown(value: Any) -> str:
 
 
 def _host(item: ProviderConfig) -> str:
-    if item.protocol in CLI_PROTOCOLS:
-        return f"本机官方 CLI（{CLI_LABELS[item.protocol]} / {CLI_BINARIES[item.protocol]}）"
     parsed = urlsplit(item.base_url or OFFICIAL[item.protocol])
     host = parsed.hostname or ""
-    if not host.isascii():  # Look-alike letters must not pass for a familiar name.
+    if not host.isascii():
         try:
             host = host.encode("idna").decode("ascii")
         except UnicodeError:
@@ -405,8 +432,6 @@ def _credential(item: ProviderConfig | WebSearchConfig) -> str:
         from .follow import SOURCES
 
         return f"{SOURCES[item.follow]} 的设置中的密钥"
-    if getattr(item, "auth_type", None) == "cli" or getattr(item, "protocol", None) in CLI_PROTOCOLS:
-        return "复用本机官方 CLI 登录态（不读取凭据）"
     if getattr(item, "auth_type", None) == "none":
         return "免密钥（本机回环地址）"
     if item.api_key_env:
@@ -481,15 +506,15 @@ def _provider(raw: Any, home: Path | None = None) -> ProviderConfig:
         if not isinstance(raw.get(key), str) or not raw[key].strip():
             raise ConfigError(f"Provider 的 {key} 必须是非空字符串。")
     data = dict(raw)
-    data["protocol"] = ALIASES.get(data["protocol"], data["protocol"])
-    if data["protocol"] not in PROTOCOLS:
+    raw_proto = data["protocol"].strip()
+    if raw_proto in RETIRED_PROTOCOLS:
         raise ConfigError(
-            "protocol 必须是 anthropic-messages、openai-responses、openai-chat-completions"
-            "、cli-claude、cli-codex 或 cli-gemini。"
+            f"protocol: {raw_proto}（本机 CLI 代理协议）已移除；请改用 anthropic-messages、openai-responses 或 "
+            "openai-chat-completions 标准 API 协议，或使用 follow: claude-code / codex。"
         )
-    is_cli = data["protocol"] in CLI_PROTOCOLS
-    if is_cli and not is_valid_cli_model(data["model"]):
-        raise ConfigError(CLI_MODEL_ERROR)
+    data["protocol"] = ALIASES.get(raw_proto, raw_proto)
+    if data["protocol"] not in PROTOCOLS:
+        raise ConfigError("protocol 必须是 anthropic-messages、openai-responses 或 openai-chat-completions。")
     url = data.get("base_url")
     if url is not None:
         if not isinstance(url, str):
@@ -497,6 +522,7 @@ def _provider(raw: Any, home: Path | None = None) -> ProviderConfig:
         parsed = urlsplit(url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
             raise ConfigError("base_url 必须是没有嵌入凭据的 HTTP(S) URL。")
+    data["model"] = normalize_model_id(data["model"], preset=data.get("preset"), base_url=url)
     for key in CREDENTIAL_FIELDS:
         if key in data and (not isinstance(data[key], str) or not data[key].strip()):
             raise ConfigError(f"{key} 必须是非空字符串。")
@@ -516,34 +542,12 @@ def _provider(raw: Any, home: Path | None = None) -> ProviderConfig:
     timeout = data.get("timeout", 60.0)
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise ConfigError("timeout 必须是有限的正数秒数。")
-    auth_type = data.get("auth_type", "cli" if is_cli else "api_key")
-    if auth_type not in {"api_key", "bearer", "none", "github-copilot", "cli"}:
-        raise ConfigError("auth_type 必须是 api_key、bearer、none、github-copilot 或 cli。")
+    auth_type = data.get("auth_type", "api_key")
+    if isinstance(auth_type, str) and auth_type in RETIRED_AUTH_TYPES:
+        raise ConfigError(f"auth_type: {auth_type} 已移除；请改用 api_key、bearer 或 none（仅本机回环地址）。")
+    if auth_type not in {"api_key", "bearer", "none"}:
+        raise ConfigError("auth_type 必须是 api_key、bearer 或 none。")
     data["auth_type"] = auth_type
-    if is_cli:
-        if auth_type != "cli":
-            raise ConfigError("CLI 代理协议（cli-claude / cli-codex / cli-gemini）的 auth_type 必须是 cli。")
-        if url is not None:
-            raise ConfigError("CLI 代理协议通过本机官方 CLI 执行，不支持配置 base_url。")
-        if any(data.get(key) for key in CREDENTIAL_FIELDS):
-            raise ConfigError(
-                "CLI 代理协议复用本机官方 CLI 的登录状态，不能配置 api_key、api_key_env 或 api_key_keyring。"
-            )
-        if headers:
-            raise ConfigError("CLI 代理协议不支持配置 headers。")
-        if data.get("images") is True:
-            raise ConfigError("CLI 代理协议暂不支持图片输入（images 不能设为 true）。")
-    elif auth_type == "cli":
-        raise ConfigError("auth_type: cli 仅用于 CLI 代理协议（cli-claude / cli-codex / cli-gemini）。")
-    if auth_type == "github-copilot":
-        from .auth import COPILOT_HEADERS
-
-        if not is_approved_copilot_url(url):
-            raise ConfigError(COPILOT_URL_ERROR)
-        merged_headers = dict(COPILOT_HEADERS)
-        merged_headers.update(headers)
-        data["headers"] = merged_headers
-        headers = merged_headers
     if auth_type == "none" and not is_loopback_url(url):
         raise ConfigError("auth_type: none 仅允许用于本机回环地址（localhost / 127.0.0.1 / ::1）。")
     if is_cleartext_remote_credential_url(url, auth_type=auth_type, headers=headers):
@@ -608,8 +612,6 @@ def catalog_window(info: ModelInfo, output: int | None = None) -> int | None:
     """The catalog's window, when the agent fits in it with this output limit (default: the catalog's)."""
     if output is None:
         output = min(info.max_output_tokens, OUTPUT_CAP) if info.max_output_tokens else ProviderConfig.max_output_tokens
-    # Old models list windows too small for the agent; a local service may run them with a larger one,
-    # so the estimate is kept rather than refusing to start.
     if info.context_window and ContextBudget.for_provider(info.context_window, output).problem() is None:
         return info.context_window
     return None
@@ -635,7 +637,7 @@ def _catalog_defaults(data: dict) -> None:
         if data.get("context_window") is None and (window := catalog_window(info, output)):
             data["context_window"] = window
             filled.append("context_window")
-        if data.get("images") is None and info.vision is not None and data["protocol"] not in CLI_PROTOCOLS:
+        if data.get("images") is None and info.vision is not None:
             data["images"] = info.vision
             filled.append("images")
     data.setdefault("max_output_tokens", ProviderConfig.max_output_tokens)
@@ -666,7 +668,19 @@ def config_candidates(cwd: Path | None = None, home: Path | None = None) -> tupl
     home = Path.home() if home is None else home
     project, user = cwd / ".mosscode" / "config.yaml", home / ".mosscode" / "config.yaml"
     same = os.path.normcase(os.path.abspath(project)) == os.path.normcase(os.path.abspath(user))
-    return (user,) if same else (project, user)  # Started in the home folder, both are one file.
+    return (user,) if same else (project, user)
+
+
+ENV_PROVIDER_ORDER: tuple[tuple[str, str], ...] = (
+    ("ANTHROPIC_API_KEY", "anthropic"),
+    ("OPENAI_API_KEY", "openai"),
+    ("DEEPSEEK_API_KEY", "deepseek"),
+    ("GEMINI_API_KEY", "gemini"),
+    ("OPENROUTER_API_KEY", "openrouter"),
+    ("DASHSCOPE_API_KEY", "qwen"),
+    ("MOONSHOT_API_KEY", "kimi"),
+    ("ZHIPUAI_API_KEY", "glm"),
+)
 
 
 def find_config(cwd: Path | None = None, home: Path | None = None) -> Path:
@@ -678,8 +692,27 @@ def find_config(cwd: Path | None = None, home: Path | None = None) -> Path:
     raise ConfigError(
         "找不到配置文件，已查找："
         + "、".join(str(p) for p in candidates)
-        + "。运行 moss setup 创建配置，或用 --config 指定。"
+        + "。运行 moss setup 创建配置、设置 ANTHROPIC_API_KEY / OPENAI_API_KEY 等环境变量，或通过 --config 指定。"
     )
+
+
+def settings_from_env(
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> Settings | None:
+    """Synthesize zero-config Settings from standard `*_API_KEY` environment variables when no config file exists."""
+    env = os.environ if environ is None else environ
+    matched = [(var, preset_key) for var, preset_key in ENV_PROVIDER_ORDER if str(env.get(var) or "").strip()]
+    if not matched:
+        return None
+    model_override = str(env.get("MOSSCODE_MODEL") or "").strip() or None
+    providers: list[ProviderConfig] = []
+    for idx, (var, preset_key) in enumerate(matched):
+        entry: dict[str, Any] = {"name": preset_key, "preset": preset_key, "api_key_env": var}
+        if idx == 0 and model_override is not None:
+            entry["model"] = model_override
+        providers.append(_provider(entry, home))
+    return Settings(providers=tuple(providers), default_provider=providers[0].name, source=None)
 
 
 def render_config(provider: dict[str, Any]) -> str:
@@ -695,7 +728,7 @@ def render_config(provider: dict[str, Any]) -> str:
 
 def load_settings(path: str | Path, home: Path | None = None) -> Settings:
     try:
-        content = Path(path).read_bytes()  # Hashed and parsed from one read: what is confirmed is what runs.
+        content = Path(path).read_bytes()
         raw = yaml.safe_load(content.decode("utf-8"))
     except OSError:
         raise ConfigError("无法读取配置文件，请检查 --config 路径。") from None
@@ -784,15 +817,6 @@ def load_settings(path: str | Path, home: Path | None = None) -> Settings:
     stale = raw.get("worktree_stale_hours", Settings.worktree_stale_hours)
     if type(stale) not in {int, float} or not 0 <= stale <= 8760:
         raise ConfigError("worktree_stale_hours 需为 0–8760 之间的小时数（0 表示不自动清理）。")
-    members = raw.get("team_max_members", Settings.team_max_members)
-    if type(members) is not int or not 1 <= members <= 16:
-        raise ConfigError("team_max_members 需为 1–16 之间的整数。")
-    teammate_mode = raw.get("teammate_mode", Settings.teammate_mode)
-    if teammate_mode not in TEAMMATE_MODES:
-        raise ConfigError("teammate_mode 需为 " + "、".join(TEAMMATE_MODES) + " 之一。")
-    coordinator = raw.get("coordinator_mode", Settings.coordinator_mode)
-    if type(coordinator) is not bool:
-        raise ConfigError("coordinator_mode 必须是布尔值。")
     claude_directories = raw.get("claude_directories", Settings.claude_directories)
     if type(claude_directories) is not bool:
         raise ConfigError("claude_directories 必须是布尔值。")
@@ -800,7 +824,6 @@ def load_settings(path: str | Path, home: Path | None = None) -> Settings:
     sandbox, ignored, digest = _sandbox(raw.get("sandbox")), [], ""
     if is_project_file(path, home):
         digest = hashlib.sha256(content).hexdigest()
-        # A cloned repository must not be able to widen what its own commands can reach.
         user_sandbox, user_keep, user_drop = _user_sections(home)
         sandbox, ignored = _tighten(user_sandbox, sandbox, set(raw.get("sandbox") or ()))
         if set(keep) - set(user_keep):
@@ -823,9 +846,6 @@ def load_settings(path: str | Path, home: Path | None = None) -> Settings:
         command_auto_background=float(command_auto),
         worktree_links=links,
         worktree_stale_hours=float(stale),
-        team_max_members=members,
-        teammate_mode=teammate_mode,
-        coordinator_mode=coordinator,
         web_search=_web_search(raw.get("web_search")),
         claude_directories=claude_directories,
         command_env_keep=keep,

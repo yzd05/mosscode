@@ -12,14 +12,11 @@ from ..agents.runtime import GLOBAL_BAN, WORKSPACE_TOOLS, effective_mode, stats
 from ..agents.tasks import ORIGIN_LABELS, STATUS_LABELS
 from ..commands import CommandContext
 from ..hooks.config import SOURCE_LABELS as HOOK_SOURCES
-from ..mcp_surface import describe_mcp_status, format_mcp_capabilities, overview_capability_lines
 from ..messages import ProviderError
 from ..skills import source_label
 from ..todo import render as render_todos
 from ..usage import cost_text
-from .common import _first_line, format_loop_timing
-
-# MCP --------------------------------------------------------------------------------------
+from .common import _first_line
 
 
 def mcp_report(conversation, name: str = "") -> str:
@@ -34,7 +31,7 @@ def mcp_report(conversation, name: str = "") -> str:
         status = next((item for item in statuses if item.name == name), None)
         if status is None:
             return f"未找到 MCP Server {name}。已配置：" + ("、".join(item.name for item in statuses) or "无")
-        lines = [f"MCP {status.name}（{status.type}）· {describe_mcp_status(status)}"]
+        lines = [f"MCP {status.name}（{status.type}）· {status.describe()}"]
         for tool in status.tools:
             summary = (
                 tool.description.removeprefix(f"MCP Server {tool.server_name} 的工具 {tool.remote_name}。")
@@ -45,19 +42,14 @@ def mcp_report(conversation, name: str = "") -> str:
             lines.append(
                 f"  {tool.name}" + ("  [只读]" if tool.read_only else "") + (f"  {summary[:80]}" if summary else "")
             )
-        extra_lines = format_mcp_capabilities(status)
-        lines.extend(extra_lines)
-        if status.state in {"ready", "closed"} and not status.tools and not extra_lines:
+        if status.state in {"ready", "closed"} and not status.tools:
             lines.append("  （Server 没有提供工具）")
         return "\n".join(lines)
     marks = {"ready": "●", "connecting": "○", "new": "○"}
     lines = [f"MCP Server（{len(statuses)}）"]
     width = max((len(item.name) for item in statuses), default=0)
     for item in statuses:
-        lines.append(
-            f"{marks.get(item.state, '×')} {item.name.ljust(width)}  {item.type:<5}  {describe_mcp_status(item)}"
-        )
-        lines.extend(overview_capability_lines(item))
+        lines.append(f"{marks.get(item.state, '×')} {item.name.ljust(width)}  {item.type:<5}  {item.describe()}")
     lines.extend("! " + notice for notice in manager.notices)
     lines.append("/mcp 名称 查看工具；修改配置后重新启动生效，不自动重连。")
     return "\n".join(lines)
@@ -72,9 +64,6 @@ def _server_names(ctx: CommandContext):
     if manager is None:
         return []
     return [(connection.config.name, "查看该 Server 的工具") for connection in manager.connections]
-
-
-# Skills -----------------------------------------------------------------------------------
 
 
 def skills_report(catalog, name: str = "", active=()) -> str:
@@ -172,8 +161,6 @@ def _skill_names(ctx: CommandContext):
         *((f"unload {name}", "卸载已激活的 Skill") for name in active),
     ]
 
-
-# Hooks ------------------------------------------------------------------------------
 
 TRUST_OPTIONS = ("信任并启用", "本次不启用")
 OUTCOME_LABELS = {
@@ -356,12 +343,9 @@ def _hook_names(ctx: CommandContext):
     return [("reload", "重新加载 Hook 文件"), *((hook.id, f"{hook.event} · {hook.summary()}") for hook in hooks)]
 
 
-# Sub-agents ---------------------------------------------------------------------------
-
-
 def agents_line(conversation) -> str:
     catalog, tasks = conversation.agents, conversation.tasks
-    running = [t for t in tasks.background() if getattr(t, "loop", None) is None]
+    running = tasks.background()
     line = f"{len(catalog.agents)} 个定义" + (f"（{len(catalog.problems)} 个有问题）" if catalog.problems else "")
     line += f"，后台任务 {len(running)} 个运行中" if running else "，没有运行中的后台任务"
     return line + "（/agents、/tasks 查看）"
@@ -463,22 +447,6 @@ async def _agents(ctx: CommandContext, argument: str) -> None:
     ctx.ui.refresh_status()
 
 
-async def _plugins(ctx: CommandContext, argument: str) -> None:
-    from ..plugins import report
-
-    text = await asyncio.to_thread(report, None, argument.strip())
-    await ctx.ui.note(
-        text + "\n安装、更新、删除、停用在命令行中进行（moss plugin install|update|remove|disable …），"
-        "变化在下一次启动 moss 时生效。"
-    )
-
-
-def _plugin_names(ctx: CommandContext):
-    from ..plugins import load_records
-
-    return [(record.name, record.source) for record in load_records()[0]]
-
-
 def _agent_names(ctx: CommandContext):
     if not getattr(ctx.conversation, "agents_enabled", False):
         return []
@@ -508,8 +476,6 @@ def tasks_report(conversation, task_id: str = "") -> str:
         task = tasks.get(task_id)
         if task is None:
             return f"没有任务 {task_id}。输入 /tasks 查看本会话的任务。"
-        if getattr(task, "loop", None) is not None:
-            return _loop_task_report(task)
         if task.command is not None:
             return _command_report(task)
         rows = [
@@ -539,13 +505,7 @@ def tasks_report(conversation, task_id: str = "") -> str:
     lines = [f"任务（{len(tasks.tasks)}）"]
     for task in tasks.tasks.values():
         place = "后台" if task.background else "前台"
-        loop_info = getattr(task, "loop", None)
-        if loop_info is not None:
-            wait_note = (
-                " · 等待空闲触发" if task.status == "running" and getattr(loop_info, "pending_fire", False) else ""
-            )
-            amount = f"每 {loop_info.interval_text} · 已运行 {loop_info.runs}/{loop_info.max_runs} 次{wait_note}"
-        elif task.command is not None:  # A command has no tokens; its output size instead.
+        if task.command is not None:
             from ..tools.background import size_text
 
             amount = f"输出 {size_text(task.command.log.size)}"
@@ -555,32 +515,6 @@ def tasks_report(conversation, task_id: str = "") -> str:
             f"  {task.id:<4} {STATUS_LABELS[task.status]}  {place}  {task.label}  {task.elapsed:.0f} 秒  {amount}"
         )
     lines.append("/tasks <id> 查看详情；/tasks stop <id> 停止。")
-    return "\n".join(lines)
-
-
-def _loop_task_report(task) -> str:
-    from time import monotonic
-
-    info = task.loop
-    status_label = STATUS_LABELS.get(task.status, task.status)
-    next_text = format_loop_timing(task, monotonic())
-    rows = [
-        ("来源", ORIGIN_LABELS.get(task.origin, "/loop 定时")),
-        ("类型", "定时巡检"),
-        ("间隔", f"每 {info.interval_text}"),
-        ("状态", status_label),
-        ("已运行", f"{info.runs}/{info.max_runs} 次"),
-        ("下次触发" if task.status == "running" else "结束原因", next_text),
-        ("已持续", f"{task.elapsed:.0f} 秒"),
-    ]
-    lines = [f"任务 {task.id}", *(f"  {label}{' ' * (10 - cell_len(label))}{value}" for label, value in rows)]
-    lines.append("  巡检内容")
-    lines.extend("    " + line for line in _preview(info.prompt, 6, 600))
-    if task.result:
-        lines.append("  结果")
-        lines.extend("    " + line for line in _preview(task.result, 6, 600))
-    if task.status == "running":
-        lines.append(f"/loop stop {task.id} 或 /tasks stop {task.id} 停止。")
     return "\n".join(lines)
 
 
@@ -600,9 +534,7 @@ def _command_report(task) -> str:
         ("输出文件", f"{info.log.path}（{size_text(info.log.size)}）"),
     ]
     if owner:
-        rows.append(
-            ("随之结束", f"成员 {owner.removeprefix('member:')}" if owner.startswith("member:") else f"任务 {owner}")
-        )
+        rows.append(("随之结束", f"任务 {owner}"))
     lines = [f"任务 {task.id}", *(f"  {label}{' ' * (10 - cell_len(label))}{value}" for label, value in rows)]
     lines.append("  命令")
     shown = info.command[:600].splitlines()[:6]

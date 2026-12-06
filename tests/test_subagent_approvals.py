@@ -101,7 +101,6 @@ async def test_fork_bubbles_edit_and_command_approvals_and_headless_refuses(tmp_
     assert len(conv.notifications) == 1 and "Fork 编辑并执行完成" in conv.notifications[0]
     await conv.close()
 
-    # Without on_approval wired (headless), Fork never hangs and returns approval_required.
     target.write_text("before\n", encoding="utf-8")
     fork_results.clear()
     headless_provider = ScriptProvider(script)
@@ -183,7 +182,6 @@ async def test_background_general_idle_and_busy_session_grant_isolation_and_deny
     queue: asyncio.Queue[tuple[ApprovalRequest, bool]] = asyncio.Queue()
     conv.subagents.on_approval = lambda req: queue.put_nowait((req, conv._busy))
 
-    # 1) Main loop becomes idle, then background general asks, gets "session", re-writes without asking, then gets "deny".
     await drain(conv.reply("空闲测试"))
     assert not conv._busy
     t1 = conv.tasks.get("t1")
@@ -194,7 +192,6 @@ async def test_background_general_idle_and_busy_session_grant_isolation_and_deny
     assert req1.operation.tool == "write_file" and req1.operation.target == "scoped.txt"
     assert conv.registry.permissions.respond(req1.id, "session")
 
-    # w2 writes scoped.txt again using t1's session grant, so the next approval request must be w3 (denied.txt).
     req2, was_busy_2 = await asyncio.wait_for(queue.get(), timeout=5)
     assert not was_busy_2
     assert req2.operation.target == "denied.txt"
@@ -215,7 +212,6 @@ async def test_background_general_idle_and_busy_session_grant_isolation_and_deny
     assert "后台完成：permission_denied" in t1.result
     await drain(conv.notify())
 
-    # 2) Main loop stays busy while background general bubbles an approval and completes.
     async def answer_while_busy():
         await asyncio.wait_for(busy_entered.wait(), timeout=5)
         req_busy, was_busy = await asyncio.wait_for(queue.get(), timeout=5)
@@ -252,7 +248,6 @@ async def test_foreground_moved_to_background_mid_approval_wired_and_headless(tm
             )
         return response("主对话继续")
 
-    # 1) Wired on_approval + Ctrl+B (detach_foreground) mid-approval: stays alive and completes both writes.
     provider = ScriptProvider(script)
     conv = make_conversation(tmp_path, provider, mode="default", interactive=True)
     bubbled: asyncio.Queue[ApprovalRequest] = asyncio.Queue()
@@ -286,7 +281,6 @@ async def test_foreground_moved_to_background_mid_approval_wired_and_headless(tm
     assert settled == []
     await conv.close()
 
-    # 2) Wired on_approval + auto_background timer mid-approval (using drain, ignoring foreground stream).
     auto_provider = ScriptProvider(script)
     auto_conv = make_conversation(tmp_path, auto_provider, mode="default", interactive=True, agent_auto_background=0.05)
     auto_queue: asyncio.Queue[ApprovalRequest] = asyncio.Queue()
@@ -306,7 +300,6 @@ async def test_foreground_moved_to_background_mid_approval_wired_and_headless(tm
     assert (project / "timer_2.txt").read_text(encoding="utf-8") == "two"
     await auto_conv.close()
 
-    # 3) Unwired on_approval (headless): moving to background mid-approval cleanly returns approval_required.
     headless_provider = ScriptProvider(script)
     headless = make_conversation(tmp_path, headless_provider, mode="default", interactive=True)
     headless_settled: list[str] = []
@@ -380,7 +373,6 @@ async def test_stopping_subagent_with_pending_approval_settles_deny_and_withdraw
     conv.subagents.on_approval = on_approval
     conv.subagents.on_approval_settled = settled.append
 
-    # 1) Stop Fork via task_stop tool while ApprovalRequest is pending.
     await drain(conv.reply("启动并停止Fork"))
     assert len(captured) == 1
     req_fork, fut_fork = captured[0]
@@ -391,7 +383,6 @@ async def test_stopping_subagent_with_pending_approval_settles_deny_and_withdraw
     assert not (project / "orphan_fork.txt").exists()
     assert conv.notifications == ()
 
-    # 2) Stop background general sub-agent via tasks.stop() while ApprovalRequest is pending.
     approval_ready.clear()
     await drain(conv.reply("启动后台"))
     await asyncio.wait_for(approval_ready.wait(), timeout=5)
@@ -405,7 +396,6 @@ async def test_stopping_subagent_with_pending_approval_settles_deny_and_withdraw
     assert not (project / "orphan_bg.txt").exists()
     assert conv.notifications == ()
 
-    # 3) Clearing the session while a Fork approval is pending also settles as deny and withdraws.
     approval_ready.clear()
     await drain(conv.reply("启动待清Fork"))
     await asyncio.wait_for(approval_ready.wait(), timeout=5)
@@ -423,7 +413,6 @@ async def test_security_boundaries_plan_mode_and_deny_rules_never_emit_approvals
     (project / "secret").mkdir(exist_ok=True)
     (project / "secret" / "key.txt").write_text("top-secret\n", encoding="utf-8")
 
-    # 1) Plan mode blocks writes, edits, and non-read-only commands in both Fork and background general before asking.
     plan_outcomes: dict[str, list] = {"fork": [], "general": []}
 
     def plan_script(messages, system, tools):
@@ -475,7 +464,6 @@ async def test_security_boundaries_plan_mode_and_deny_rules_never_emit_approvals
     assert not (project / "plan_new.txt").exists() and not (project / "plan_forbidden").exists()
     await plan_conv.close()
 
-    # 2) Explicit deny rules & protected files block before emitting any approval card in default mode.
     policy_dir = project / ".mosscode"
     policy_dir.mkdir(exist_ok=True)
     (policy_dir / "permissions.yaml").write_text(
@@ -583,11 +571,9 @@ async def test_sibling_forks_isolate_session_grants_and_selective_stop(tmp_path)
         assert conv.registry.permissions.respond(first.id, "session")
         second = await asyncio.wait_for(queue.get(), timeout=5)
         assert "乙任务" in second.source and second.operation.target == "shared.txt"
-        # Stop only t2 while t2's approval is pending; t1 already completed using its isolated session grant.
         assert await conv.tasks.stop("t2")
         assert settled == [second.id]
     else:
-        # t2 acquired the approval lock first: stop t2, which releases the lock so t1 asks next.
         assert await conv.tasks.stop("t2")
         assert settled == [first.id]
         second = await asyncio.wait_for(queue.get(), timeout=5)

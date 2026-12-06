@@ -7,11 +7,12 @@ from pathlib import Path
 
 from rich.cells import cell_len
 
-from ..catalog import ModelInfo, load_catalog, lookup, providers_for, tokens_label
+from ..catalog import ModelInfo, catalog_models_for_vendor, load_catalog, lookup, providers_for, tokens_label
 from ..commands import CommandContext
-from ..config import catalog_window
+from ..config import catalog_window, provider_display_name
 from ..follow import SOURCES as FOLLOWED
 from ..messages import ProviderError
+from ..model_discovery import LiveModelCacheStore
 from ..permissions import MODE_BADGES, MODE_LABELS, MODES
 from ..reasoning import DEFAULT, LEVEL_LABELS, LEVELS, Unsupported, thinking_options
 from ..usage import cache_hit_rate, cost_text
@@ -19,22 +20,31 @@ from .common import PERMISSION_HELP, PLAN_ENTERED, _muted, choice_row
 from .extensions import agents_line, hooks_line
 from .session import extraction_state
 
-# Model and modes --------------------------------------------------------------------------
-
 _DATED_MODEL = re.compile(r"-(\d{4}-\d{2}-\d{2}|\d{8})$")
 _NON_CHAT_HINTS = ("-audio-", "gpt-audio", "-realtime-", "computer-use", "-transcribe", "-tts")
+_VENDOR_FILTERS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "anthropic": (("claude-",), ()),
+    "openai": (("gpt-", "o3", "o4"), ()),
+    "gemini": (("gemini-",), ("gemini-2.5-flash-lite",)),
+    "deepseek": (("deepseek-",), ("deepseek-coder", "deepseek-r1", "deepseek-v3", "deepseek-v3.2")),
+    "moonshot": (("kimi-",), ()),
+    "bigmodel": (("glm-",), ("glm-4-32b-0414-128k",)),
+    "zai": (("glm-",), ("glm-4-32b-0414-128k",)),
+    "dashscope": (("qwen",), ()),
+}
 MODEL_DETAILS = (
     "用法：\n"
     "  /model                  打开可搜索模型选择器（支持 Alt+M 快捷打开、Ctrl+D 设为默认、Ctrl+F 收藏、Ctrl+N 添加服务）\n"
     "  /model <提供商>         切换到已配置的提供商\n"
     "  /model <提供商>/<模型>  复用该提供商的凭据与服务地址，切换到指定模型\n"
     "  /model <模型>           切换到当前提供商支持的模型目录条目（任意模型名可用 /model :<模型>）\n"
-    "  /connect                交互式添加、连通性探测并热切换模型服务"
+    "  /connect                在终端内交互式添加、探测并热切换模型服务"
 )
 
 
 def _providers(ctx: CommandContext):
-    return ctx.settings.providers if ctx.settings else ()
+    settings = getattr(ctx.ui, "settings", None) or ctx.settings
+    return settings.providers if settings else ()
 
 
 def _current_provider_config(ctx: CommandContext, providers):
@@ -46,55 +56,170 @@ def _current_provider_config(ctx: CommandContext, providers):
     )
 
 
-def _sibling_models(config, active_model: str = "", limit: int = 25) -> list[tuple[str, ModelInfo]]:
-    """Catalog models compatible with `config` when it comes from a preset or matched the catalog."""
-    if config is None or config.follow or (config.preset is None and config.catalog is None):
+_OPENROUTER_CURATED_MODELS: tuple[tuple[str, str], ...] = (
+    ("anthropic/claude-sonnet-5.5", "claude-sonnet-5-5"),
+    ("anthropic/claude-opus-5.5", "claude-opus-5-5"),
+    ("openai/gpt-6-sol", "gpt-6-sol"),
+    ("google/gemini-4-neon", "gemini-4-neon"),
+    ("deepseek/deepseek-chat", "deepseek-chat"),
+)
+
+
+def _fallback_model_info(mid: str, config) -> ModelInfo:
+    return ModelInfo(
+        name=mid,
+        provider=config.protocol,
+        context_window=config.context_window,
+        max_output_tokens=config.max_output_tokens,
+        input_price=None,
+        output_price=None,
+        cache_read_price=None,
+        cache_write_price=None,
+        vision=bool(config.accepts_images),
+        reasoning=False,
+    )
+
+
+def _sibling_models(
+    config,
+    active_model: str = "",
+    limit: int = 10,
+    *,
+    home: Path | None = None,
+) -> list[tuple[str, ModelInfo]]:
+    """Clean selectable models for `config`, sharing live `/models` disk cache and catalog."""
+    if config is None or config.follow:
         return []
-    catalog = load_catalog()
+    catalog = load_catalog(home)
+    cached_live = LiveModelCacheStore(home).get_models(config.name, config.protocol, config.base_url)
+    if cached_live:
+        live_results: list[tuple[str, ModelInfo]] = []
+        seen_live: set[str] = set()
+        for mid in cached_live:
+            if mid in seen_live:
+                continue
+            seen_live.add(mid)
+            info = lookup(mid, base_url=config.base_url, protocol=config.protocol, catalog=catalog) or (
+                _fallback_model_info(mid, config)
+            )
+            live_results.append((mid, info))
+            if len(live_results) >= limit:
+                break
+        if active_model and active_model not in seen_live:
+            active_info = lookup(
+                active_model,
+                base_url=config.base_url,
+                protocol=config.protocol,
+                catalog=catalog,
+            ) or _fallback_model_info(active_model, config)
+            live_results.insert(0, (active_model, active_info))
+        return live_results[:limit]
+
+    is_openrouter = config.preset == "openrouter" or "openrouter.ai" in str(config.base_url or "").lower()
+    if is_openrouter:
+        or_results: list[tuple[str, ModelInfo]] = []
+        seen_canon: set[str] = set()
+
+        def _or_canon(model_id: str) -> str:
+            return model_id.strip().lower().replace(".", "-")
+
+        for mid, alias in _OPENROUTER_CURATED_MODELS:
+            info = (
+                lookup(mid, base_url=config.base_url, protocol=config.protocol, alias=alias, catalog=catalog)
+                or lookup(alias, catalog=catalog)
+                or _fallback_model_info(mid, config)
+            )
+            canon = _or_canon(mid)
+            if canon not in seen_canon:
+                seen_canon.add(canon)
+                or_results.append((mid, info))
+        if active_model and _or_canon(active_model) not in seen_canon:
+            active_info = (
+                lookup(active_model, base_url=config.base_url, protocol=config.protocol, catalog=catalog)
+                or config.catalog
+                or _fallback_model_info(active_model, config)
+            )
+            or_results.insert(0, (active_model, active_info))
+        return or_results[:limit]
+
+    if config.preset is None and config.catalog is None:
+        return []
     vendors = providers_for(config.base_url, config.protocol)
-    seen: dict[str, ModelInfo] = {}
     if vendors:
-        for info in catalog.models.values():
-            if info.provider not in vendors or catalog_window(info) is None:
-                continue
-            model_id = info.name.removeprefix(f"{info.provider}/")
-            if model_id != active_model and (
-                model_id.startswith("ft:") or "/" in model_id or any(tag in model_id for tag in _NON_CHAT_HINTS)
-            ):
-                continue
-            seen.setdefault(model_id, info)
-    elif config.catalog is not None:
+        prefixes: list[str] = []
+        excludes: list[str] = []
+        for vendor in vendors:
+            if spec := _VENDOR_FILTERS.get(vendor):
+                prefixes.extend(spec[0])
+                excludes.extend(spec[1])
+        ranked = [
+            (mid, info)
+            for mid, info in catalog_models_for_vendor(
+                vendors,
+                prefixes=tuple(dict.fromkeys(prefixes)),
+                exclude=tuple(dict.fromkeys(excludes)),
+                limit=limit,
+                catalog=catalog,
+            )
+            if catalog_window(info) is not None
+        ]
+        if active_model and all(mid != active_model for mid, _ in ranked):
+            active_info = lookup(active_model, base_url=config.base_url, protocol=config.protocol, catalog=catalog)
+            if active_info is not None and catalog_window(active_info) is not None:
+                ranked.insert(0, (active_model, active_info))
+        return ranked[:limit]
+
+    if config.catalog is not None:
         vendor = config.catalog.provider
-        for info in catalog.models.values():
-            if info.provider != vendor or catalog_window(info) is None:
-                continue
-            bare = info.name.removeprefix(f"{vendor}/")
-            if "/" in bare:
-                continue
-            model_id = f"{vendor}/{bare}"
-            seen.setdefault(model_id, info)
-    filtered = [
-        (mid, info)
-        for mid, info in seen.items()
-        if mid == active_model or not (_DATED_MODEL.search(mid) and _DATED_MODEL.sub("", mid) in seen)
-    ]
-    if active_model and config.catalog is not None and all(mid != active_model for mid, _ in filtered):
-        filtered.insert(0, (active_model, config.catalog))
-    filtered.sort(key=lambda item: (item[0] != active_model, item[0]))
-    return filtered[:limit]
+        spec = _VENDOR_FILTERS.get(vendor, ((), ()))
+        ranked = [
+            (f"{vendor}/{mid}", info)
+            for mid, info in catalog_models_for_vendor(
+                (vendor,),
+                prefixes=spec[0],
+                exclude=spec[1],
+                limit=limit,
+                catalog=catalog,
+            )
+            if catalog_window(info) is not None
+        ]
+        if active_model and all(mid != active_model for mid, _ in ranked):
+            ranked.insert(0, (active_model, config.catalog))
+        return ranked[:limit]
+    return []
 
 
 def _resolve_catalog_override(argument: str, config, *, home: Path | None = None) -> str | None:
-    if config is None or not any(ch in argument for ch in ("/", "-", ".")):
+    if config is None:
+        return None
+    cleaned = argument.strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.casefold()
+    for mid, _ in _sibling_models(config, config.model, limit=25, home=home):
+        if mid.casefold() == lowered:
+            return mid
+    if not any(ch in cleaned for ch in ("/", "-", ".")) and not any(ch.isdigit() for ch in cleaned):
         return None
     catalog = load_catalog(home)
-    info = lookup(argument, base_url=config.base_url, protocol=config.protocol, catalog=catalog)
+    info = lookup(cleaned, base_url=config.base_url, protocol=config.protocol, catalog=catalog)
     if info is None:
         return None
     vendors = providers_for(config.base_url, config.protocol)
     if vendors and info.provider not in vendors:
         return None
-    return argument.removeprefix(f"{info.provider}/") if vendors else argument
+    return cleaned.removeprefix(f"{info.provider}/") if vendors else cleaned
+
+
+def _match_provider_name(query: str, providers) -> str | None:
+    exact = next((item.name for item in providers if item.name == query), None)
+    if exact is not None:
+        return exact
+    lowered = query.casefold()
+    by_ci = next((item.name for item in providers if item.name.casefold() == lowered), None)
+    if by_ci is not None:
+        return by_ci
+    return next((item.name for item in providers if provider_display_name(item).casefold() == lowered), None)
 
 
 def resolve_model_target(
@@ -108,8 +233,9 @@ def resolve_model_target(
     cleaned = argument.strip()
     if not cleaned:
         return None
-    if any(item.name == cleaned for item in providers):
-        return cleaned, None
+    matched_provider = _match_provider_name(cleaned, providers)
+    if matched_provider is not None:
+        return matched_provider, None
     if cleaned.startswith(":") and cleaned[1:].strip():
         if active is not None:
             return active.name, cleaned[1:].strip()
@@ -117,8 +243,9 @@ def resolve_model_target(
     if "/" in cleaned:
         prefix, _, rest = cleaned.partition("/")
         rest = rest.strip()
-        if rest and any(item.name == prefix for item in providers):
-            return prefix, rest
+        matched_prefix = _match_provider_name(prefix.strip(), providers)
+        if rest and matched_prefix is not None:
+            return matched_prefix, rest
     override = _resolve_catalog_override(cleaned, active, home=home)
     if active is not None and override is not None:
         return active.name, override
@@ -126,6 +253,9 @@ def resolve_model_target(
 
 
 async def _model(ctx: CommandContext, argument: str) -> None:
+    reloader = getattr(ctx.ui, "reload_settings_from_disk", None)
+    if callable(reloader):
+        reloader()
     providers = _providers(ctx)
     argument = argument.strip()
     if argument:
@@ -134,9 +264,12 @@ async def _model(ctx: CommandContext, argument: str) -> None:
         if target is not None:
             name, override = target
             if override is None:
-                await ctx.ui.switch_model(name)
+                switched = await ctx.ui.switch_model(name)
             else:
-                await ctx.ui.switch_model(name, override)
+                switched = await ctx.ui.switch_model(name, override)
+            persister = getattr(ctx.ui, "persist_active_model_silently", None)
+            if switched is not False and not argument.startswith(":") and callable(persister):
+                await persister(name, override)
             return
         names = "、".join(item.name for item in providers) or "无"
         await ctx.ui.note(f"未找到提供商 {argument}。可用：{names}")
@@ -144,7 +277,7 @@ async def _model(ctx: CommandContext, argument: str) -> None:
     current = ctx.ui.provider_name
     following = next((item for item in providers if item.name == current and item.follow), None)
     if len(providers) < 2 and following is not None:
-        await ctx.ui.switch_model(current)  # Nothing to pick: read the followed tool's settings again.
+        await ctx.ui.switch_model(current)
         return
     if providers and callable(getattr(ctx.ui, "open_model_picker", None)):
         ctx.ui.open_model_picker()
@@ -210,13 +343,21 @@ async def _connect(ctx: CommandContext, argument: str) -> None:
 
 
 def _provider_names(ctx: CommandContext):
+    reloader = getattr(ctx.ui, "reload_settings_from_disk", None)
+    if callable(reloader):
+        reloader()
     providers = _providers(ctx)
-    choices = [(item.name, "切换到该提供商") for item in providers] if len(providers) > 1 else []
+    choices = (
+        [(item.name, f"切换到 {provider_display_name(item)}（{item.model}）") for item in providers]
+        if len(providers) > 1
+        else []
+    )
     active = _current_provider_config(ctx, providers)
     if active is not None and any(item.name == active.name for item in providers):
         active_model = ctx.ui.model or active.model
+        active_label = provider_display_name(active)
         choices.extend(
-            (f"{active.name}/{mid}", f"{active.name} · {tokens_label(info.context_window)} 窗口")
+            (f"{active.name}/{mid}", f"{active_label} · {tokens_label(info.context_window)} 窗口")
             for mid, info in _sibling_models(active, active_model)
         )
     return choices
@@ -336,8 +477,6 @@ async def _permissions(ctx: CommandContext, argument: str) -> None:
         await ctx.ui.note(PERMISSION_HELP)
 
 
-# Sandbox ----------------------------------------------------------------------------------
-
 SANDBOX_OFF_OPTIONS = ("关闭沙箱", "返回")
 
 
@@ -372,9 +511,6 @@ async def _sandbox(ctx: CommandContext, argument: str) -> None:
         )
         return
     await ctx.ui.note("\n".join(sandbox.report(root)))
-
-
-# Status -----------------------------------------------------------------------------------
 
 
 CATALOG_FIELDS = {"context_window": "窗口", "max_output_tokens": "输出上限", "images": "图片能力"}
@@ -494,14 +630,6 @@ def status_report(ctx: CommandContext) -> str:
         rows.append(("已激活 Skill", "、".join(conversation.active_skills)))
     if registry is not None and getattr(conversation, "agents_enabled", False):
         rows.append(("子 Agent", agents_line(conversation)))
-    active_loops = [t for t in conversation.tasks.running() if getattr(t, "loop", None) is not None]
-    if active_loops:
-        rows.append(("定时巡检", f"{len(active_loops)} 个运行中（/loop、/tasks 查看）"))
-    if getattr(conversation, "coordinator_mode", getattr(conversation, "coordinator", False)):
-        from ..coordinator import DYNAMIC_STATUS, STATUS
-
-        role_status = STATUS if getattr(conversation, "_coordinator_configured", False) else DYNAMIC_STATUS
-        rows.append(("角色", role_status))
     width = max(12, *(cell_len(label) + 2 for label, _ in rows))
     return "状态\n" + "\n".join(f"  {label}{' ' * (width - cell_len(label))}{value}" for label, value in rows)
 

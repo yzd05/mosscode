@@ -12,7 +12,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 MAX_SIDE = 2000
-# Base64 size limit, below Anthropic's 5 MB per image.
 MAX_ENCODED = 4_718_592
 MAX_FILE = 50 * 1024 * 1024
 JPEG_QUALITIES = (80, 70, 60, 50)
@@ -21,10 +20,8 @@ TOKEN_CAP = 1600
 SENDABLE = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 ORIENTATION = 0x0112
-# 128 bits of SHA-256 is unique enough and keeps paths under Windows' 260-character limit.
 NAME_DIGITS = 32
 WINDOWS = sys.platform == "win32"
-# Without long-path support Windows refuses paths of 260 characters or more, terminator included.
 WINDOWS_MAX_PATH = 260
 
 
@@ -92,12 +89,12 @@ class ProcessedImage:
 class ImageRef:
     """An image in a message. Transcripts record the fields; the bytes live in a file or, without one, here."""
 
-    name: str  # <sha256 prefix>.<ext> in the session's images directory.
+    name: str
     media_type: str
     width: int
     height: int
     size: int
-    alt: str  # What stands in for the image as text: "[图片 #1]" or a file path.
+    alt: str
     path: Path | None = field(default=None, compare=False, repr=False)
     data: bytes | None = field(default=None, compare=False, repr=False)
 
@@ -175,7 +172,7 @@ def load_image(source: Path | bytes) -> ProcessedImage:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             image = Image.open(io.BytesIO(data))
-            image.load()  # The first frame of an animation.
+            image.load()
     except (Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise ImageError("image_too_large", "图片像素过多，请先缩小后再读取。") from None
     except Exception:
@@ -219,7 +216,6 @@ def _encode(image, media_type: str, quality: int = 80) -> bytes:
     buffer = io.BytesIO()
     if media_type == "image/jpeg":
         if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
-            # JPEG has no transparency: put it on white, as a viewer would show it.
             rgba = image.convert("RGBA")
             background = Image.new("RGB", rgba.size, (255, 255, 255))
             background.paste(rgba, mask=rgba.getchannel("A"))

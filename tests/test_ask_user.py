@@ -118,7 +118,7 @@ async def test_questions_wait_behind_an_approval_and_take_no_approval_choice(tmp
     first = await asyncio.wait_for(policy.requests.get(), 3)
     question = asyncio.create_task(policy.ask_questions("q", (Question("问？", "标签", (("甲", ""), ("乙", ""))),)))
     await asyncio.sleep(0.05)
-    assert isinstance(first, ApprovalRequest) and policy.requests.empty()  # One panel at a time.
+    assert isinstance(first, ApprovalRequest) and policy.requests.empty()
     with pytest.raises(ValueError):
         policy.answer(first.id, (None,))
     policy.respond(first.id, "once")
@@ -144,7 +144,7 @@ async def test_a_sub_agent_sent_to_the_background_stops_waiting(tmp_path):
 def test_only_the_interactive_main_conversation_offers_it(tmp_path):
     assert create_default_registry(tmp_path, load_permissions=False).get("ask_user") is None
     reg = registry(tmp_path)
-    assert "ask_user" in GLOBAL_BAN  # Sub-agents and team members never get it.
+    assert "ask_user" in GLOBAL_BAN
     view = reg.for_agent(
         agent="subagent", agent_type="general", permissions=reg.permissions, keep=lambda n: n not in GLOBAL_BAN
     )
@@ -165,7 +165,7 @@ async def test_the_model_gets_the_answer_within_the_same_turn(tmp_path):
             asked.append(event.questions[0].header)
             reg.permissions.answer(event.id, (Answer(("深色（推荐）",)),))
     assert asked == ["配色"]
-    result = conv.history[3].tool_results[0]  # After the message and the plan-mode reminder that follows it.
+    result = conv.history[3].tool_results[0]
     assert not result.is_error and "回答：深色（推荐）" in result.output
     assert conv.history[-1].text == "按深色做"
     await conv.close()
@@ -249,17 +249,16 @@ async def test_other_takes_the_typed_answer_and_esc_leaves_the_rest(tmp_path):
         field = app.query_one("#prompt", PromptArea)
         field.value = "草稿"
         row = app.query_one("#input-row")
-        assert not row.display  # The question stands in the prompt's place while it is chosen from.
+        assert not row.display
         await pilot.press("down", "down", "enter")
         await pilot.pause()
-        # "其他" is typed in the prompt, which comes back above the question.
         assert row.display and row.region.bottom <= app.query_one("#question-panel").region.y
         assert app.focused is field and field.value == ""
         assert "Esc 返回选项" in str(app.query_one("#question-help").render())
-        await pilot.press("escape")  # Back to the options, the draft back in the prompt.
+        await pilot.press("escape")
         await pilot.pause()
         assert field.value == "草稿" and app.query_one("#question-panel").display and not row.display
-        await pilot.press("enter")  # "其他" is still highlighted.
+        await pilot.press("enter")
         await pilot.pause()
         field.value = "先解释两种的区别"
         await pilot.press("enter")
@@ -272,7 +271,7 @@ async def test_other_takes_the_typed_answer_and_esc_leaves_the_rest(tmp_path):
         output = tool_result(app).output
         assert "回答：用户自己输入：先解释两种的区别" in output and "回答：未回答" in output
         assert "是用户的原话，照着做" in output
-        assert len(app.conversation.history) == 4  # The typed answer was not sent as a message.
+        assert len(app.conversation.history) == 4
 
 
 async def test_esc_on_the_first_question_declines_and_ctrl_c_cancels_the_turn(tmp_path):

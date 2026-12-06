@@ -21,7 +21,6 @@ from test_conversation import FakeProvider
 from test_sessions import assistant, make, records, user, write_session
 
 REVIEW_TEMPLATE = "请审查当前仓库中尚未提交的改动。\n\n1. 先用 git status 和 git diff HEAD 查看改动范围。"
-# The built-in /review is a skill now; prompt commands are still tested with this one.
 PROMPTS = CommandRegistry(
     [
         *BUILTIN.visible(),
@@ -135,7 +134,7 @@ def test_malformed_commands_are_rejected(command):
         CommandRegistry([command])
 
 
-def test_builtin_registry_has_twenty_four_visible_commands():
+def test_builtin_registry_visible_commands():
     assert [c.name for c in BUILTIN.visible()] == [
         "help",
         "clear",
@@ -158,14 +157,10 @@ def test_builtin_registry_has_twenty_four_visible_commands():
         "skills",
         "hooks",
         "agents",
-        "plugins",
         "tasks",
         "todo",
         "goal",
-        "loop",
         "worktree",
-        "team",
-        "swarm",
         "exit",
     ]
     assert BUILTIN.get("/PERMISSION").name == "permissions" and BUILTIN.get("quit").name == "exit"
@@ -194,9 +189,9 @@ def test_completion(tmp_path):
     store.save("project", "style-guide", "feedback", "代码风格", "正文")
     conv = Conversation(FakeProvider(), registry=tools(tmp_path), memory=store)
     ctx = context(conv, Settings((ProviderConfig("only", "anthropic-messages", "m"),), "only"))
-    assert len(BUILTIN.matches(ctx, "/")) == 30
+    assert len(BUILTIN.matches(ctx, "/")) == len(BUILTIN.visible())
     hidden = CommandRegistry([*BUILTIN.visible(), Command("debug", "x", "/debug", "local", hidden=True, handler=noop)])
-    assert len(hidden.matches(ctx, "/")) == 30 and hidden.get("/debug") is not None
+    assert len(hidden.matches(ctx, "/")) == len(BUILTIN.visible()) and hidden.get("/debug") is not None
     assert [tuple(h) for h in BUILTIN.matches(ctx, "/q")] == [("/exit", "退出 MossCode（别名 /quit）", "/exit")]
     assert [h.value for h in BUILTIN.matches(ctx, "/permissions ")] == [
         "/permissions default",
@@ -259,9 +254,6 @@ async def test_resume_picker_and_argument(tmp_path):
     ui = await run(context(conv), "/resume 20990101-000000-zzzz")
     assert ui.notes[0].startswith("未找到会话 20990101-000000-zzzz。") and ui.calls == []
     await conv.close()
-
-
-# /plan and /do ----------------------------------------------------------------------------------
 
 
 async def test_do_returns_to_the_mode_plan_was_entered_from(tmp_path):
@@ -339,7 +331,8 @@ async def test_session_report_and_help_for_one_command(tmp_path):
     assert "模板首行：请审查当前仓库中尚未提交的改动。" in shown
     assert "别名：/quit" in help_text(BUILTIN, "exit") and help_text(BUILTIN, "nope").startswith("未知命令 /nope")
     listing = help_text(BUILTIN)
-    assert "/permissions [档位]    查看或切换工具权限档位（别名 /permission）" in listing and "\n\n按键\n" in listing
+    assert "/permissions [档位]" in listing and "查看或切换工具权限档位（别名 /permission）" in listing
+    assert "\n\n按键\n" in listing
     await conv.close()
     await off.close()
 
@@ -381,9 +374,6 @@ async def test_review_in_the_tui_is_shown_saved_titled_and_replayed(tmp_path):
     assert "/review 安全" in console.export_text() and "请审查" not in console.export_text()
 
 
-# Commands in the TUI ---------------------------------------------------------------------------
-
-
 async def test_argument_check_running_commands_and_forced_messages(tmp_path):
     from mosscode.tui import MossCodeApp, PromptArea
     from test_tui import send
@@ -402,7 +392,7 @@ async def test_argument_check_running_commands_and_forced_messages(tmp_path):
         await send(app, pilot, "next")
         await asyncio.wait_for(provider.started.wait(), timeout=5)
         field = app.query_one("#prompt", PromptArea)
-        await send(app, pilot, "/compact")  # /status and /tasks run during a task; others wait.
+        await send(app, pilot, "/compact")
         assert field.value == "/compact" and conv.queued == ()
         field.clear()
         await send(app, pilot, "//x 不是命令")
@@ -501,7 +491,6 @@ async def test_rename_fork_and_filtered_resume_commands(tmp_path):
     second = write_session(tmp_path, [user("数据库迁移脚本"), assistant("好")])
     conv = make(tmp_path, FakeProvider())
 
-    # /rename requires an argument and works both before and after messages are sent.
     ui = await run(context(conv), "/rename")
     assert ui.notes == ["/rename 需要参数。用法：/rename <标题>"]
     async for _ in conv.reply("初始问题"):
@@ -511,7 +500,6 @@ async def test_rename_fork_and_filtered_resume_commands(tmp_path):
     assert ui.notes == ["└ 已将当前会话重命名为：主线架构设计"]
     assert "  标题    主线架构设计" in session_report(conv, conv.sessions())
 
-    # /fork copies the current session, notes how to switch back, and resumes the new branch.
     ui = await run(context(conv), "/fork 实验缓存方案")
     assert len(ui.calls) == 1 and ui.calls[0][0] == "resume"
     forked_id = ui.calls[0][1]
@@ -520,7 +508,6 @@ async def test_rename_fork_and_filtered_resume_commands(tmp_path):
     titles = {item.id: item.title for item in conv.sessions()}
     assert titles[original_id] == "主线架构设计" and titles[forked_id] == "实验缓存方案"
 
-    # Unpersisted or empty sessions explain why /rename and /fork cannot run.
     (tmp_path / "empty").mkdir()
     fresh = make(tmp_path / "empty", FakeProvider())
     ui = await run(context(fresh), "/fork")
@@ -539,7 +526,6 @@ async def test_rename_fork_and_filtered_resume_commands(tmp_path):
     assert "persist_sessions: false" in (await run(context(off), "/rename 标题")).notes[0]
     assert "persist_sessions: false" in (await run(context(off), "/fork")).notes[0]
 
-    # /resume filters by case-insensitive substring on title or session ID, keeping exact IDs direct.
     ui = await run(context(conv), "/resume token")
     assert ui.calls == [("choose", "恢复会话 · 匹配“token”", 1, 0)]
     await ui.pick(0)
@@ -572,27 +558,22 @@ async def test_model_command_decouples_provider_and_model(tmp_path):
     two = load_settings(cfg_path, tmp_path)
     conv = Conversation(FakeProvider(), registry=tools(tmp_path))
 
-    # Named provider switch keeps single-argument switch_model(name).
     ui = await run(context(conv, two, FakeUI("ds", "deepseek-flash")), "/model or")
     assert ui.calls == [("switch_model", "or")]
 
-    # Explicit <provider>/<model> (including gateway model names containing '/') passes (provider, model).
     ui = await run(context(conv, two, FakeUI("ds", "deepseek-flash")), "/model ds/deepseek-reasoner")
     assert ui.calls == [("switch_model", "ds", "deepseek-reasoner")]
     ui = await run(context(conv, two, FakeUI("ds", "deepseek-flash")), "/model or/anthropic/claude-sonnet-5.5")
     assert ui.calls == [("switch_model", "or", "anthropic/claude-sonnet-5.5")]
 
-    # :<model> overrides the model on the current provider even for unlisted custom model IDs.
     ui = await run(context(conv, two, FakeUI("ds", "deepseek-flash")), "/model :deepseek-custom-ft")
     assert ui.calls == [("switch_model", "ds", "deepseek-custom-ft")]
 
-    # Bare catalog model compatible with current provider switches model; incompatible vendor is rejected.
     ui = await run(context(conv, two, FakeUI("ds", "deepseek-flash")), "/model deepseek-v4-flash")
     assert ui.calls == [("switch_model", "ds", "deepseek-v4-flash")]
     ui = await run(context(conv, two, FakeUI("ds", "deepseek-flash")), "/model claude-sonnet-5-5")
     assert ui.notes == ["未找到提供商 claude-sonnet-5-5。可用：ds、or"] and ui.calls == []
 
-    # Single preset provider with no argument opens the sibling catalog model picker and completes ds/<model>.
     single_path = tmp_path / "single.yaml"
     single_path.write_text("providers:\n  - {name: ds, preset: deepseek, api_key: k1}\n", encoding="utf-8")
     single = load_settings(single_path, tmp_path)
@@ -613,3 +594,249 @@ def test_builtin_commands_reexports_command_context_and_parsed():
 
     assert FacadeContext is OrigContext
     assert FacadeParsed is OrigParsed
+
+
+def test_openrouter_sibling_models_dedup_and_resolve_model_target(tmp_path):
+    import yaml
+
+    from mosscode.builtin_cmds.runtime import _sibling_models, resolve_model_target
+    from mosscode.config import load_settings
+
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "default_provider": "openai",
+                "providers": [
+                    {"name": "openai", "preset": "openai", "api_key": "oa-placeholder"},
+                    {"name": "openrouter", "preset": "openrouter", "api_key": "or-placeholder"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_settings(cfg, tmp_path)
+    or_sibs = [m for m, _ in _sibling_models(loaded.select("openrouter"), "anthropic/claude-sonnet-5.5")]
+    assert len({m.lower().replace(".", "-") for m in or_sibs}) == len(or_sibs)
+    assert any(m.startswith("openai/") for m in or_sibs)
+
+    oa_cfg = loaded.select("openai")
+    assert resolve_model_target("o3", loaded.providers, oa_cfg) == ("openai", "o3")
+    assert resolve_model_target("claude-sonnet-5-5", loaded.providers, oa_cfg) is None
+
+
+async def test_live_model_cache_filters_non_chat_and_updates_picker_and_status_bar(tmp_path):
+    """Terminal `/model` Ctrl+R refreshes `LiveModelCacheStore`, filters non-chat endpoints, and updates status."""
+    import httpx
+    from textual.widgets import Input, Static
+
+    from mosscode.config import load_settings
+    from mosscode.conversation import Conversation
+    from mosscode.model_discovery import LiveModelCacheStore
+    from mosscode.tui import MossCodeApp
+    from test_conversation import FakeProvider
+
+    home = tmp_path / "home"
+    home.mkdir()
+    cfg_path = home / ".mosscode" / "config.yaml"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(
+        "default_provider: deepseek\n"
+        "providers:\n"
+        "  - name: deepseek\n"
+        "    preset: deepseek\n"
+        "    model: deepseek-v4-flash\n"
+        "    api_key: test-placeholder-key\n",
+        encoding="utf-8",
+    )
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "deepseek-v4-pro"},
+                        {"id": "deepseek-flash"},
+                        {"id": "text-embedding-3-small"},
+                        {"id": "whisper-1"},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_mock_handler)
+    settings = load_settings(cfg_path, home=home)
+    app = MossCodeApp(
+        Conversation(FakeProvider()),
+        "deepseek",
+        settings=settings,
+        model="deepseek-v4-flash",
+        provider_factory=lambda cfg: FakeProvider(),
+    )
+    app._user_home = home
+    app._live_probe_transport = transport
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        initial_models = [c.model for c in app._build_model_choices()]
+        assert "deepseek-chat" in initial_models
+
+        app.open_model_picker()
+        await pilot.pause()
+        app.query_one("#model-filter", Input).value = "deepseek"
+        await app._refresh_picker_live_models_async(force=True)
+        await pilot.pause()
+
+        cached = LiveModelCacheStore(home).get_models("deepseek", "openai-chat-completions", "https://api.deepseek.com")
+        assert cached == ("deepseek-v4-pro", "deepseek-flash")
+        updated_models = [c.model for c in app._model_picker_choices]
+        assert updated_models == ["deepseek-v4-flash", "deepseek-v4-pro", "deepseek-flash"]
+        assert "deepseek-chat" not in updated_models and "deepseek-reasoner" not in updated_models
+        app._close_model_panel()
+
+        await app.query_one("#banner").remove()
+        await app.switch_model("deepseek", "deepseek-v4-pro")
+        await pilot.pause()
+        status_text = str(app.query_one("#status", Static).render())
+        assert "DeepSeek · deepseek-v4-pro" in status_text
+
+
+async def test_external_config_mtime_sync_unconfigured_reset_and_gemini_live_model_ranking(tmp_path):
+    """External config.yaml edits sync into idle terminals, and Gemini 4 ranks above dated/gemma entries."""
+    from mosscode.config import load_settings
+    from mosscode.conversation import Conversation
+    from mosscode.model_discovery import (
+        LiveModelCacheStore,
+        remove_provider_entry,
+        set_default_model,
+        update_provider_model,
+    )
+    from mosscode.tui import MossCodeApp
+    from test_conversation import FakeProvider
+
+    home = tmp_path / "home"
+    home.mkdir()
+    store = LiveModelCacheStore(home)
+    saved_gemini = store.save_models(
+        "gemini",
+        "openai-chat-completions",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        [
+            "antigravity-preview-09-2026",
+            "deep-research-preview-04-2026",
+            "gemma-4-31b-it",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-argon",
+        ],
+    )
+    assert "deep-research-preview-04-2026" not in saved_gemini
+    assert saved_gemini[:3] == ("gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen")
+
+    cfg_path = home / ".mosscode" / "config.yaml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        "default_provider: deepseek\n"
+        "providers:\n"
+        "  - name: deepseek\n"
+        "    preset: deepseek\n"
+        "    model: deepseek-flash\n"
+        "    api_key: test-placeholder-key\n"
+        "  - name: gemini\n"
+        "    preset: gemini\n"
+        "    model: gemini-4-hydrogen\n"
+        "    api_key: test-placeholder-key\n",
+        encoding="utf-8",
+    )
+
+    settings = load_settings(cfg_path, home=home)
+    app = MossCodeApp(
+        Conversation(FakeProvider()),
+        "deepseek",
+        settings=settings,
+        model="deepseek-flash",
+        provider_factory=lambda cfg: FakeProvider(),
+    )
+    app._user_home = home
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        ok_upd, _ = await asyncio.to_thread(update_provider_model, cfg_path, "gemini", "gemini-4-neon", home=home)
+        assert ok_upd
+        app._poll_external_config_change()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert (app.provider_name, app.model) == ("deepseek", "deepseek-flash")
+
+        ok_def, _ = await asyncio.to_thread(set_default_model, cfg_path, "gemini", "gemini-4-neon", home=home)
+        assert ok_def
+        app._poll_external_config_change()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert (app.provider_name, app.model) == ("gemini", "gemini-4-neon")
+        rendered_screen = "\n".join(s.text for s in app.screen._compositor.render_strips())
+        assert "Gemini · gemini-4-neon" in rendered_screen
+
+        await asyncio.to_thread(remove_provider_entry, cfg_path, "deepseek", home=home)
+        await asyncio.to_thread(remove_provider_entry, cfg_path, "gemini", home=home)
+        app._poll_external_config_change()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.provider_name == "未配置" and app.settings.providers == ()
+
+
+async def test_model_switch_clears_stale_cache_rate_and_shows_warmup(tmp_path):
+    """Switching models clears stale cache rate from old model and shows 缓存预热 on new model's cold 0% turn 1."""
+    from textual.widgets import Static
+
+    from mosscode.config import ProviderConfig, Settings
+    from mosscode.conversation import Conversation
+    from mosscode.messages import Usage
+    from mosscode.tools import create_default_registry
+    from mosscode.tui import MossCodeApp
+    from mosscode.tui_views import PromptArea
+    from test_agent import SequenceProvider, response
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    p_old = SequenceProvider(response("ok1", usage=Usage(10_000, 10, 9_000, 0)))
+    p_new = SequenceProvider(
+        response("ok2", usage=Usage(10_000, 10, 0, 0)),
+        response("ok3", usage=Usage(10_500, 10, 9_975, 0)),
+    )
+    settings = Settings(
+        providers=(
+            ProviderConfig("old", "openai-chat-completions", "m-old", api_key="k1"),
+            ProviderConfig("new", "openai-chat-completions", "m-new", api_key="k2"),
+        ),
+        default_provider="old",
+    )
+    app_conv = Conversation(p_old, registry=create_default_registry(workspace, load_permissions=False))
+    app = MossCodeApp(
+        app_conv,
+        "old",
+        settings=settings,
+        model="m-old",
+        provider_factory=lambda c: p_new if c.name == "new" else p_old,
+    )
+    async with app.run_test(size=(120, 32)) as pilot:
+        field = app.query_one("#prompt", PromptArea)
+        await app.on_prompt_area_submitted(PromptArea.Submitted(field, "hi"))
+        await asyncio.wait_for(app._reply_task, 5)
+        await pilot.pause()
+        assert "缓存命中 90%" in str(app.query_one("#status", Static).render())
+
+        await app.switch_model("new")
+        await pilot.pause()
+        assert "缓存命中 90%" not in str(app.query_one("#status", Static).render())
+
+        await app.on_prompt_area_submitted(PromptArea.Submitted(field, "first on new"))
+        await asyncio.wait_for(app._reply_task, 5)
+        await pilot.pause()
+        assert "缓存预热" in str(app.query_one("#status", Static).render())
+
+        await app.on_prompt_area_submitted(PromptArea.Submitted(field, "second on new"))
+        await asyncio.wait_for(app._reply_task, 5)
+        await pilot.pause()
+        assert "缓存命中 95%" in str(app.query_one("#status", Static).render())

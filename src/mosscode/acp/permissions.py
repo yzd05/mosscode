@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 CHOICE_KINDS: dict[str, PermissionOptionKind] = {
     "once": "allow_once",
     "execute": "allow_once",
-    "merge": "allow_once",
     "accept_edits": "allow_always",
     "session": "allow_always",
     "prefix": "allow_always",
@@ -40,8 +39,6 @@ def _choice_label(choice: str, request: ApprovalRequest) -> str:
         return "允许本次"
     if choice == "execute":
         return "批准计划并开始执行"
-    if choice == "merge":
-        return "批准合并成员分支"
     if choice == "accept_edits":
         return "批准计划并自动接受后续编辑 (acceptEdits)" if is_plan else "自动接受后续编辑 (acceptEdits)"
     if choice == "session":
@@ -184,7 +181,6 @@ async def handle_question_request(
                     continue
                 except (ValueError, IndexError):
                     pass
-            # User chose "other" or cancelled: leave this and remaining questions unanswered.
             answers.extend([None] * (len(request.questions) - len(answers)))
             break
     except RequestError:

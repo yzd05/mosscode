@@ -104,7 +104,7 @@ def test_cycles_are_reported_and_shared_files_load_once(tmp_path):
     assert "（循环引用，未展开：a.md）" in root_file.text and "（循环引用，未展开：AGENTS.md）" in root_file.text
     assert "（已在其他位置加载：shared.md）" in root_file.text
     assert "（已在其他位置加载：.mosscode/AGENTS.md）" in root_file.text
-    assert "（已在其他位置加载：b.md）" in root_file.text  # AGENTS.md's own @b.md after a.md pulled it in
+    assert "（已在其他位置加载：b.md）" in root_file.text
     assert sorted(problems) == [
         "项目指令引用未展开：b.md 中的 @AGENTS.md（循环引用）",
         "项目指令引用未展开：b.md 中的 @a.md（循环引用）",
@@ -185,8 +185,7 @@ async def test_notices_list_references_and_instructions_stay_frozen(tmp_path):
     provider = SequenceProvider(response("好"), response("好"), response("好"))
     conv = Conversation(provider, context_root=project, instructions_home=home)
     notices = await conv.start()
-    # Only the problem is announced; the loaded files are listed by /memory.
-    assert conv.instruction_files[-1:] == ("AGENTS.md（引用 docs/style.md）",)  # Ancestors may add their own.
+    assert conv.instruction_files[-1:] == ("AGENTS.md（引用 docs/style.md）",)
     assert notices == ("项目指令引用未展开：AGENTS.md 中的 @../outside.md（超出允许的目录）",)
     await conv.ask("一")
     style.write_text("新规范", encoding="utf-8")
@@ -200,7 +199,7 @@ async def test_notices_list_references_and_instructions_stay_frozen(tmp_path):
 
 async def test_startup_announces_only_problems(tmp_path):
     home, project = tree(tmp_path)
-    write(project / "AGENTS.md", "中" * 20000)  # Over 32 KiB of UTF-8.
+    write(project / "AGENTS.md", "中" * 20000)
     conv = Conversation(SequenceProvider(), context_root=project, instructions_home=home)
     notices = await conv.start()
     assert notices == ("项目指令过长，已截断：AGENTS.md；可用 /memory 查看已加载的文件。",)

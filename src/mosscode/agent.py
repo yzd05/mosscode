@@ -186,20 +186,16 @@ class ResponseCollector:
 
 
 DEFAULT_MAX_ITERATIONS = 200
-# Rounds in a row with the same tool calls and the same results: the model learns nothing new from another one,
-# so at REPEAT_NUDGE it is told so once, and at REPEAT_STOP the turn ends instead of running to max_iterations.
 REPEAT_NUDGE = 3
 REPEAT_STOP = 5
 FINISH_FAILURE_LIMIT = 3
 
 
-# A reply with neither text nor tool calls is dropped and the request sent again, at most this often.
 REPLY_RETRIES = 2
 REFUSALS = frozenset({"refusal", "content_filter"})
 RETRY_REASONS = {"empty": "模型返回了空回复", "thinking_cut": "回复在思考阶段就达到了输出上限"}
 
 
-# A reply cut off at the output limit after some text is continued automatically, at most this often per turn.
 CONTINUATIONS = 3
 CONTINUE_PROMPT = (
     "上一条回复达到输出上限，在中途被截断。请从中断处直接接着写：不要重复已经写出的内容，不要道歉或复述，"
@@ -214,7 +210,6 @@ def needs_finish_check(
     *,
     read_only_command: Callable[[str], bool] | None = None,
 ) -> bool:
-    # Network reads and saved notes do not change the working files.
     if registry.is_read_only(call.name) or call.name in {"web_fetch", "web_search", "memory"}:
         return False
     if result.is_error and "exit_code" not in result.details:
@@ -332,6 +327,13 @@ def add_usage(total: UsageTotals, usage: Usage, price: "ModelInfo | None" = None
         side_requests=total.side_requests + side,
         side_input_tokens=total.side_input_tokens + side * (usage.input_tokens or 0),
         side_cached_input_tokens=total.side_cached_input_tokens + side * (usage.cached_input_tokens or 0),
+        last_input_tokens=total.last_input_tokens if side else usage.input_tokens,
+        last_cached_input_tokens=total.last_cached_input_tokens if side else usage.cached_input_tokens,
+        active_model_requests=(
+            total.active_model_requests
+            if side
+            else ((0 if total.active_model_requests is None else total.active_model_requests) + 1)
+        ),
     )
 
 
@@ -349,7 +351,7 @@ def _redacted(message: Message) -> Message:
     return replace(message, content=content, tool_results=results)
 
 
-BREAKER = 3  # Consecutive automatic compaction failures before automatic compaction pauses.
+BREAKER = 3
 _REAL_DATE = date
 
 
@@ -370,15 +372,11 @@ class AgentLoop:
         self.provider, self.registry = provider, registry
         self.system = self.policies.stable_prompt(system)
         self.max_iterations, self.unknown_limit = max_iterations, unknown_limit
-        # Assembled by the application layer (project files, git); the loop never reads them itself.
         self.instructions = ""
         self.git: dict | None = None
-        self.skill_catalog = ""  # The model-visible list of skills, after the instructions.
-        self.agent_catalog = ""  # The sub-agent types, after the skills.
-        self.team_guide = ""  # The lead's team section; never copied to forks or members.
-        self.active_skills: ActiveSkillStore = (
-            self.policies.active_skills_factory()
-        )  # Pinned SOPs, sent in cached prefix.
+        self.skill_catalog = ""
+        self.agent_catalog = ""
+        self.active_skills: ActiveSkillStore = self.policies.active_skills_factory()
         self.session_date: str = self._today()
         self._env_mode: str | None = self.registry.permissions.mode if self.registry is not None else None
         self._announced = self._initial_announced()
@@ -386,13 +384,10 @@ class AgentLoop:
         self.busy = False
         self.total_usage = UsageTotals()
         self.run_budget = RunBudget()
-        # Steering: text queued while running, merged before the next model request.
         self.pending: list[str] = []
-        self.pending_images: dict[str, ImageRef] = {}  # By placeholder, for the queued texts.
-        # Background task notifications, merged the same way as their own message.
+        self.pending_images: dict[str, ImageRef] = {}
         self.notifications: list[str] = []
-        self.on_usage = None  # A sub-agent reports each request's usage to its task and the session.
-        # Context management: thresholds of the current provider, set by the application.
+        self.on_usage = None
         self.budget = ContextBudget.for_provider(None, 0)
         self.session = None
         self.auto_compact = True
@@ -404,28 +399,22 @@ class AgentLoop:
         self._last_env_tokens = 0
         self.compact_failures = 0
         self.compactions = 0
-        # Requests replace the oldest part of the history with these summaries; the history keeps every message.
         self.collapses: list[Collapse] = []
         self.context_collapse = True
-        self.collapse_failures = 0  # Consecutive; at BREAKER this conversation stops collapsing until /clear.
+        self.collapse_failures = 0
         self._reannounce = False
-        # Set by the application (the session transcript): receives each record as history changes.
         self.on_commit = None
-        # Set by the memory extractor: messages a compaction is about to replace with a summary.
         self.on_compact = None
-        self._gap: Supplement | None = None  # One-time reminder after resuming an old session or a /rewind.
-        self._repeat: Supplement | None = None  # One-time reminder that the last rounds repeated themselves.
-        # The text of each standing reminder (checklist, goal, hook output) as the history last carries it.
+        self._gap: Supplement | None = None
+        self._repeat: Supplement | None = None
         self._sent: dict[str, str | None] = {}
-        # The main conversation's file checkpoints: each typed message starts a new turn of snapshots.
         self.checkpoints = None
-        # The main conversation's HookEngine (a fork sub-agent has none).
         self.hooks: AgentHookSink | None = None
         self._finish_pending = False
-        self.finish_deferred = None  # The main conversation's background tasks, if any.
-        self.hook_context: Supplement | None = None  # session_start output, cached prefix.
-        self.turn_notes: tuple[tuple[str, str], ...] = ()  # turn_start output, every request this turn.
-        self.goal_note: Supplement | None = None  # The /goal condition, set by the conversation.
+        self.finish_deferred = None
+        self.hook_context: Supplement | None = None
+        self.turn_notes: tuple[tuple[str, str], ...] = ()
+        self.goal_note: Supplement | None = None
         if registry is not None:
             registry.todos.on_change = lambda items, mark: self._emit(self.policies.records.todo, items, mark)
 
@@ -482,7 +471,6 @@ class AgentLoop:
         if self.busy:
             raise ProviderError("当前任务正在运行，不能回退。")
         self.history = self.history[:keep]
-        # A collapse reaching past the rewind point summarizes messages that are gone.
         self.collapses = [collapse for collapse in self.collapses if collapse.end <= keep]
         self.meter.invalidate()
         self._reset_anchor_meta()
@@ -512,7 +500,6 @@ class AgentLoop:
 
     @property
     def mode(self):
-        # Plan is one of the permission modes; the policy holds the only copy.
         return "plan" if self.registry is not None and self.registry.permissions.mode == "plan" else "normal"
 
     def set_mode(self, mode: str):
@@ -531,7 +518,6 @@ class AgentLoop:
         elif policy.mode == "plan":
             policy.set_mode(policy.resume_mode)
         if policy.mode != before:
-            # Entering or leaving plan mode swaps the exposed tool set, so the usage anchor is stale.
             self.meter.invalidate()
             self._reset_anchor_meta()
             self._env_permission_mode()
@@ -544,7 +530,6 @@ class AgentLoop:
         self.total_usage = UsageTotals()
         self.session_date = self._today()
         self._env_mode = self.registry.permissions.mode if self.registry is not None else None
-        # A fresh context has not seen the mode rules yet.
         self._announced = self._initial_announced()
         self.meter.invalidate()
         self._reset_anchor_meta()
@@ -554,7 +539,7 @@ class AgentLoop:
         self._gap, self._repeat, self._sent = None, None, {}
         self._finish_pending = False
         self.active_skills.clear()
-        self.hook_context, self.turn_notes = None, ()  # The next session_start regenerates it.
+        self.hook_context, self.turn_notes = None, ()
         if self.registry is not None:
             self.registry.todos.clear()
 
@@ -564,21 +549,18 @@ class AgentLoop:
         self.provider = provider
         if budget is not None:
             self.budget = budget
-        # Another model reports usage differently; start from a full estimate and a fresh breaker.
         self.meter.invalidate()
         self._reset_anchor_meta()
         self._last_env_tokens = 0
         self.compact_failures = 0
-        # Signed/opaque blocks are valid only for the model that produced them.
+        self.total_usage = replace(self.total_usage, active_model_requests=0)
         self.history = [replace(m, protocol=None, native=()) for m in self.history]
 
     def _definitions(self):
         return self.registry.definitions(plan=self.mode == "plan") if self.registry else ()
 
     def _prompt(self, definitions):
-        instructions = "\n\n".join(
-            part for part in (self.instructions, self.skill_catalog, self.agent_catalog, self.team_guide) if part
-        )
+        instructions = "\n\n".join(part for part in (self.instructions, self.skill_catalog, self.agent_catalog) if part)
         return self.policies.build_system_prompt(definitions, override=self.system, instructions=instructions)
 
     def _active(self) -> Supplement | None:
@@ -614,7 +596,6 @@ class AgentLoop:
 
     def _model(self, messages, env, recovery: Supplement | None = None):
         definitions = self._definitions()
-        # Only the note about a dropped reply goes with the request alone: it is about that one attempt.
         extra = (recovery,) if recovery is not None else ()
         prefix = tuple(item for item in (env, self._active(), self.hook_context) if item)
         prompt = PromptRequest(self._prompt(definitions), prefix + extra)
@@ -670,7 +651,6 @@ class AgentLoop:
             (self._anchored_tools is not None and tool_names != self._anchored_tools)
             or (self._anchored_fixed is not None and self._fixed_text() != self._anchored_fixed)
         ):
-            # System prompt or tool definitions changed since the anchored request (e.g. plan exit or MCP discovery).
             self.meter.invalidate()
             self._reset_anchor_meta()
         supplements_text = self._supplements_text()
@@ -709,7 +689,7 @@ class AgentLoop:
             return None
         done = clear_results(self.history, cut, self.session, start)
         if not done.results or estimate - done.tokens > target:
-            return None  # Too few could be kept on disk; the history stays as it was.
+            return None
         self.history = done.history
         self._emit(self.policies.records.clear, done.results)
         if self.registry is not None:
@@ -751,7 +731,6 @@ class AgentLoop:
         self._emit(self.policies.records.collapse, done)
         if self.registry is not None:
             self.registry.forget_reads(released_reads(self.history, start, end))
-        # The mode rules and reminders may be in the collapsed part; the next request repeats them.
         self._announced, self._reannounce, self._sent = self._reannounce_base(), True, {}
         self.meter.invalidate()
         self._reset_anchor_meta()
@@ -775,11 +754,9 @@ class AgentLoop:
         projected = self.projected()
         cut = cut_point(projected, self.budget.auto_threshold, manual=manual)
         if not cut:
-            # Nothing older than the kept tail: automatic attempts skip silently and never trip the breaker.
             if manual:
                 yield CompactFailed(NOTHING, self.compact_failures, self.auto_paused, "nothing", True)
             return
-        # The same message in the history: a cut never falls among the collapse summaries.
         history_cut = cut - len(self.collapses) + self._collapsed
         if estimate is not None:
             cleared = self._clear(history_cut, estimate)
@@ -794,7 +771,6 @@ class AgentLoop:
                 yield collapsed
                 return
         if self.on_compact is not None:
-            # Messages about to be summarized away; the memory extractor still gets to read them.
             self.on_compact(self.history[:history_cut])
         try:
             done = await compact_history(
@@ -808,7 +784,7 @@ class AgentLoop:
                 limits=self.run_budget,
             )
         except CompactionError as exc:
-            if failure is not None:  # Resuming: its own message, and the breaker is untouched.
+            if failure is not None:
                 yield CompactFailed(failure.format(exc), self.compact_failures, self.auto_paused, "restore")
                 return
             if not manual and exc.code != "nothing":
@@ -825,7 +801,6 @@ class AgentLoop:
         if self.registry is not None:
             self.registry.forget_reads()
             self.registry.todos.rebase()
-        # The mode rules and reminders may have been summarized away; the next request repeats them.
         self._announced, self._reannounce, self._sent = self._reannounce_base(), True, {}
         self.meter.invalidate()
         self._reset_anchor_meta()
@@ -922,7 +897,6 @@ class AgentLoop:
                 self._announced = self._initial_announced()
                 self._reannounce = False
             for iteration in range(1, self.max_iterations + 1):
-                # Rebuilt each round: approving a plan changes the mode mid-task; non-plan flips keep the prefix stable.
                 env = self._environment()
                 yield IterationProgress(iteration, self.max_iterations, self.mode)
                 if committed and (self.pending or self.notifications):
@@ -949,7 +923,7 @@ class AgentLoop:
                         self._append(reminder)
                     self._sent, reminder = standing, None
                 elif reminder is not None:
-                    fresh.append(reminder)  # Kept with the typed message, once a reply makes it part of the history.
+                    fresh.append(reminder)
                 rescued, dropped, recovery = False, 0, None
                 while True:
                     request = deepcopy(self.projected()) + fresh
@@ -960,7 +934,6 @@ class AgentLoop:
                             async for event in events:
                                 yield event
                     except ProviderError as exc:
-                        # Over the window despite the estimate. Compact once, retry once, never loop.
                         if exc.code != "context_overflow" or rescued or not self._may_compact():
                             raise
                         rescued, compacted = True, False
@@ -974,7 +947,7 @@ class AgentLoop:
                     final = collector.response
                     kind = None if final is None or final.message.role != "assistant" else unusable(final)
                     if kind is not None:
-                        self._usage(final.usage)  # Dropped, but its tokens were spent.
+                        self._usage(final.usage)
                         if kind == "refusal" or dropped >= REPLY_RETRIES:
                             raise ProviderError(unusable_notice(kind, final, dropped + 1), code="empty_reply")
                         dropped += 1
@@ -1079,7 +1052,6 @@ class AgentLoop:
                     return
                 if truncated:
                     last_round, repeats = "", 0
-                    # Arguments may be cut mid-JSON: never execute them, let the model retry smaller.
                     results = tuple(
                         ToolResult(
                             c.id,
@@ -1098,12 +1070,9 @@ class AgentLoop:
                     for call, result in zip(calls, results):
                         yield ToolProgress(call, "finished", result)
                     continue
-                # Enter paired-results cleanup before yielding a committed call.
                 position = len(self.history)
                 try:
-                    # Read per batch: /model may have switched to a model with or without image input.
                     self.registry.images = getattr(getattr(self.provider, "config", None), "accepts_images", True)
-                    # Checklist changes in this batch are undone by a /rewind that drops this response.
                     self.registry.todos.mark = len(self.history)
                     async with aclosing(
                         execute_batch(final.message, self.registry, self.history, steer=lambda: bool(self.pending))
@@ -1114,7 +1083,6 @@ class AgentLoop:
                         async for event in batch:
                             yield event
                 finally:
-                    # The batch's final results, once, also when cancelled: never its intermediate states.
                     if len(self.history) > position:
                         for call, result in zip(calls, self.history[position].tool_results):
                             self._finish_pending |= self.policies.needs_finish_check(call, result, self.registry)
@@ -1128,7 +1096,6 @@ class AgentLoop:
                         outcomes(),
                     )
                     return
-                # New input may arrive during the batch; let the model see it before deciding it is stuck.
                 if self.pending or self.notifications:
                     last_round, repeats, self._repeat = "", 0, None
                     continue

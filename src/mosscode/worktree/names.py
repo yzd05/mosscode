@@ -9,7 +9,6 @@ NAME_LIMIT = 64
 SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
 EPHEMERAL = re.compile(r"agent-[0-9a-f]{8}")
 BRANCH_PREFIX = "mosscode/"
-# Names Windows reserves for devices, with or without an extension.
 RESERVED = frozenset(
     {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 )
@@ -26,7 +25,7 @@ def validate_name(name: str) -> str | None:
             return "名称中不能有空段（// 或开头、结尾的 /）"
         if segment in {".", ".."}:
             return "名称中不能有 . 或 .. 段"
-        if ".." in segment:  # git refuses it in a branch name.
+        if ".." in segment:
             return "名称中不能有连续的 .."
         if not SEGMENT.fullmatch(segment):
             return f"段 {segment!r} 只能含字母、数字、.、_ 和 -"

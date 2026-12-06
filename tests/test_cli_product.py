@@ -75,7 +75,7 @@ def test_arguments_positional_prompt_and_print_mode():
     assert args.initial == "解释入口" and args.prompt is None
     args = launcher.parse_arguments(["-p", "任务"])
     assert args.prompt == "任务" and args.initial is None
-    args = launcher.parse_arguments(["任务", "-p"])  # An empty -p takes the positional task.
+    args = launcher.parse_arguments(["任务", "-p"])
     assert args.prompt == "任务" and args.initial is None
     assert launcher.parse_arguments(["--", "doctor"]).initial == "doctor"
 
@@ -160,9 +160,6 @@ async def test_initial_prompt_is_sent_once_started():
         assert app._initial_prompt is None
 
 
-# SU, CF --------------------------------------------------------------------
-
-
 class NoVault:
     """No system credential manager: the wizard offers the environment variable and the typed key."""
 
@@ -190,12 +187,8 @@ def wizard(answers, *, secret=None, environ=None, vault=None):
 
 
 def test_setup_writes_an_environment_variable_config(tmp_path):
-    from mosscode.presets import PRESETS
-
-    custom = str(len(PRESETS) + 1)
-    # Invalid answers are asked again: protocol 9, an ftp address, a window of "abc".
     w, out = wizard(
-        [custom, "9", "1", "ftp://x", "", "claude-model", "abc", "200k", "", "", ""],
+        ["2", "2", "9", "1", "ftp://x", "", "claude-model", "abc", "200k", "", "", ""],
         environ={"ANTHROPIC_API_KEY": "set"},
     )
     assert setup(tmp_path, w) == "ready"
@@ -209,43 +202,35 @@ def test_setup_writes_an_environment_variable_config(tmp_path):
 
 
 def test_setup_names_a_compatible_service_after_its_host(tmp_path):
-    from mosscode.presets import PRESETS
-
-    custom = str(len(PRESETS) + 1)
-    w, out = wizard([custom, "3", "https://api.deepseek.com", "deepseek-chat", "", "", "", ""])
-    assert setup(tmp_path, w) == "written"  # The variable is not set yet: say how, do not start.
+    w, out = wizard(["2", "2", "3", "https://api.deepseek.com", "deepseek-chat", "", "", "", ""])
+    assert setup(tmp_path, w) == "written"
     provider = load_settings(user_config(tmp_path)).providers[0]
     assert (provider.name, provider.api_key_env) == ("deepseek", "DEEPSEEK_API_KEY")
     expected_env_hint = "SetEnvironmentVariable" if os.name == "nt" else "export DEEPSEEK_API_KEY="
     assert any(expected_env_hint in str(line) for line in out)
     asked = out.index("2/5 服务地址 base_url（回车使用官方地址 https://api.openai.com/v1）：")
-    assert any("api.deepseek.com" in str(line) for line in out[:asked])  # The hint comes before the question.
+    assert any("your-gateway.example" in str(line) or "兼容服务与中转站" in str(line) for line in out[:asked])
     assert (
-        run_setup(tmp_path / "other", wizard([custom, "3", "https://api.deepseek.com", "m", "", "", "", ""])[0]) is None
+        run_setup(tmp_path / "other", wizard(["2", "2", "3", "https://api.deepseek.com", "m", "", "", "", ""])[0])
+        is None
     )
 
 
 def test_setup_with_a_typed_key_never_shows_it(tmp_path):
-    from mosscode.presets import PRESETS
-
-    custom = str(len(PRESETS) + 1)
     secret = "sk-test-do-not-show-123"
-    w, out = wizard([custom, "2", "", "gpt-model", "", "2", ""], secret=lambda question: secret)
+    w, out = wizard(["2", "2", "2", "", "gpt-model", "", "2", ""], secret=lambda question: secret)
     assert run_setup(tmp_path, w) == user_config(tmp_path)
     shown = "\n".join(map(str, out))
     assert secret not in shown and "明文" in shown and "已设置" in shown
-    assert "服务地址 官方地址 https://api.openai.com/v1" in shown  # Where an empty answer goes is said.
+    assert "服务地址 官方地址 https://api.openai.com/v1" in shown
     assert load_settings(user_config(tmp_path)).providers[0].credential() == secret
 
 
 def test_setup_never_overwrites_and_writes_nothing_when_left(tmp_path):
-    from mosscode.presets import PRESETS
-
-    custom = str(len(PRESETS) + 1)
     path = user_config(tmp_path)
-    w, _ = wizard([custom, "1", "", KeyboardInterrupt()])
+    w, _ = wizard(["2", "2", "1", "", KeyboardInterrupt()])
     assert setup(tmp_path, w) == "cancelled" and not path.exists()
-    w, _ = wizard([custom, "1", "", "m", "", "", "", "n"])
+    w, _ = wizard(["2", "2", "1", "", "m", "", "", "", "n"])
     assert setup(tmp_path, w) == "cancelled" and not path.exists()
     path.parent.mkdir(parents=True)
     path.write_text("mine", encoding="utf-8")
@@ -287,9 +272,6 @@ def test_first_run_starts_setup_only_in_a_terminal(monkeypatch):
     with pytest.raises(SystemExit):
         cli.main()
     assert started == [1]
-
-
-# DR ------------------------------------------------------------------------
 
 
 def test_doctor_reports_credentials_without_values(tmp_path, monkeypatch):
@@ -366,11 +348,8 @@ def test_doctor_shows_the_catalog_entry_or_how_to_name_one(tmp_path):
 
 
 def test_setup_offers_the_catalog_window_without_writing_it(tmp_path):
-    from mosscode.presets import PRESETS
-
-    custom = str(len(PRESETS) + 1)
     use_catalog("deepseek/deepseek-v4-flash")
-    w, out = wizard([custom, "3", "https://api.deepseek.com", "deepseek-v4-flash", "", "", "", ""])
+    w, out = wizard(["2", "2", "3", "https://api.deepseek.com", "deepseek-v4-flash", "", "", "", ""])
     setup(tmp_path, w)
     assert "4/5 上下文窗口 Token 数，如 200k（回车采用模型目录中的 1M）：" in out
     assert "  上下文窗口 未填写，按模型目录 1M" in out
@@ -379,11 +358,8 @@ def test_setup_offers_the_catalog_window_without_writing_it(tmp_path):
 
 
 def test_setup_says_when_the_model_is_not_in_the_catalog(tmp_path):
-    from mosscode.presets import PRESETS
-
-    custom = str(len(PRESETS) + 1)
     use_catalog("deepseek/deepseek-v4-flash")
-    w, out = wizard([custom, "3", "https://api.deepseek.com", "flash", "", "", "", ""])
+    w, out = wizard(["2", "2", "3", "https://api.deepseek.com", "flash", "", "", "", ""])
     setup(tmp_path, w)
     assert any("模型目录中没有 flash" in str(line) and "catalog_model" in str(line) for line in out)
     assert "4/5 上下文窗口 Token 数，如 200k（回车按 128K 估算）：" in out
@@ -463,25 +439,22 @@ def test_doctor_tools_install_method_and_home(tmp_path):
     assert [item.level for item in items] == [doctor.WARN, doctor.WARN]
     assert doctor.install_method(str(Path("C:/Users/u/AppData/Roaming/uv/tools/mosscode"))).startswith("uv tool")
     assert [item.level for item in doctor.check_home(tmp_path)] == [doctor.OK]
-    assert not list((tmp_path / ".mosscode").iterdir())  # The probe file is gone.
+    assert not list((tmp_path / ".mosscode").iterdir())
 
 
 def test_setup_add_appends_provider_preserves_settings_and_disambiguates_names(tmp_path):
     path = user_config(tmp_path)
-    # Without an existing file, --add creates config.yaml normally.
-    w, _ = wizard(["1", "", "", "", ""], environ={"DEEPSEEK_API_KEY": "set"})
+    w, _ = wizard(["1", "4", "", "", "", ""], environ={"DEEPSEEK_API_KEY": "set"})
     assert setup(tmp_path, w, add=True) == "ready"
     initial = yaml.safe_load(path.read_text(encoding="utf-8"))
     initial["auto_memory"] = False
     path.write_text(yaml.safe_dump(initial, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
-    # Default setup still refuses to touch an existing file and mentions --add.
     w_exists, out_exists = wizard([])
     assert setup(tmp_path, w_exists) == "exists"
     assert "moss setup --add" in out_exists[0]
 
-    # Adding another DeepSeek preset disambiguates name to deepseek-2 and preserves default_provider & auto_memory.
-    w_add, out_add = wizard(["1", "deepseek-reasoner", "", "", ""], environ={"DEEPSEEK_API_KEY": "set"})
+    w_add, out_add = wizard(["1", "4", "deepseek-reasoner", "", "", ""], environ={"DEEPSEEK_API_KEY": "set"})
     assert setup(tmp_path, w_add, add=True) == "ready"
     settings = load_settings(path, tmp_path)
     assert settings.default_provider == "deepseek" and not settings.auto_memory
@@ -489,13 +462,11 @@ def test_setup_add_appends_provider_preserves_settings_and_disambiguates_names(t
     assert settings.providers[1].model == "deepseek-reasoner"
     assert any("deepseek-2" in str(line) for line in out_add)
 
-    # Cancelling --add leaves the existing file byte-for-byte unchanged.
     before = path.read_bytes()
-    w_cancel, _ = wizard(["1", "", "", "", "n"], environ={"DEEPSEEK_API_KEY": "set"})
+    w_cancel, _ = wizard(["1", "4", "", "", "", "n"], environ={"DEEPSEEK_API_KEY": "set"})
     assert setup(tmp_path, w_cancel, add=True) == "cancelled"
     assert path.read_bytes() == before
 
-    # Invalid existing YAML fails cleanly without overwriting it.
     bad_home = tmp_path / "broken"
     bad_path = user_config(bad_home)
     bad_path.parent.mkdir(parents=True)
@@ -504,8 +475,6 @@ def test_setup_add_appends_provider_preserves_settings_and_disambiguates_names(t
     assert setup(bad_home, w_bad, add=True) == "failed"
     assert bad_path.read_text(encoding="utf-8") == "not: [valid"
 
-    # Comments in block-style config.yaml are preserved, custom keyring names are disambiguated,
-    # and keyring is not touched if validation fails before writing.
     commented_home = tmp_path / "commented"
     commented_path = user_config(commented_home)
     commented_path.parent.mkdir(parents=True)
@@ -528,7 +497,7 @@ def test_setup_add_appends_provider_preserves_settings_and_disambiguates_names(t
             stored[name] = key
 
     w_comment, _ = wizard(
-        ["1", "deepseek-reasoner", "1", ""],
+        ["1", "4", "deepseek-reasoner", "1", ""],
         secret=lambda _: "sk-other-token-9876543210",
         vault=MemVault(),
     )
@@ -540,7 +509,6 @@ def test_setup_add_appends_provider_preserves_settings_and_disambiguates_names(t
     assert loaded.providers[1].api_key_keyring == "deepseek-2-2"
     assert stored == {"deepseek-2-2": "sk-other-token-9876543210"}
 
-    # Validation failure before replacing config must not write a new keyring entry.
     stored.clear()
     import mosscode.setup as setup_mod
 
@@ -548,7 +516,7 @@ def test_setup_add_appends_provider_preserves_settings_and_disambiguates_names(t
     setup_mod._prepare_append = lambda *a, **kw: (_ for _ in ()).throw(ConfigError("bad provider"))
     try:
         w_fail, _ = wizard(
-            ["1", "deepseek-reasoner", "1", ""],
+            ["1", "4", "deepseek-reasoner", "1", ""],
             secret=lambda _: "sk-other-token-9876543210",
             vault=MemVault(),
         )
@@ -583,12 +551,10 @@ def test_doctor_ping_stays_offline_by_default_and_probes_online_with_flag(tmp_pa
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(doctor, "check_home", lambda: [])
 
-    # Default doctor makes zero provider calls.
     monkeypatch.setattr(doctor, "create_provider", lambda config: pytest.fail("default doctor must stay offline"))
     assert doctor.main(["--config", str(cfg)]) == 0
     assert "模型连通性" not in capsys.readouterr().out
 
-    # --ping probes the default or --provider named provider with allow_tools=False.
     probed = []
 
     class ProbeProvider(FakeProvider):
@@ -613,18 +579,16 @@ def test_doctor_ping_stays_offline_by_default_and_probes_online_with_flag(tmp_pa
     out = capsys.readouterr().out
     assert "✓ 模型连通性：backup（gpt-5.6）响应正常" in out
 
-    # Failing probe returns exit code 1 and redacts secrets from error output.
     class FailingProvider(FakeProvider):
         async def stream(self, messages, system, tools=(), *, allow_tools=True):
             raise ProviderError(f"认证失败 {secret}")
-            yield  # pragma: no cover
+            yield
 
     monkeypatch.setattr(doctor, "create_provider", lambda config: FailingProvider())
     assert doctor.main(["--config", str(cfg), "--ping"]) == 1
     out = capsys.readouterr().out
     assert "✗ 模型连通性：primary 请求失败：" in out and secret not in out
 
-    # Security boundary: an unconfirmed project .mosscode/config.yaml must NOT send a ping request.
     proj = tmp_path / "untrusted-repo"
     proj_cfg = proj / ".mosscode" / "config.yaml"
     proj_cfg.parent.mkdir(parents=True)

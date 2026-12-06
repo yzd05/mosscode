@@ -209,7 +209,6 @@ SHELL = resolve_shell()
 
 
 def python_command(script):
-    # Syntax for the shell execute_command resolves to (Git Bash when present on Windows).
     if SHELL.kind == "powershell":
         return "& '" + sys.executable.replace("'", "''") + "' -c '" + script.replace("'", "''") + "'"
     return shlex.join([Path(sys.executable).as_posix(), "-c", script])
@@ -221,7 +220,6 @@ def test_powershell_errors_point_at_the_command_not_the_prelude(tmp_path):
 
     shell = Shell("powershell", shutil.which("powershell"), "PowerShell")
     missing = tmp_path / "no-such-file"
-    # PowerShell 7's concise view omits the source-line format this test checks.
     result = subprocess.run(
         shell.args(f"$ErrorView = 'NormalView'\nGet-Item '{missing}'"),
         capture_output=True,
@@ -264,7 +262,6 @@ async def test_command_success_failure_output_cap_and_timeout(tmp_path):
     assert timeout.code == "timeout"
 
 
-# What ping writes on Chinese Windows: the console code page (936), not UTF-8.
 GBK_LINE = "来自 127.0.0.1 的回复: 字节=32 时间<1ms TTL=128\r\n"
 GBK_BYTES = GBK_LINE.encode("gbk")
 
@@ -278,10 +275,8 @@ def test_lines_that_are_not_utf8_decode_in_the_console_code_page():
     own = "[MossCode] 命令结束：退出码 0。\n"
     data = GBK_BYTES * 2 + own.encode() + "中文\n".encode()
     assert decode_output(data, encoding="gbk") == GBK_LINE * 2 + own + "中文\n"
-    # Without a code page (systems other than Windows) every line is UTF-8, as before.
     plain = decode_output(data, encoding=None)
     assert "来自" not in plain and "�" in plain and plain.endswith(own + "中文\n")
-    # Bytes that fit neither are UTF-8 with replacement rather than code-page garbage.
     assert decode_output(b"ok \xff\xfe\n", encoding="gbk") == "ok ��\n"
 
 
@@ -302,14 +297,13 @@ def test_a_streams_chunks_decode_as_its_whole_output_wherever_they_split():
         decoder = OutputDecoder("gbk")
         pieces = [decoder.decode(data[i : i + size]) for i in range(0, len(data), size)]
         assert "".join(pieces) + decoder.decode(b"", final=True) == whole, size
-    # A line without a break still shows once it is long, and is not held whole.
     decoder = OutputDecoder("gbk")
     assert decoder.decode("中文".encode("gbk") * 3000) == "中文" * 3000 and not decoder.pending
 
 
 def test_kept_command_output_in_the_code_page_is_readable_on_both_sides_of_the_cut(monkeypatch):
     monkeypatch.setattr(output_text, "console_encoding", lambda: "gbk")
-    window = Window(101, 101)  # Odd sizes cut inside characters.
+    window = Window(101, 101)
     for _ in range(50):
         window.add(GBK_BYTES)
     text, truncated = window.text()
@@ -406,7 +400,6 @@ async def test_edit_file_mixed_line_endings_preserve_untouched_lines_and_dominan
         call("edit_file", path="mixed_crlf.txt", old_text="mid1\nmid2", new_text="new1\nnew2\nnew3")
     )
     assert not res.is_error, res
-    # Inserted newlines use dominant CRLF; untouched head/tail CRLFs stay CRLF.
     assert mostly_crlf.read_bytes() == b"head\r\nnew1\r\nnew2\r\nnew3\r\ntail\r\n"
 
     mostly_lf = tmp_path / "mixed_lf.txt"
@@ -414,7 +407,6 @@ async def test_edit_file_mixed_line_endings_preserve_untouched_lines_and_dominan
     await registry.execute(call("read_file", path="mixed_lf.txt"))
     res_lf = await registry.execute(call("edit_file", path="mixed_lf.txt", old_text="l3\r\nl4", new_text="n3\nn4\nn5"))
     assert not res_lf.is_error, res_lf
-    # Inserted newlines use dominant LF while untouched l2\r\n keeps its CRLF.
     assert mostly_lf.read_bytes() == b"l1\nl2\r\nn3\nn4\nn5\n"
 
 
@@ -428,7 +420,6 @@ async def test_edit_file_trailing_whitespace_and_indentation_fallbacks(tmp_path)
     )
     assert not res.is_error and trailing.read_text(encoding="utf-8") == "a = 10\nb = 20\nc = 3\n"
 
-    # Multiple trailing-whitespace candidates require replace_all.
     dup = tmp_path / "dup.txt"
     dup.write_text("item  \nitem\t\n", encoding="utf-8")
     await registry.execute(call("read_file", path="dup.txt"))
@@ -440,7 +431,6 @@ async def test_edit_file_trailing_whitespace_and_indentation_fallbacks(tmp_path)
     assert not all_done.is_error and all_done.details["matches"] == 2
     assert dup.read_text(encoding="utf-8") == "fixed\nfixed\n"
 
-    # Uniform positive indentation delta (+4 spaces) with an empty line preserved cleanly.
     indented = tmp_path / "indent.py"
     indented.write_text(
         "class Demo:\n    def run(self):\n        x = 1\n\n        return x\n",
@@ -460,7 +450,6 @@ async def test_edit_file_trailing_whitespace_and_indentation_fallbacks(tmp_path)
         "class Demo:\n    def run(self):\n        x = 2\n\n        return x + 1\n"
     )
 
-    # Uniform negative indentation delta (-4 spaces) when old_text was over-indented.
     neg = await registry.execute(
         call(
             "edit_file",
@@ -472,7 +461,6 @@ async def test_edit_file_trailing_whitespace_and_indentation_fallbacks(tmp_path)
     assert not neg.is_error, neg
     assert "    def run(self):\n        x = 3\n" in indented.read_text(encoding="utf-8")
 
-    # Ambiguous indentation-offset candidates fail with match_count and replace_all does not guess indentation.
     ambig = tmp_path / "ambig.py"
     ambig.write_text(
         "def a():\n    x = 1\n    return x\n\ndef b():\n        x = 1\n        return x\n", encoding="utf-8"
@@ -497,7 +485,6 @@ async def test_edit_file_multi_edit_batch_and_atomic_rollback(tmp_path):
     target.write_text(original, encoding="utf-8")
     await registry.execute(call("read_file", path="multi.py"))
 
-    # Validation errors on missing/conflicting arguments and secret placeholders inside edits.
     for bad in (
         call("edit_file", path="multi.py"),
         call("edit_file", path="multi.py", edits=[]),
@@ -521,7 +508,6 @@ async def test_edit_file_multi_edit_batch_and_atomic_rollback(tmp_path):
     )
     assert secret_err.code == "secret_placeholder"
 
-    # Atomic rollback when a later edit fails: disk stays untouched.
     failed = await registry.execute(
         call(
             "edit_file",
@@ -534,7 +520,6 @@ async def test_edit_file_multi_edit_batch_and_atomic_rollback(tmp_path):
     )
     assert failed.code == "match_count" and target.read_text(encoding="utf-8") == original
 
-    # Successful multi-edit applies sequentially, reports total match count, and previews cleanly.
     tool = registry.get("edit_file")
     params = tool.validate_arguments(
         {
@@ -592,7 +577,6 @@ async def test_edit_file_appends_syntax_diagnostic_without_rolling_back(tmp_path
     assert not sh_broken.is_error and "if true; then" in sh.read_text(encoding="utf-8")
     assert "注意：修改后检测到语法错误" in sh_broken.output and "syntax_error" in sh_broken.details
 
-    # Files that already fail strict parsing (such as JSONC with comments) do not emit false-positive warnings.
     jsonc = tmp_path / "settings.json"
     jsonc.write_text('// editor settings\n{"tabSize": 2}\n', encoding="utf-8")
     await registry.execute(call("read_file", path="settings.json"))

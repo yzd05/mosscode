@@ -9,7 +9,6 @@ from pathlib import Path, PurePosixPath
 from . import git
 from .git import WorktreeError
 
-# MossCode's own local files; nothing with secrets unless .worktreeinclude lists it.
 LOCAL_FILES = (".mosscode/permissions.local.yaml", ".mosscode/hooks.local.yaml")
 INCLUDE_FILE = ".worktreeinclude"
 WORKTREES = ".mosscode/worktrees/"
@@ -77,7 +76,7 @@ def unlink(path: Path) -> None:
     try:
         os.unlink(path)
     except (IsADirectoryError, PermissionError):
-        os.rmdir(path)  # A junction or a directory symlink on Windows.
+        os.rmdir(path)
 
 
 def is_link(path: Path) -> bool:

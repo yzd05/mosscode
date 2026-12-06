@@ -17,9 +17,9 @@ from .base import IMAGES, Params, Tool, ToolFailure, file_io, image_context
 from .diffing import unified_diff
 
 READ_LIMIT = 2000
-LINE_LIMIT = 2000  # Characters per displayed line.
-READ_BUDGET = 56 * 1024  # Bytes per page, below the registry's 64 KiB result cap.
-PREVIEW_LINES = 16  # Diff lines shown in the approval panel.
+LINE_LIMIT = 2000
+READ_BUDGET = 56 * 1024
+PREVIEW_LINES = 16
 
 
 class ReadParams(Params):
@@ -153,7 +153,6 @@ class FileTool(Tool):
     def __init__(self, root: Path, state: FileState | None = None):
         super().__init__(root)
         self.state = state if state is not None else FileState()
-        # The main conversation's Checkpoints, shared by sub-agents in the same workspace; None tracks nothing.
         self.checkpoints = None
 
     def _before_write(self, path: Path) -> None:
@@ -184,7 +183,6 @@ class ReadFile(FileTool):
 
         def read():
             path = self.read_path(params.path)
-            # Stamp before reading: a change during the read makes the record stale.
             stamp = FileState.stamp(path)
             with path.open("rb") as stream:
                 head = stream.read(32)
@@ -205,7 +203,7 @@ class ReadFile(FileTool):
                     if number < params.offset:
                         continue
                     if more:
-                        continue  # Count remaining lines only.
+                        continue
                     if len(selected) >= params.limit:
                         more = True
                         continue
@@ -385,7 +383,6 @@ class ReadFile(FileTool):
         try:
             ref = image_ref(image, name, store)
         except OSError as exc:
-            # Not the generic "not_found": the image was read, only keeping a copy of it failed.
             raise ToolFailure("image_store_failed", f"图片已读取，但无法保存到会话目录：{store_failure(exc)}") from None
         self.state.record(path, stamp)
         details = {
@@ -429,7 +426,7 @@ class WriteFile(FileTool):
                 try:
                     before = read_text(path)
                 except (UnicodeError, ToolFailure):
-                    pass  # Overwriting a non-text file: no diff.
+                    pass
             self._before_write(path)
             atomic_write(path, params.content)
             self.state.record(path)
@@ -641,7 +638,7 @@ class EditFile(FileTool):
 
         spans: list[tuple[int, int]] = []
         start = 0
-        step = len(old) if item.replace_all else 1  # Overlaps count when one match is required.
+        step = len(old) if item.replace_all else 1
         while (position := work.find(old, start)) >= 0:
             spans.append((position, position + len(old)))
             start = position + step
@@ -756,8 +753,6 @@ class EditFile(FileTool):
             message = f"已修改 {name}：替换 {count} 处，{where}。"
             details = {"path": str(path), "matches": count, "diff": unified_diff(text, result, name)}
             diagnostic = _syntax_diagnostic(path, result, name)
-            # Only errors this edit introduced: JSONC configs, templates, files already broken or written for a
-            # newer interpreter would otherwise be "fixed" by the model on every edit.
             if diagnostic and _syntax_diagnostic(path, text, name) is None:
                 message += f"\n注意：修改后检测到语法错误（{diagnostic}），请检查并修复。"
                 details["syntax_error"] = diagnostic

@@ -8,13 +8,12 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class Shell:
-    kind: str  # "bash", "sh" or "powershell"
+    kind: str
     path: str
-    label: str  # Shown to the model and the user.
+    label: str
 
     def args(self, command: str) -> list[str]:
         if self.kind == "powershell":
-            # On its own line, so PowerShell error positions show only the command.
             prelude = "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding; $LASTEXITCODE=$null\n"
             suffix = "\n$mosscodeCommandSucceeded=$?; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; if (-not $mosscodeCommandSucceeded) { exit 1 }"
             return [self.path, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", prelude + command + suffix]
@@ -25,8 +24,6 @@ class Shell:
         return [self.path, "-c", command]
 
     def env(self, command: str) -> dict[str, str] | None:
-        # MSYS bash re-parses its Windows command line Cygwin-style, which
-        # collapses `\\` inside quoted arguments; the environment is passed verbatim.
         if self.kind == "bash" and os.name == "nt":
             return {**os.environ, COMMAND_VARIABLE: command}
         return None
@@ -40,7 +37,6 @@ class ShellNotFound(ValueError):
 
 
 def _is_wsl(path: Path) -> bool:
-    # System32\bash.exe starts WSL, a different filesystem and toolchain.
     system = Path(os.environ.get("SystemRoot", r"C:\Windows"))
     try:
         return path.resolve().is_relative_to(system.resolve())
@@ -49,7 +45,6 @@ def _is_wsl(path: Path) -> bool:
 
 
 def _unshim(path: Path) -> Path:
-    # Scoop shims are tiny launchers; the real target is in <name>.shim.
     shim = path.with_suffix(".shim")
     try:
         for line in shim.read_text(encoding="utf-8").splitlines():
@@ -65,12 +60,10 @@ def git_bash() -> Path | None:
     candidates = []
     git = shutil.which("git")
     if git:
-        # git.exe lives in <root>\cmd, <root>\bin or <root>\mingw64\bin.
         candidates.extend(parent / "bin" / "bash.exe" for parent in _unshim(Path(git)).resolve().parents[:3])
     bash = shutil.which("bash")
     if bash:
         bash = _unshim(Path(bash)).resolve()
-        # Prefer the <root>\bin wrapper: it puts /usr/bin and /mingw64/bin on PATH.
         if bash.parent.name.lower() == "bin" and bash.parent.parent.name.lower() == "usr":
             candidates.append(bash.parents[2] / "bin" / "bash.exe")
         candidates.append(bash)

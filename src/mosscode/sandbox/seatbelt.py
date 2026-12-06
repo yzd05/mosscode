@@ -13,8 +13,6 @@ import subprocess
 from pathlib import Path
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-# Devices every program writes to; temp folders macOS hands out itself (confstr), which tools use whatever
-# TMPDIR says.
 DEVICES = ('(literal "/dev/null")', '(literal "/dev/zero")', '(literal "/dev/dtracehelper")')
 DEVICE_PATTERNS = ('(regex #"^/dev/tty")', '(regex #"^/dev/fd/")', '(regex #"^/dev/ptmx$")', '(regex #"^/dev/ttys")')
 SYSTEM_TEMP = ("/private/tmp", "/private/var/folders")
@@ -64,18 +62,22 @@ def profile(policy, *, port: int | None = None) -> str:
         "(allow file-write* " + " ".join([*writable, *DEVICES, *DEVICE_PATTERNS]) + ")",
     ]
     protected = [f"(subpath {_q(p)})" for p in policy.protected]
-    # Without the folders themselves (literal): files can still be created in them, only not the folder moved.
     protected += [f"(literal {_q(p)})" for p in _anchors(policy)]
     if protected:
         lines.append("(deny file-write* " + " ".join(protected) + ")")
     if policy.deny_read:
+        deny_set = set(policy.deny_read)
         lines.append("(deny file-read-data " + " ".join(f"(subpath {_q(p)})" for p in policy.deny_read) + ")")
         exposed = [
-            p for p in (*policy.writable, *policy.readable) if any(p.is_relative_to(d) for d in policy.deny_read)
+            p
+            for p in (*policy.writable, *policy.readable)
+            if p not in deny_set and any(p != d and p.is_relative_to(d) for d in policy.deny_read)
         ]
         if exposed:
             lines.append("(allow file-read-data " + " ".join(f"(subpath {_q(p)})" for p in exposed) + ")")
-    # Unix sockets too: the Docker daemon, ssh-agent and the like are reached through socket files.
+            redenied = [d for d in policy.deny_read if any(d != ex and d.is_relative_to(ex) for ex in exposed)]
+            if redenied:
+                lines.append("(deny file-read-data " + " ".join(f"(subpath {_q(d)})" for d in redenied) + ")")
     lines.append("(deny network*)")
     if port is not None:
         lines.append(f'(allow network-outbound (remote tcp "localhost:{port}"))')

@@ -38,7 +38,6 @@ async def test_identical_rounds_get_one_reminder_then_stop(tmp_path):
     assert reminders(provider.requests[REPEAT_NUDGE - 1]) == []
     told = reminders(provider.requests[REPEAT_NUDGE])
     assert len(told) == 1 and "glob" in told[0]
-    # Said once: the later requests carry the same message from the history, not a second one.
     assert len(reminders(provider.requests[-1])) == 1
     assert not conv._busy and "repeated_calls" in STOPPED_EARLY
 
@@ -62,14 +61,13 @@ async def test_a_different_round_starts_the_count_again(tmp_path):
     conv, provider = conversation(tmp_path, *rounds, response("完成"))
     events = [e async for e in conv.reply("找文件")]
     assert events[-1].reason == "completed" and len(provider.requests) == 10
-    # Four in a row before the other call, four after: one reminder each time the count reached three.
     assert len(reminders(provider.requests[-1])) == 2
 
 
 async def test_the_same_call_with_new_results_is_not_a_repeat(tmp_path):
     def growing(n):
         async def round():
-            (tmp_path / f"new{n}.txt").write_text("x", encoding="utf-8")  # Each glob finds one more file.
+            (tmp_path / f"new{n}.txt").write_text("x", encoding="utf-8")
             yield glob(f"n{n}")
 
         return round

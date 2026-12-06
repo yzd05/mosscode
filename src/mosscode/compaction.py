@@ -28,30 +28,27 @@ class RecordStore(Protocol):
 
 KEEP_TOKENS = 10_000
 KEEP_MESSAGES = 5
-KEEP_SHARE = 0.4  # Of the auto threshold: the kept tail never crowds out the summary's benefit.
+KEEP_SHARE = 0.4
 QUOTE_TOKENS = 8_000
 QUOTE_CLIP = 200
 RESULT_CLIP = 2_000
 SHRINK_STEPS = 3
 DROP_SHARE = 0.2
 BOUNDARY = "compact"
-COLLAPSE = "collapse"  # Message.synthetic of a collapse summary; it is only ever in requests, never the history.
+COLLAPSE = "collapse"
 SUMMARIES = (BOUNDARY, COLLAPSE)
-QUOTE = "\n\n▸ "  # Prefix of each verbatim user quote block in a boundary message.
+QUOTE = "\n\n▸ "
 CLIPPED = " …（较长，原文见记录文件）"
 NOTHING = "没有可压缩的内容：对话中只有最近一轮。"
-# Results the model can get again: files are read again, the rest is stored in the session directory.
 CLEARABLE = frozenset(
     {"read_file", "grep", "glob", "repo_map", "execute_command", "web_fetch", "web_search", "task_output"}
 )
-CLEAR_MINIMUM = 300  # Tokens: a smaller result saves too little once the note replaces it.
-CLEAR_TARGET = 0.5  # Of the auto threshold: clearing alone is enough when the context ends up under it.
-CLEAR_NOTE = 100  # Tokens a note is assumed to cost when sizing up what clearing would free.
-# Collapsing stops once the context is estimated under this share of the auto threshold: higher than clearing's,
-# since a collapse costs a request and every message it leaves out of the range stays word for word.
+CLEAR_MINIMUM = 300
+CLEAR_TARGET = 0.5
+CLEAR_NOTE = 100
 COLLAPSE_TARGET = 0.6
-COLLAPSE_LIMIT = 2  # Summaries in a request at most; the next time a full summary replaces them.
-COLLAPSE_SUMMARY = 2_000  # Tokens the written summary is assumed to take; the user quotes are counted exactly.
+COLLAPSE_LIMIT = 2
+COLLAPSE_SUMMARY = 2_000
 
 SYSTEM = "你是对话摘要器。禁止调用任何工具，只输出纯文本；任何工具调用都会被拒绝，本次任务会失败。"
 
@@ -83,14 +80,12 @@ class Compacted:
 
 
 def _group_start(history: Sequence[Message], index: int) -> int:
-    # Never start on tool results: keep the assistant call that produced them.
     while index > 0 and history[index].role == "tool":
         index -= 1
     return index
 
 
 def _only_boundary(messages: Sequence[Message]) -> bool:
-    # Re-summarizing a lone summary gains nothing.
     return all(m.synthetic in SUMMARIES for m in messages)
 
 
@@ -122,9 +117,9 @@ def cut_point(history: Sequence[Message], threshold: int, *, manual: bool = Fals
 @dataclass(frozen=True)
 class Cleared:
     history: list[Message]
-    results: dict[str, ToolResult]  # By call ID, as they read now.
-    tokens: int  # Freed, by estimate.
-    paths: tuple[str, ...]  # Files none of whose reads is left in the history.
+    results: dict[str, ToolResult]
+    tokens: int
+    paths: tuple[str, ...]
 
 
 def _clearable(result: ToolResult) -> bool:
@@ -359,7 +354,6 @@ async def _summarize(
             break
         if step == SHRINK_STEPS:
             raise CompactionError(f"摘要请求缩减 {SHRINK_STEPS} 次后仍超出上下文窗口。")
-        # Shorten tool results first, then drop the earliest 20% of messages each time.
         if not shrink:
             shrink = True
             continue
@@ -391,9 +385,6 @@ async def compact_history(
     return Compacted([boundary(summary, quotes, omitted, record)] + tail, cut, estimate_text(summary), record)
 
 
-# Collapse: the oldest part of the conversation becomes a summary in requests only. ---------------------------
-
-
 def project(history: Sequence[Message], collapses: Sequence[Collapse]) -> list[Message]:
     """What requests are built from: the collapse summaries, then the history after the last one."""
     if not collapses:
@@ -422,7 +413,6 @@ def collapse_end(
         turn_start = history[end].role == "user" and history[end].synthetic in TURN_STARTS
         if not turn_start or _only_boundary(history[start:end]) or estimate - freed + COLLAPSE_SUMMARY > target:
             continue
-        # The summary carries the user's words in the range verbatim, up to QUOTE_TOKENS.
         quotes, _ = fit_quotes(collect_quotes(history[start:end]))
         if estimate - freed + COLLAPSE_SUMMARY + sum(map(estimate_text, quotes)) <= target:
             return end

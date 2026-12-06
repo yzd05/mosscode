@@ -44,7 +44,7 @@ class Origin:
 
     def __init__(self, http: bool = False, upstream: bool = False):
         self.http = http
-        self.upstream = upstream  # Acts as the user's own HTTP proxy: accepts CONNECT, then echoes.
+        self.upstream = upstream
         self.received: list[bytes] = []
         self.heads: list[bytes] = []
 
@@ -109,9 +109,6 @@ async def read_all(reader):
     return await asyncio.wait_for(reader.read(), 5)
 
 
-# The proxy ----------------------------------------------------------------------------------------
-
-
 def test_the_server_name_is_read_from_a_client_hello():
     hello = client_hello("example.com")
     assert tls_server_name(hello) == "example.com"
@@ -142,7 +139,7 @@ async def test_a_tls_hello_for_another_host_closes_the_tunnel():
         writer.write(client_hello("evil.example"))
         assert await read_all(reader) == b""
         await proxy.close()
-    assert not origin.received  # Nothing reached the approved host under the other name.
+    assert not origin.received
     assert "evil.example" in proxy.refused and asked == ["example.com"]
 
 
@@ -150,7 +147,6 @@ async def test_a_tls_hello_for_another_host_closes_the_tunnel():
 async def test_the_proxy_can_listen_on_a_unix_socket():
     import tempfile
 
-    # Socket paths are limited to about 100 bytes; a short folder keeps clear of that.
     folder = Path(tempfile.mkdtemp(prefix="mc"))
     path = folder / "p.sock"
     async with Origin(http=True) as origin:
@@ -189,7 +185,6 @@ async def test_local_and_private_targets_are_refused(target, asks):
         url = await proxy.start()
         _, _, head = await open_tunnel(url, target)
         await proxy.close()
-    # A literal or local name is refused outright; a name is asked first and refused once it resolves privately.
     assert head.startswith(b"HTTP/1.1 403") and asked == asks and not opened
 
 
@@ -282,7 +277,7 @@ async def test_closing_an_open_tunnel_logs_no_error():
         async with Origin() as origin:
             proxy, _, _ = make_proxy(origin)
             url = await proxy.start()
-            reader, writer, head = await open_tunnel(url, "example.com:443")  # Kept alive, like curl's.
+            reader, writer, head = await open_tunnel(url, "example.com:443")
             assert head.startswith(b"HTTP/1.1 200")
             await proxy.close()
             assert await read_all(reader) == b""
@@ -290,9 +285,6 @@ async def test_closing_an_open_tunnel_logs_no_error():
     finally:
         loop.set_exception_handler(None)
     assert not errors
-
-
-# Approvals ----------------------------------------------------------------------------------------
 
 
 async def test_connect_follows_webfetch_rules_and_the_mode(tmp_path):
@@ -321,7 +313,7 @@ async def test_connect_asks_and_remembers_the_answer(tmp_path):
     assert request.operation.network and request.operation.tool == "web_fetch"
     assert "pip install requests" in request.operation.preview and "pypi.org:443" in request.operation.preview
     policy.interactive = False
-    assert (await policy.connect("c", "pypi.org", 443, "pip")).action == "deny"  # Once is this command only.
+    assert (await policy.connect("c", "pypi.org", 443, "pip")).action == "deny"
 
     decision, _ = await ask(policy, "pypi.org", "session")
     policy.interactive = False
@@ -334,9 +326,6 @@ async def test_connect_asks_and_remembers_the_answer(tmp_path):
 
     decision, _ = await ask(policy, "evil.example", "deny")
     assert decision.code == "permission_denied"
-
-
-# Configuration and the backend ----------------------------------------------------------------------
 
 
 def test_network_configuration(tmp_path):
@@ -361,7 +350,7 @@ def test_the_mxc_request_holds_the_container_to_the_proxy(tmp_path, monkeypatch)
     url = "http://127.0.0.1:50123"
     prepared = box.prepare(["cmd", "/c", "echo"], root, {"HTTPS_PROXY": "http://127.0.0.1:7897"}, root, url)
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-        assert prepared.env[name] == url  # The user's own proxy is never handed to the command.
+        assert prepared.env[name] == url
     data = json.loads(open(prepared.argv[1], encoding="utf-8").read())
     prepared.finish()
     assert data["runtimeConfig"]["networkProxy"] == url
@@ -381,7 +370,7 @@ def test_loopback_support_is_probed_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr(windows_mxc, "_report", report)
     assert windows_mxc.loopback_proxy(wxc) and windows_mxc.loopback_proxy(wxc) and len(calls) == 1
-    wxc.write_bytes(b"xy")  # A different launcher is probed again.
+    wxc.write_bytes(b"xy")
     monkeypatch.setattr(windows_mxc, "_report", lambda path: {"probes": {}})
     assert not windows_mxc.loopback_proxy(wxc)
 
@@ -390,9 +379,6 @@ def test_the_hint_describes_the_proxy():
     details = {"exit_code": 1, "stdout": "", "stderr": "Tunnel connection failed: 403 Forbidden"}
     details["sandbox"] = {"writable": ["F:/p"], "network": "proxy"}
     assert "代理" in explain(details) and "outside_sandbox" in explain(details)
-
-
-# execute_command ----------------------------------------------------------------------------------
 
 
 CLIENT = """
@@ -424,7 +410,6 @@ async def test_a_sandboxed_command_reaches_the_network_only_through_its_proxy(tm
     assert ("DefaultWebProxy" in " ".join(argv)) == (tool.command_shell.kind == "powershell")
     assert "403" in result.output and "联网：example.com 被拒绝" in result.output
     assert result.details["sandbox"]["network"] == "proxy"
-    # Recorded once, with the reason, for /sandbox.
     assert [event for event in box.events if "example.com" in event] == [
         "联网：example.com 被拒绝（此操作需要用户确认；无界面模式不会自动授权。）。"
     ]
@@ -447,10 +432,7 @@ async def test_without_the_proxy_commands_stay_offline(tmp_path, monkeypatch):
     assert result.details["sandbox"]["network"] == "none"
 
 
-# The real backend ---------------------------------------------------------------------------------
-
-
-@functools.cache  # Looked up once: tests replace the home folder, which is one of the places it is found in.
+@functools.cache
 def wxc_exec():
     configured = os.environ.get("MOSSCODE_TEST_WXC")
     return Path(configured).resolve() if configured else windows_mxc.find(None)
@@ -478,11 +460,7 @@ async def test_mxc_lets_a_command_out_only_through_its_proxy(tmp_path):
     finally:
         listener.close()
     assert "direct refused" in result.output, result.output
-    # -p style: nobody to ask, so the proxy refuses the new domain and says so.
     assert "proxy refused" in result.output and "联网：example.com 被拒绝" in result.output, result.output
-
-
-# The approval card --------------------------------------------------------------------------------
 
 
 def sandboxed_app(tmp_path, monkeypatch, client):

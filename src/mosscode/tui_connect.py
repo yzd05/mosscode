@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import threading
-import webbrowser
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -17,20 +15,21 @@ from textual.widgets import Input, OptionList, Static
 from .appearance import OPERATION_COLOR
 from .builtin_cmds.common import choice_row
 from .catalog import lookup, tokens_label
-from .cli_providers import CLI_BINARIES, CLI_LABELS, CLI_PROTOCOLS, DetectedCLIBackend, detect_installed_clis
 from .config import OFFICIAL, ConfigError, is_loopback_url, is_project_file, load_settings
 from .credentials import keyring_label, keyring_problem, protect_providers, remember
 from .follow import SOURCES as FOLLOWED
-from .follow import detected as detected_follow
+from .follow import detected as detect_followed
 from .follow import resolve as resolve_follow
 from .model_discovery import (
     DetectedLocalServer,
+    LiveModelCacheStore,
     ProbeResult,
     detect_local_servers,
     probe_provider,
     save_provider_entry,
+    suggested_models_for_preset,
 )
-from .presets import PRESETS
+from .presets import PRESET_DISPLAY_ORDER, PRESETS
 from .setup import ENV_NAME, NAMES, PLAINTEXT_WARNING, PROTOCOLS, _host_name, _url_problem
 
 CONNECT_LIST_HELP = "↑ / ↓ 选择 · Enter 确认 · Esc 返回/关闭"
@@ -39,14 +38,14 @@ CONNECT_INPUT_HELP = "输入后按 Enter 确认 · Esc 返回上一步"
 
 @dataclass
 class _ConnectDraft:
-    kind: str = ""  # "local" | "follow" | "preset" | "custom"
-    key: str = ""  # preset key or follow source
+    kind: str = ""
+    key: str = ""
     name: str = ""
     protocol: str = "openai-chat-completions"
     base_url: str | None = None
     model: str = ""
     auth_type: str = "api_key"
-    cred_method: str = ""  # "keyring" | "env" | "plain" | "none"
+    cred_method: str = ""
     api_key_env: str = ""
     pending_key: str | None = None
     plain_key: str | None = None
@@ -85,10 +84,10 @@ class _ConnectMixin:
         if self.query("#model-panel") and self.query_one("#model-panel").display:
             self._close_model_panel()
         self._connect_step = "source"
+        self._connect_category = ""
         self._connect_history: list[str] = []
         self._connect_draft = _ConnectDraft()
         self._connect_committed: tuple[Path, str] | None = None
-        self._connect_oauth_cancel: Any = None
         self._connect_local_servers: list[DetectedLocalServer] = []
         self._connect_choices: list[tuple[str, Any]] = []
         self._connect_status_text = Text("")
@@ -98,17 +97,7 @@ class _ConnectMixin:
         self.run_worker(self._discover_local_for_connect(), group="connect-local", exclusive=True)
         self.call_later(self._fit_chat)
 
-    def _cancel_connect_oauth(self) -> None:
-        cancel = getattr(self, "_connect_oauth_cancel", None)
-        self._connect_oauth_cancel = None
-        if callable(cancel):
-            with suppress(Exception):
-                cancel()
-        with suppress(Exception):
-            self.workers.cancel_group(self, "connect-oauth")
-
     def _close_connect_panel(self) -> None:
-        self._cancel_connect_oauth()
         self._connect_step = ""
         self._connect_committed = None
         self._connect_choices = []
@@ -121,12 +110,9 @@ class _ConnectMixin:
         self._place_prompt()
         if not self._approval_request and not self._question:
             self._focus_home()
-        self._show_members()
         self.call_later(self._fit_chat)
 
     def _connect_back(self) -> None:
-        if getattr(self, "_connect_step", "") == "oauth_waiting":
-            self._cancel_connect_oauth()
         if getattr(self, "_connect_committed", None) is not None or not getattr(self, "_connect_history", None):
             self._close_connect_panel()
             return
@@ -134,6 +120,8 @@ class _ConnectMixin:
         self._connect_step = prev
         if prev == "source":
             self._render_connect_source()
+        elif prev == "category":
+            self._render_connect_category(getattr(self, "_connect_category", "provider"))
         elif prev == "custom_protocol":
             self._render_connect_custom_protocol()
         elif prev == "base_url":
@@ -150,7 +138,7 @@ class _ConnectMixin:
             self._close_connect_panel()
 
     def _push_connect_step(self, next_step: str) -> None:
-        if self._connect_step and self._connect_step not in {"probing", "oauth_waiting"}:
+        if self._connect_step and self._connect_step != "probing":
             self._connect_history.append(self._connect_step)
         self._connect_step = next_step
 
@@ -205,80 +193,158 @@ class _ConnectMixin:
             found = await detector(timeout=0.5)
         except Exception:
             return
-        if not found or getattr(self, "_connect_step", "") != "source":
+        if not found:
             return
         self._connect_local_servers = list(found)
-        self._render_connect_source()
+        step = getattr(self, "_connect_step", "")
+        if step == "source":
+            self._render_connect_source()
+        elif step == "category" and getattr(self, "_connect_category", "") == "local":
+            self._render_connect_category("local")
 
     def _render_connect_source(self) -> None:
+        local_count = len(self._connect_local_servers)
+        local_note = (
+            f"检测到 {local_count} 个运行中的本机服务" if local_count else "Ollama · LM Studio · 自定义本机地址"
+        )
+
         choices: list[tuple[str, Any]] = []
         rows: list[Text] = []
         for srv in self._connect_local_servers:
-            count_note = f"{len(srv.models)} 个模型" if srv.models else "已运行"
+            count_note = f"{len(srv.models)} 个模型" if srv.models else "运行中"
             choices.append(("local", srv))
             rows.append(
                 choice_row(
-                    f"{srv.label}（检测到本机运行中）",
-                    f"{srv.base_url} · {count_note} · 免密钥",
+                    f"{srv.label}（本机已检测 · 免密钥）",
+                    f"{srv.base_url} · {count_note}",
                     muted_color=self.muted_color,
                 )
             )
-        for source in detected_follow(self._connect_home()):
-            choices.append(("follow", source))
-            rows.append(
-                choice_row(
-                    f"跟随 {FOLLOWED[source]} 的设置",
-                    "复用已配置的端点与密钥",
-                    muted_color=self.muted_color,
-                )
-            )
-        cli_detector = getattr(self, "_cli_backend_detector", detect_installed_clis)
-        for cli_backend in cli_detector():
-            choices.append(("cli", cli_backend))
-            rows.append(
-                choice_row(
-                    f"{cli_backend.label}（检测到本机已安装）",
-                    f"命令 {cli_backend.binary} · 默认 {cli_backend.default_model} · 复用官方订阅登录",
-                    muted_color=self.muted_color,
-                )
-            )
-        choices.append(("oauth_openrouter", None))
-        rows.append(
-            choice_row(
-                "OpenRouter（浏览器一键登录 · OAuth PKCE）",
-                "浏览器授权并加密存入系统凭据管理器",
-                muted_color=self.muted_color,
-            )
+        choices.extend(
+            [
+                ("category", "provider"),
+                ("category", "relay"),
+                ("category", "local"),
+            ]
         )
-        choices.append(("oauth_copilot", None))
-        rows.append(
-            choice_row(
-                "GitHub Copilot（浏览器设备码登录）",
-                "使用 GitHub Copilot 订阅并自动刷新会话令牌",
-                muted_color=self.muted_color,
-            )
-        )
-        for key, preset in PRESETS.items():
-            choices.append(("preset", key))
-            if preset.protocol in CLI_PROTOCOLS:
-                detail = f"本机官方 CLI（{CLI_BINARIES[preset.protocol]}）· 默认 {preset.model} · 复用订阅登录"
-            else:
-                detail = f"{preset.base_url or OFFICIAL[preset.protocol]} · 默认 {preset.model}"
-                if preset.auth_type == "none":
-                    detail += " · 免密钥"
-                elif preset.auth_type == "github-copilot":
-                    detail += " · 设备码令牌"
-            rows.append(choice_row(preset.label, detail, muted_color=self.muted_color))
-        choices.append(("custom", None))
-        rows.append(
-            choice_row(
-                "自定义模型服务",
-                "手动填写协议、服务地址与模型名",
-                muted_color=self.muted_color,
-            )
+        rows.extend(
+            [
+                choice_row(
+                    "供应商（模型厂商的 API）",
+                    "Anthropic · OpenAI · Google Gemini · DeepSeek · Kimi · 智谱 GLM · 通义千问",
+                    muted_color=self.muted_color,
+                ),
+                choice_row(
+                    "中转（一个密钥，多家模型 / 自定义中转站）",
+                    "OpenRouter · 跟随 Claude Code / Codex · 自定义 OpenAI / Anthropic 兼容中转站",
+                    muted_color=self.muted_color,
+                ),
+                choice_row(
+                    "本机（本地运行，免密钥）",
+                    local_note,
+                    muted_color=self.muted_color,
+                ),
+            ]
         )
         self._connect_choices = choices
-        self._show_connect_list("连接模型服务 · 1. 选择服务商", rows)
+        self._show_connect_list("连接模型服务 · 1. 选择接入方式", rows)
+
+    def _render_connect_category(self, category: str) -> None:
+        self._connect_category = category
+        choices: list[tuple[str, Any]] = []
+        rows: list[Text] = []
+        ordered_keys = [k for k in PRESET_DISPLAY_ORDER if k in PRESETS]
+        ordered_keys.extend(k for k in PRESETS if k not in PRESET_DISPLAY_ORDER)
+
+        if category == "provider":
+            for key in ordered_keys:
+                preset = PRESETS[key]
+                if preset.category != "provider":
+                    continue
+                choices.append(("preset", key))
+                detail = f"{preset.base_url or OFFICIAL[preset.protocol]} · 默认 {preset.model}"
+                rows.append(choice_row(preset.label, detail, muted_color=self.muted_color))
+            title = "连接模型服务 · 供应商（模型厂商的 API）"
+        elif category == "relay":
+            for follow_src in detect_followed(self._connect_home()):
+                choices.append(("follow", follow_src))
+                rows.append(
+                    choice_row(
+                        f"跟随 {FOLLOWED[follow_src]} 的现有设置（已检测）",
+                        "自动同步其协议、地址、模型与密钥，不重复保存密钥",
+                        muted_color=self.muted_color,
+                    )
+                )
+            or_preset = PRESETS["openrouter"]
+            choices.append(("preset", "openrouter"))
+            rows.append(
+                choice_row(
+                    "OpenRouter",
+                    f"{or_preset.base_url} · 默认 {or_preset.model}",
+                    muted_color=self.muted_color,
+                )
+            )
+            choices.append(("custom_relay", "openai-chat-completions"))
+            rows.append(
+                choice_row(
+                    "自定义中转站（OpenAI 兼容）",
+                    "手动填写中转地址、密钥与模型（Chat Completions）",
+                    muted_color=self.muted_color,
+                )
+            )
+            choices.append(("custom_relay", "anthropic-messages"))
+            rows.append(
+                choice_row(
+                    "自定义中转站（Anthropic 兼容）",
+                    "手动填写中转地址、密钥与模型（Anthropic Messages）",
+                    muted_color=self.muted_color,
+                )
+            )
+            choices.append(("custom", None))
+            rows.append(
+                choice_row(
+                    "其他自定义服务（自选协议）",
+                    "支持 Chat Completions / Responses / Messages",
+                    muted_color=self.muted_color,
+                )
+            )
+            title = "连接模型服务 · 中转（聚合与兼容中转站）"
+        else:
+            running = {srv.preset_key: srv for srv in self._connect_local_servers}
+            for key in ("ollama", "lmstudio"):
+                preset = PRESETS[key]
+                srv = running.get(key)
+                if srv is not None:
+                    count_note = f"{len(srv.models)} 个模型" if srv.models else "运行中"
+                    choices.append(("local", srv))
+                    rows.append(
+                        choice_row(
+                            f"{srv.label}（本机运行中）",
+                            f"{srv.base_url} · {count_note} · 免密钥",
+                            muted_color=self.muted_color,
+                        )
+                    )
+                else:
+                    choices.append(("preset", key))
+                    rows.append(
+                        choice_row(
+                            preset.label,
+                            f"{preset.base_url} · 免密钥",
+                            muted_color=self.muted_color,
+                        )
+                    )
+            choices.append(("custom_local", None))
+            rows.append(
+                choice_row(
+                    "自定义本机服务（vLLM / SGLang / localhost）",
+                    "本机回环地址免密钥（127.0.0.1 / localhost）",
+                    muted_color=self.muted_color,
+                )
+            )
+            title = "连接模型服务 · 本机（本地运行，免密钥）"
+
+        self._connect_choices = choices
+        self._show_connect_list(title, rows)
 
     def _render_connect_custom_protocol(self) -> None:
         self._connect_choices = [("protocol", proto) for proto, _ in PROTOCOLS]
@@ -350,7 +416,7 @@ class _ConnectMixin:
                 value=draft.api_key_env or draft.default_env_name,
                 placeholder=draft.default_env_name,
                 password=False,
-                status=error or "填写环境变量名称（如 DEEPSEEK_API_KEY），不要填写密钥本身。",
+                status=error or "填写环境变量名称（如 OPENAI_API_KEY / MY_RELAY_API_KEY），不要填写密钥本身。",
             )
         else:
             note = PLAINTEXT_WARNING if draft.cred_method == "plain" else "密钥将加密存入系统凭据管理器，输入时不回显。"
@@ -362,108 +428,11 @@ class _ConnectMixin:
                 status=error or note,
             )
 
-    def _start_connect_oauth(self, provider_key: str) -> None:
-        vault = getattr(self, "_connect_vault", None)
-        problem = (
-            vault.problem() if (vault is not None and callable(getattr(vault, "problem", None))) else keyring_problem()
-        )
-        if problem is not None:
-            self._connect_status_text = Text(
-                f"! 系统凭据管理器不可用（{problem}），默认拒绝明文保存 OAuth 凭据；请配置凭据管理器或运行 moss login {provider_key} --plaintext。"
-            )
-            st = self.query_one("#connect-status", Static)
-            st.display = True
-            st.update(self._connect_status_text)
-            self.call_later(self._fit_chat)
-            return
-
-        self._push_connect_step("oauth_waiting")
-        label = "OpenRouter" if provider_key == "openrouter" else "GitHub Copilot"
-        self.query_one("#connect-title", Static).update(f"连接模型服务 · 正在等待 {label} 浏览器授权…")
-        status_msg = f"正在初始化 {label} 浏览器登录…"
-        self._connect_status_text = Text(status_msg)
-        st = self.query_one("#connect-status", Static)
-        st.display = True
-        st.update(status_msg)
-        self.query_one("#connect-input", Input).display = False
-        self.query_one("#connect-options", OptionList).display = False
-        self.query_one("#connect-help", Static).update("等待浏览器完成授权… 按 Esc 取消返回")
-        self.call_later(self._fit_chat)
-        self.run_worker(self._run_connect_oauth(provider_key), group="connect-oauth", exclusive=True)
-
-    async def _run_connect_oauth(self, provider_key: str) -> None:
-        from .auth import AuthError, GitHubCopilotAuth, OpenRouterPKCEAuth
-
-        def _update_status(text: str) -> None:
-            if getattr(self, "_connect_step", "") != "oauth_waiting":
-                return
-            self._connect_status_text = Text(text)
-            st = self.query_one("#connect-status", Static)
-            st.display = True
-            st.update(text)
-            self.call_later(self._fit_chat)
-
-        raw_browser = getattr(self, "_oauth_browser_opener", webbrowser.open)
-
-        def _open_browser_off_loop(url: str) -> None:
-            if not callable(raw_browser):
-                return
-
-            def _launch() -> None:
-                with suppress(Exception):
-                    raw_browser(url)
-
-            # Launch off the TUI event loop so foreground Unix console browsers cannot stall Esc cancellation.
-            threading.Thread(target=_launch, name="mosscode-tui-open-browser", daemon=True).start()
-
-        factory = getattr(self, "_oauth_provider_factory", None)
-        if callable(factory):
-            auth_provider = factory(provider_key)
-        elif provider_key == "openrouter":
-            auth_provider = OpenRouterPKCEAuth()
-        else:
-            auth_provider = GitHubCopilotAuth()
-
-        try:
-            result = await auth_provider.login(
-                on_notice=_update_status,
-                open_browser=_open_browser_off_loop,
-                timeout=180.0,
-            )
-        except asyncio.CancelledError:
-            return
-        except (AuthError, OSError) as exc:
-            if getattr(self, "_connect_step", "") != "oauth_waiting":
-                return
-            self._connect_choices = [("back", None)]
-            rows = [choice_row("返回选择其他服务", "", muted_color=self.muted_color)]
-            self._connect_step = "oauth_failed"
-            self._show_connect_list(f"连接模型服务 · {provider_key} 登录失败", rows, status=f"! {exc}")
-            return
-
-        if getattr(self, "_connect_step", "") != "oauth_waiting":
-            return
-        preset = PRESETS[result.preset]
-        draft = self._connect_draft
-        draft.kind = "preset"
-        draft.key = preset.key
-        draft.name = preset.key
-        draft.protocol = preset.protocol
-        draft.base_url = result.base_url or preset.base_url
-        draft.default_model = result.default_model
-        draft.auth_type = result.auth_type
-        draft.cred_method = "keyring"
-        draft.pending_key = result.credential
-        self._start_connect_probe()
-
     def _start_connect_probe(self) -> None:
         draft = self._connect_draft
         self._connect_step = "probing"
         self.query_one("#connect-title", Static).update(f"连接模型服务 · 正在探测 {draft.name}…")
-        if draft.protocol in CLI_PROTOCOLS:
-            status_msg = f"正在检测本机 {CLI_LABELS[draft.protocol]}（{CLI_BINARIES[draft.protocol]}）…"
-        else:
-            status_msg = f"正在连接 {draft.base_url or OFFICIAL[draft.protocol]} 并拉取可用模型列表…"
+        status_msg = f"正在连接 {draft.base_url or OFFICIAL[draft.protocol]} 并拉取可用模型列表…"
         self._connect_status_text = Text(status_msg)
         st = self.query_one("#connect-status", Static)
         st.display = True
@@ -478,8 +447,7 @@ class _ConnectMixin:
         draft = self._connect_draft
         prober = getattr(self, "_provider_prober", probe_provider)
         key = draft.pending_key or draft.plain_key or (os.environ.get(draft.api_key_env) if draft.api_key_env else None)
-        if draft.auth_type not in {"none", "cli"} and not key:
-            # Env var not set in current shell yet: skip live probe cleanly and let user choose model.
+        if draft.auth_type != "none" and not key:
             draft.probe = ProbeResult(
                 True,
                 models=draft.live_models,
@@ -531,7 +499,9 @@ class _ConnectMixin:
             return
 
         models = list(draft.live_models)
-        if models and draft.default_model in models:
+        if not models and draft.kind == "preset" and draft.key in PRESETS:
+            models = [m["id"] for m in suggested_models_for_preset(PRESETS[draft.key]) if m.get("id")]
+        if models and draft.default_model in models and draft.live_models:
             models.remove(draft.default_model)
             models.insert(0, draft.default_model)
         elif not models and draft.default_model:
@@ -560,20 +530,15 @@ class _ConnectMixin:
         self._show_connect_input(
             f"连接模型服务 · 输入 {draft.name} 的模型名",
             value=draft.model or draft.default_model,
-            placeholder="例如 deepseek-chat / gemini-2.5-flash / llama3.1",
-            status=error or "按服务商文档填写准确模型 ID。",
+            placeholder="例如 claude-sonnet-5-5 / gpt-5.6 / gemini-2.5-flash",
+            status=error or "按服务商或中转站文档填写准确模型 ID。",
         )
 
     def _render_connect_confirm(self) -> None:
         draft = self._connect_draft
-        if draft.protocol in CLI_PROTOCOLS:
-            url_shown = f"本机 CLI（{CLI_BINARIES[draft.protocol]}）"
-        else:
-            url_shown = draft.base_url or f"官方地址 {OFFICIAL[draft.protocol]}"
+        url_shown = draft.base_url or f"官方地址 {OFFICIAL[draft.protocol]}"
         if draft.kind == "follow":
             cred_shown = f"跟随 {FOLLOWED[draft.key]}"
-        elif draft.auth_type == "cli" or draft.cred_method == "cli":
-            cred_shown = "复用本机官方 CLI 登录态（不读取凭据）"
         elif draft.cred_method == "none":
             cred_shown = "免密钥（本机回环）"
         elif draft.cred_method == "keyring":
@@ -604,8 +569,6 @@ class _ConnectMixin:
             entry["preset"] = draft.key
             entry["model"] = draft.model
             preset = PRESETS[draft.key]
-            if draft.auth_type == "cli":
-                return entry, None
             if draft.base_url and draft.base_url != preset.base_url:
                 entry["base_url"] = draft.base_url
             if draft.auth_type == "none":
@@ -620,9 +583,6 @@ class _ConnectMixin:
         else:
             entry["protocol"] = draft.protocol
             entry["model"] = draft.model
-            if draft.auth_type == "cli":
-                entry["auth_type"] = "cli"
-                return entry, None
             if draft.base_url:
                 entry["base_url"] = draft.base_url
             if draft.cred_method == "none":
@@ -645,7 +605,6 @@ class _ConnectMixin:
             current_source = getattr(self.settings, "source", None) if self.settings is not None else None
             extra_taken: set[str] | None = None
             if self.settings is not None and current_source is not None and is_project_file(current_source):
-                # Avoid colliding with project providers when saving into user config during a project-config session.
                 extra_taken = {item.name for item in self.settings.providers} | {
                     item.name for item in self._configured_providers
                 }
@@ -661,7 +620,6 @@ class _ConnectMixin:
                     extra_taken_names=extra_taken,
                 )
             except (ConfigError, OSError) as exc:
-                # Commit did not happen: keep draft and confirmation options intact for retry or back.
                 self._connect_status_text = Text(f"! 保存失败：{exc}")
                 st = self.query_one("#connect-status", Static)
                 st.display = True
@@ -673,6 +631,15 @@ class _ConnectMixin:
                 remember(pending_key)
             if entry.get("api_key"):
                 remember(str(entry["api_key"]))
+            draft = self._connect_draft
+            if draft.probe is not None and draft.probe.ok and draft.probe.models and draft.kind != "follow":
+                with suppress(Exception):
+                    LiveModelCacheStore(home).save_models(
+                        saved_name,
+                        draft.protocol,
+                        draft.base_url,
+                        draft.probe.models,
+                    )
         else:
             saved_path, saved_name = committed
 
@@ -685,7 +652,6 @@ class _ConnectMixin:
 
             reloaded = await asyncio.to_thread(_reload_and_protect)
         except (ConfigError, OSError) as exc:
-            # Config is already committed on disk: only offer retrying reload/switch, never re-appending.
             self._connect_step = "reload_failed"
             self._connect_choices = [
                 ("retry_reload", None),
@@ -709,7 +675,6 @@ class _ConnectMixin:
         async with self._model_switch_lock:
             current_source = getattr(self.settings, "source", None) if self.settings is not None else None
             if self.settings is not None and current_source is not None and is_project_file(current_source):
-                # Preserve all project providers; `saved_name` was allocated disjoint from them before commit.
                 saved_entry = next((item for item in reloaded.providers if item.name == saved_name), None)
                 if saved_entry is not None:
                     merged_active = (*self.settings.providers, saved_entry)
@@ -720,6 +685,8 @@ class _ConnectMixin:
                 self.settings = reloaded
                 self._configured_providers = reloaded.providers
                 self.conversation.provider_configs = reloaded.providers
+                if callable(getattr(self, "_record_disk_snapshot", None)):
+                    self._record_disk_snapshot(saved_path, reloaded)
         self._close_connect_panel()
         await self._local_note(f"└ 已保存 Provider {saved_name} 到 {saved_path}。")
         await self.switch_model(saved_name)
@@ -728,12 +695,22 @@ class _ConnectMixin:
         if not (0 <= index < len(self._connect_choices)):
             return
         action, payload = self._connect_choices[index]
-        if action in {"local", "follow", "cli", "preset", "custom", "oauth_openrouter", "oauth_copilot"}:
-            # Start a fresh draft on every source selection so abandoned credentials cannot bleed over.
+        if action in {
+            "local",
+            "follow",
+            "preset",
+            "custom",
+            "custom_relay",
+            "custom_local",
+        }:
             self._connect_draft = _ConnectDraft()
             self._connect_committed = None
         draft = self._connect_draft
 
+        if action == "category":
+            self._push_connect_step("category")
+            self._render_connect_category(str(payload))
+            return
         if action == "back":
             self._connect_back()
             return
@@ -742,30 +719,6 @@ class _ConnectMixin:
             return
         if action == "retry_reload":
             await self._finish_connect_save(set_default=False)
-            return
-        if action == "oauth_openrouter":
-            self._start_connect_oauth("openrouter")
-            return
-        if action == "oauth_copilot":
-            self._start_connect_oauth("copilot")
-            return
-        if action == "cli":
-            cli_backend: DetectedCLIBackend = payload
-            draft.kind = "preset"
-            draft.key = cli_backend.preset_key
-            draft.name = cli_backend.preset_key
-            draft.protocol = cli_backend.protocol
-            draft.base_url = None
-            draft.auth_type = "cli"
-            draft.cred_method = "cli"
-            draft.default_model = cli_backend.default_model
-            draft.probe = ProbeResult(
-                True,
-                models=(cli_backend.default_model,),
-                detail=f"已检测到本机 {cli_backend.label}（{cli_backend.executable}），将复用官方 CLI 登录态",
-            )
-            self._push_connect_step("model")
-            self._render_connect_model()
             return
         if action == "local":
             srv: DetectedLocalServer = payload
@@ -812,19 +765,11 @@ class _ConnectMixin:
             draft.base_url = preset.base_url
             draft.default_model = preset.model
             draft.default_env_name = preset.api_key_env or "OPENAI_API_KEY"
-            if preset.auth_type == "cli":
-                draft.auth_type = "cli"
-                draft.cred_method = "cli"
-                draft.base_url = None
-                self._push_connect_step("probing")
-                self._start_connect_probe()
-            elif preset.auth_type == "none":
+            if preset.auth_type == "none":
                 draft.auth_type = "none"
                 draft.cred_method = "none"
                 self._push_connect_step("base_url")
                 self._render_connect_base_url()
-            elif preset.auth_type == "github-copilot":
-                self._start_connect_oauth("copilot")
             else:
                 draft.auth_type = "api_key"
                 self._push_connect_step("credential")
@@ -834,6 +779,23 @@ class _ConnectMixin:
             draft.kind = "custom"
             self._push_connect_step("custom_protocol")
             self._render_connect_custom_protocol()
+            return
+        if action == "custom_relay":
+            draft.kind = "custom"
+            draft.protocol = str(payload)
+            draft.name = NAMES[draft.protocol]
+            self._push_connect_step("base_url")
+            self._render_connect_base_url()
+            return
+        if action == "custom_local":
+            draft.kind = "custom"
+            draft.protocol = "openai-chat-completions"
+            draft.name = "local"
+            draft.base_url = "http://127.0.0.1:11434/v1"
+            draft.auth_type = "none"
+            draft.cred_method = "none"
+            self._push_connect_step("base_url")
+            self._render_connect_base_url()
             return
         if action == "protocol":
             draft.protocol = payload

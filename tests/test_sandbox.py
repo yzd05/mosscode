@@ -70,9 +70,6 @@ def fake_backend(monkeypatch, box, output="inside"):
     return calls
 
 
-# Configuration ---------------------------------------------------------------------------------
-
-
 def test_sandbox_configuration(tmp_path):
     parsed = settings(tmp_path, mode="on", allow_write=["D:/cache"], deny_read=["~/secrets"], allow_unsandboxed="never")
     assert parsed.sandbox == SandboxConfig(
@@ -137,10 +134,9 @@ def test_a_project_file_can_tighten_the_sandbox(tmp_path):
     home, repo = tmp_path / "home", tmp_path / "repo"
     tighter = {"mode": "on", "allow_unsandboxed": "never", "network": "none", "deny_read": ["~/more"]}
     project = write_config(repo / ".mosscode" / "config.yaml", sandbox=tighter, command_env={"drop": ["EXTRA"]})
-    loaded = load_settings(project, home)  # No user file: its defaults are the base.
+    loaded = load_settings(project, home)
     assert loaded.sandbox == SandboxConfig("on", deny_read=("~/more",), allow_unsandboxed="never", network="none")
     assert loaded.command_env_drop == ("EXTRA",) and loaded.ignored == () and project_notice(loaded) is None
-    # Repeating what the user already allows is not a widening.
     write_config(home / ".mosscode" / "config.yaml", sandbox={"allow_write": ["D:/cache"], "backend": "token"})
     same = write_config(repo / ".mosscode" / "config.yaml", sandbox={"allow_write": ["D:/cache"], "backend": "token"})
     assert load_settings(same, home).ignored == ()
@@ -157,7 +153,6 @@ def test_a_project_file_is_recognised_however_it_is_named(tmp_path, monkeypatch)
     for path in paths:
         loaded = load_settings(path, home)
         assert loaded.sandbox.allow_write == () and loaded.ignored == ("sandbox.allow_write",), path
-    # Without a user file nothing in the project's file is taken as the user's word.
     assert load_settings(project).sandbox.allow_write == ()
 
 
@@ -187,9 +182,6 @@ def test_doctor_lists_the_project_keys_that_were_ignored(tmp_path):
     write_config(repo / ".mosscode" / "config.yaml", sandbox={"allow_write": ["/"]})
     items = check_config(cwd=repo, home=home)
     assert [item.level for item in items if "sandbox.allow_write" in item.text] == [WARN]
-
-
-# Policy -------------------------------------------------------------------------------------------
 
 
 def test_policy_writes_the_project_and_temp_and_protects_control_files(tmp_path):
@@ -230,7 +222,6 @@ def test_secrets_are_unreadable_where_a_grant_reaches_them(tmp_path):
         (home / ".aws").resolve(),
         (root / "config.yaml").resolve(),
     }
-    # Nothing to refuse where nothing is granted, and a missing path is not listed.
     narrow = policy_for(root, SandboxConfig(), tmp_path / "temp", home=home)
     assert narrow.deny_read == ()
 
@@ -254,11 +245,7 @@ def test_readable_roots_follow_path_shims_and_virtual_environments(tmp_path, mon
     found = readable_roots(root, home=home)
     for expected in (tool / "bin", tool, scoop / "shims", app, base):
         assert expected.resolve() in found
-    # The home folder and drive roots are never granted whole, even when listed in PATH.
     assert home.resolve() not in found and Path(tmp_path.anchor).resolve() not in found
-
-
-# Backend requests -------------------------------------------------------------------------------
 
 
 def test_mxc_request_shape(tmp_path):
@@ -274,13 +261,12 @@ def test_mxc_request_shape(tmp_path):
     request = windows_mxc.request("cmd /c echo hi", root, {"A": "1"}, policy)
     assert request["version"] == "1.0.0" and request["containment"] == "processcontainer"
     assert request["network"]["egress"]["default"] == "deny"
-    assert request["network"]["ingress"]["hostLoopback"] == "deny"  # A local proxy would be a way out.
+    assert request["network"]["ingress"]["hostLoopback"] == "deny"
     assert request["ui"]["disable"] is False and request["ui"]["clipboard"] == "none"
     assert request["telemetry"] == {"enabled": False}
     assert request["process"]["env"] == ["A=1"]
     filesystem = request["filesystem"]
     assert filesystem["readwritePaths"] == [str(root)]
-    # A protected path that does not exist cannot be listed; it is watched instead.
     assert filesystem["readonlyPaths"] == [str(tmp_path / "tools"), str(root / ".mosscode")]
     assert filesystem["deniedPaths"] == [str(tmp_path / "secret")]
 
@@ -294,10 +280,9 @@ def test_prepare_wraps_the_command_and_cleans_up(tmp_path, isolated_home, monkey
     request = Path(prepared.argv[1])
     assert prepared.argv[0] == "wxc-exec.exe"
     assert request.parent == isolated_home / ".mosscode" / "sandbox" / "requests"
-    assert "HTTPS_PROXY" not in prepared.env  # With the network off, a proxy is the only way out.
+    assert "HTTPS_PROXY" not in prepared.env
     data = json.loads(request.read_text(encoding="utf-8"))
     assert "A=1" in data["process"]["env"] and data["process"]["commandLine"] == 'cmd /c "echo hi"'
-    # git creates hooks/ lazily; making it now lets the backend hold it read-only.
     assert (root / ".git" / "hooks").is_dir()
     assert str((root / ".git" / "hooks").resolve()) in data["filesystem"]["readonlyPaths"]
     assert root.resolve() / ".mosscode" in prepared.watched
@@ -306,7 +291,7 @@ def test_prepare_wraps_the_command_and_cleans_up(tmp_path, isolated_home, monkey
     notes = prepared.finish()
     assert not request.exists() and not (root / ".mosscode").exists()
     assert len(notes) == 1 and ".mosscode" in notes[0]
-    assert prepared.finish() == notes  # Idempotent.
+    assert prepared.finish() == notes
 
 
 async def test_run_process_finishes_the_backend_even_when_the_command_fails(tmp_path, monkeypatch):
@@ -330,7 +315,7 @@ async def test_run_process_finishes_the_backend_even_when_the_command_fails(tmp_
     details = await run_process(["x"], tmp_path, check=False, confined=True, sandbox_root=tmp_path)
     assert details["stdout"].strip() == "ok"
     assert details["sandbox"] == {"writable": [str(tmp_path)], "notes": [], "network": "none", "backend": "mxc"}
-    json.dumps(details)  # Details are stored with the session.
+    json.dumps(details)
 
 
 def test_explain_only_when_the_output_looks_like_a_block():
@@ -343,7 +328,6 @@ def test_explain_only_when_the_output_looks_like_a_block():
         {**details, "stderr": "Rename-Item : 对路径“F:\\p\\.git”的访问被拒绝。\n    + CategoryInfo : WriteError"}
     )
     assert explain({**details, "stderr": "touch: cannot touch '/home/u/x': Read-only file system"})
-    # PowerShell exits 0 after a denied cmdlet; only stderr counts then.
     assert explain({**details, "exit_code": 0})
     assert explain({**details, "exit_code": 0, "stdout": "Access is denied.", "stderr": ""}) == ""
     assert explain({**details, "exit_code": None}) == ""
@@ -354,9 +338,6 @@ def test_startup_failure_reports_the_launcher_error():
     message = startup_failure({"exit_code": 4294967295, "stderr": stderr})
     assert "backend_error" in message and "/sandbox off" in message
     assert startup_failure({"exit_code": 1, "stderr": "Access is denied."}) == ""
-
-
-# Approvals ----------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("mode", ["default", "acceptEdits", "bypassPermissions"])
@@ -431,7 +412,6 @@ async def test_commands_are_refused_when_the_sandbox_cannot_run(tmp_path, monkey
     reg = registry(tmp_path, "bypassPermissions")
     result = await reg.execute(command("echo x"))
     assert result.code == "sandbox_unavailable" and "/sandbox off" in result.output
-    # The user's own ! commands are theirs to run.
     tool = reg.get("execute_command")
     assert reg.refusal(tool, tool.validate_arguments({"command": "echo x"})) is None
 
@@ -453,14 +433,13 @@ def test_the_command_tool_describes_the_sandbox_only_when_it_is_on(tmp_path, mon
     tool = registry(tmp_path).get("execute_command")
     assert "outside_sandbox" in json.dumps(tool.params_model.model_json_schema())
     assert any("outside_sandbox" in line for line in tool.prompt_guidelines)
-    if WINDOWS:  # Git Bash cannot start in an MXC container.
+    if WINDOWS:
         assert tool.command_shell.kind == "powershell"
 
 
 def test_the_model_is_told_who_can_reach_a_server_started_in_the_sandbox(tmp_path, monkeypatch):
     turn_on(monkeypatch)
     guidance = " ".join(registry(tmp_path).get("execute_command").prompt_guidelines)
-    # MXC: not even the command that started the server can connect to it.
     assert "命令不能连接本机端口（包括它自己启动的服务器）" in guidance and "访问服务器的命令也是" in guidance
     monkeypatch.setattr(turn_on(monkeypatch), "_detect", lambda: Status("full", "bubblewrap", ""))
     guidance = " ".join(registry(tmp_path).get("execute_command").prompt_guidelines)
@@ -474,7 +453,6 @@ def test_a_refused_loopback_socket_points_at_the_sandbox():
     assert "它自己启动的服务器" in hint and "outside_sandbox" in hint
     english = "[WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions"
     assert explain({**details, "stderr": english})
-    # The restricted token does not touch the network, so it says nothing about ports.
     assert "本机端口" not in explain({**details, "sandbox": {"writable": ["F:/p"], "backend": "token"}})
 
 
@@ -484,16 +462,6 @@ def test_status_badge(monkeypatch):
     assert sandbox.badge() == "沙箱"
     turn_on(monkeypatch, state="unavailable")
     assert sandbox.badge() == "沙箱不可用"
-
-
-def test_team_members_inherit_a_sandbox_override(tmp_path, monkeypatch):
-    from mosscode.teams.backends import member_arguments
-
-    assert "--sandbox" not in member_arguments(tmp_path, "a") and "--no-sandbox" not in member_arguments(tmp_path, "a")
-    sandbox.configure(SandboxConfig(), override=True)
-    assert member_arguments(tmp_path, "a")[-1] == "--sandbox"
-    sandbox.configure(SandboxConfig(mode="on"), override=False)
-    assert member_arguments(tmp_path, "a")[-1] == "--no-sandbox"
 
 
 def test_command_line_flags():
@@ -523,10 +491,7 @@ def test_doctor_reports_the_sandbox(tmp_path, monkeypatch):
     assert "bubblewrap（/usr/bin/bwrap），写入、读取和网络都由系统强制，自检通过" in items[1].text
 
 
-# The real backend ---------------------------------------------------------------------------------
-
-
-@functools.cache  # Looked up once: tests replace the home folder, which is one of the places it is found in.
+@functools.cache
 def wxc_exec() -> Path | None:
     configured = os.environ.get("MOSSCODE_TEST_WXC")
     return Path(configured).resolve() if configured else windows_mxc.find(None)
@@ -545,7 +510,6 @@ async def test_mxc_enforces_the_boundaries(tmp_path, isolated_home):
     (root / ".git").mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    # Fully offline; the proxy mode has its own test (where DNS lookups still work, see docs).
     box = sandbox.configure(SandboxConfig(mode="on", wxc_exec=str(wxc_exec()), network="none"))
     assert box.status().state == "full", box.status().reason
     reg = registry(root)
@@ -577,7 +541,7 @@ async def test_mxc_enforces_the_boundaries(tmp_path, isolated_home):
         assert expected in result.output, result.output
     assert (root / "inside.txt").exists() and not (outside / "x.txt").exists()
     assert (root / ".mosscode" / "permissions.yaml").read_text(encoding="utf-8") == "allow: []\n"
-    assert not list(requests.glob("*.json"))  # The request is removed after the command.
+    assert not list(requests.glob("*.json"))
 
 
 @needs_mxc
@@ -592,9 +556,6 @@ async def test_mxc_removes_protected_paths_a_command_created(tmp_path, isolated_
     assert "已删除" in result.output and len(sandbox.current().events) == 2
 
 
-# The first-start hint -----------------------------------------------------------------------------
-
-
 def test_the_first_start_hint_is_shown_once(isolated_home):
     box = sandbox.Sandbox(SandboxConfig())
     assert sandbox.first_start_hint(box, None) == sandbox.FIRST_START_HINT
@@ -606,7 +567,6 @@ def test_the_first_start_hint_is_shown_once(isolated_home):
 def test_someone_who_chose_a_sandbox_setting_is_not_told(mode, override):
     box = sandbox.Sandbox(SandboxConfig(mode=mode), enabled=override)
     assert sandbox.first_start_hint(box, override) is None
-    # Counted as seen: turning the sandbox off later does not bring the hint back.
     assert sandbox.first_start_hint(sandbox.Sandbox(SandboxConfig()), None) is None
 
 
@@ -633,7 +593,7 @@ def test_a_headless_run_leaves_the_hint_for_the_interface(tmp_path, monkeypatch,
     monkeypatch.setattr(cli, "create_provider", stop)
     with pytest.raises(RuntimeError):
         cli.main(["--config", str(path), "-p", "hi"])
-    assert not (isolated_home / ".mosscode" / sandbox.HINT_MARKER).exists()  # -p has no startup area.
+    assert not (isolated_home / ".mosscode" / sandbox.HINT_MARKER).exists()
 
 
 def test_the_interface_shows_the_hint_at_the_first_start_only(tmp_path, monkeypatch):

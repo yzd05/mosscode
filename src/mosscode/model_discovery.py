@@ -18,17 +18,17 @@ from urllib.parse import urlsplit, urlunsplit
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
-from .cli_providers import (
-    CLI_BINARIES,
-    CLI_DEFAULT_MODELS,
-    CLI_INSTALL_HINTS,
-    CLI_LABELS,
-    CLI_PROTOCOLS,
-    resolve_cli_executable,
+from .config import (
+    ALIASES,
+    OFFICIAL,
+    ConfigError,
+    is_loopback_url,
+    load_settings,
+    normalize_model_id,
+    render_config,
 )
-from .config import ALIASES, OFFICIAL, ConfigError, is_loopback_url, load_settings, render_config
 from .paths import mosscode_home
-from .redaction import COPILOT_URL_ERROR, is_approved_copilot_url, is_cleartext_remote_credential_url, redact
+from .redaction import is_cleartext_remote_credential_url, redact
 
 LOCAL_SERVERS: tuple[tuple[str, str, str, str], ...] = (
     ("ollama", "Ollama", "http://127.0.0.1:11434/v1", "http://127.0.0.1:11434/api/tags"),
@@ -37,8 +37,29 @@ LOCAL_SERVERS: tuple[tuple[str, str, str, str], ...] = (
 MAX_RECENT_MODELS = 12
 PREFS_FILE = "model_prefs.json"
 PREFS_LOCK = "model_prefs.json.lock"
+LIVE_MODELS_FILE = "live_models.json"
+LIVE_MODELS_LOCK = "live_models.json.lock"
+LIVE_MODELS_TTL_SECS = 3600.0
 ANTHROPIC_VERSION = "2023-06-01"
 CONFIG_LOCK_TIMEOUT = 10.0
+
+_NON_CHAT_LIVE_MODEL_RE = re.compile(
+    r"(^ft:|(?:^|[-_/])(whisper|tts|embedding|embeddings|text-embedding|gemini-embedding|embedding-gecko|"
+    r"dall-e|imagen|veo|chirp|lyria|moderation|omni-moderation|babbage|davinci|aqa|rerank|realtime|transcribe|"
+    r"deep-research|learnlm|chat-bison|text-bison|codechat-bison|robotics|computer-use)(?:$|[-_/.0-9:])|"
+    r"-audio-preview\b|-realtime-preview\b)",
+    re.IGNORECASE,
+)
+
+
+def filter_chat_model_ids(models: Any) -> tuple[str, ...]:
+    """Filter obvious non-chat / embedding / audio / image-gen endpoints out of live `/models` responses."""
+    raw = [str(m).strip() for m in (models or ()) if isinstance(m, str) and str(m).strip()]
+    if not raw:
+        return ()
+    deduped = tuple(dict.fromkeys(raw))
+    chat = tuple(mid for mid in deduped if not _NON_CHAT_LIVE_MODEL_RE.search(mid))
+    return chat if chat else deduped
 
 
 @dataclass(frozen=True)
@@ -74,7 +95,11 @@ class ModelPrefs:
 
 def model_key(provider_name: str, model: str) -> str:
     """Collision-free canonical preference key keeping provider and model identities separate."""
-    return json.dumps([provider_name, model], ensure_ascii=False, separators=(",", ":"))
+    norm_model = normalize_model_id(
+        model,
+        preset="gemini" if provider_name.strip().lower() == "gemini" else None,
+    )
+    return json.dumps([provider_name, norm_model], ensure_ascii=False, separators=(",", ":"))
 
 
 def fuzzy_score(query: str, text: str) -> int | None:
@@ -97,7 +122,6 @@ def fuzzy_score(query: str, text: str) -> int | None:
             continue
         idx = haystack.find(token)
         if idx != -1:
-            # Prefer matches at start or after a separator ('/', '-', '_', ' ').
             boundary = 300_000 if idx == 0 or haystack[idx - 1] in "/-_ ." else 0
             literal_total += 200_000 + boundary - min(idx, 1000)
             continue
@@ -119,7 +143,6 @@ def fuzzy_score(query: str, text: str) -> int | None:
         subseq_total += min(10_000, max(1, sub_score - min(pos, 100)))
     if all_literal:
         return 10_000_000 + literal_total
-    # Cap mixed/subsequence score strictly below all-literal matches.
     return min(9_000_000, subseq_total + min(literal_total, 5_000_000))
 
 
@@ -145,7 +168,7 @@ def _ollama_tags_url(base_url: str | None) -> str | None:
     return None
 
 
-def _parse_model_ids(payload: Any) -> tuple[str, ...]:
+def _parse_model_ids(payload: Any, *, url: str = "") -> tuple[str, ...]:
     if not isinstance(payload, dict):
         return ()
     raw_items = payload.get("data")
@@ -153,6 +176,7 @@ def _parse_model_ids(payload: Any) -> tuple[str, ...]:
         raw_items = payload.get("models")
     if not isinstance(raw_items, list):
         return ()
+    strip_google_prefix = "generativelanguage.googleapis.com" in url.lower()
     seen: dict[str, None] = {}
     for entry in raw_items:
         if isinstance(entry, dict):
@@ -161,8 +185,12 @@ def _parse_model_ids(payload: Any) -> tuple[str, ...]:
             mid = entry
         else:
             mid = None
-        if isinstance(mid, str) and mid.strip():
-            seen.setdefault(mid.strip(), None)
+        if isinstance(mid, str):
+            cleaned = mid.strip()
+            if (strip_google_prefix or cleaned.startswith("models/gemini")) and cleaned.startswith("models/"):
+                cleaned = cleaned.removeprefix("models/")
+            if cleaned:
+                seen.setdefault(cleaned, None)
     return tuple(seen)
 
 
@@ -175,38 +203,15 @@ async def probe_provider(
     headers: Mapping[str, str] | None = None,
     timeout: float = 8.0,
     transport: Any = None,
-    which: Any = None,
 ) -> ProbeResult:
-    """Probe provider connectivity and discover available model IDs via GET /models or local CLI lookup."""
-    protocol = ALIASES.get(protocol, protocol)
-    if protocol in CLI_PROTOCOLS or auth_type == "cli":
-        if protocol not in CLI_PROTOCOLS:
-            return ProbeResult(
-                False, error="auth_type: cli 仅用于 CLI 代理协议（cli-claude / cli-codex / cli-gemini）。"
-            )
-        if auth_type != "cli":
-            return ProbeResult(False, error="CLI 代理协议必须使用 auth_type: cli。")
-        if base_url:
-            return ProbeResult(False, error="CLI 代理协议通过本机官方 CLI 执行，不支持配置 base_url。")
-        resolver = resolve_cli_executable if which is None else which
-        binary = CLI_BINARIES[protocol]
-        executable = resolver(binary)
-        if not executable or not Path(executable).is_absolute():
-            return ProbeResult(False, error=f"PATH 绝对目录中未找到官方命令 {binary}；{CLI_INSTALL_HINTS[protocol]}。")
-        return ProbeResult(
-            True,
-            models=(CLI_DEFAULT_MODELS[protocol],),
-            detail=f"已检测到本机 {CLI_LABELS[protocol]}（{executable}），将复用官方 CLI 登录态",
-        )
-
+    """Probe provider connectivity and discover available model IDs via GET /models."""
     import httpx
 
+    protocol = ALIASES.get(protocol, protocol)
     if protocol not in OFFICIAL:
         return ProbeResult(False, error=f"不支持的协议：{protocol}")
     if auth_type == "none" and not is_loopback_url(base_url):
         return ProbeResult(False, error="auth_type: none 仅允许用于本机回环地址。")
-    if auth_type == "github-copilot" and base_url is not None and not is_approved_copilot_url(base_url):
-        return ProbeResult(False, error=COPILOT_URL_ERROR)
     try:
         url = _models_url(protocol, base_url)
     except ValueError as exc:
@@ -229,29 +234,7 @@ async def probe_provider(
         )
     resolved_base_url: str | None = None
     if auth_type != "none" and api_key:
-        if auth_type == "github-copilot":
-            from .auth import COPILOT_HEADERS, AuthError, exchange_copilot_session_token_async
-
-            for hk, hv in COPILOT_HEADERS:
-                req_headers.setdefault(hk, hv)
-            try:
-                session_token, _, endpoint = await exchange_copilot_session_token_async(
-                    api_key,
-                    timeout=timeout,
-                    transport=transport,
-                )
-            except AuthError as exc:
-                return ProbeResult(False, error=str(exc))
-            target_base = base_url or endpoint
-            if not is_approved_copilot_url(target_base):
-                return ProbeResult(False, error=COPILOT_URL_ERROR)
-            resolved_base_url = target_base
-            try:
-                url = _models_url(protocol, target_base)
-            except ValueError as exc:
-                return ProbeResult(False, error=str(exc))
-            req_headers["Authorization"] = f"Bearer {session_token}"
-        elif protocol == "anthropic-messages":
+        if protocol == "anthropic-messages":
             req_headers.setdefault("anthropic-version", ANTHROPIC_VERSION)
             if auth_type == "bearer":
                 req_headers["Authorization"] = f"Bearer {api_key}"
@@ -260,10 +243,6 @@ async def probe_provider(
         else:
             req_headers["Authorization"] = f"Bearer {api_key}"
 
-    if auth_type == "github-copilot" and not is_approved_copilot_url(url):
-        return ProbeResult(False, error=COPILOT_URL_ERROR)
-
-    # Never auto-follow redirects and never route loopback probes through environment proxies.
     trust_env = auth_type != "none" and not is_loopback_url(url)
     started = time.perf_counter()
     try:
@@ -291,7 +270,7 @@ async def probe_provider(
                 )
             if response.status_code == 200:
                 try:
-                    models = _parse_model_ids(response.json())
+                    models = _parse_model_ids(response.json(), url=url)
                 except ValueError:
                     models = ()
                 if not models and (tags_url := _ollama_tags_url(base_url)):
@@ -311,7 +290,6 @@ async def probe_provider(
                     resolved_base_url=resolved_base_url,
                 )
             if response.status_code in {404, 405, 501}:
-                # Some compatible relays do not expose /models even though chat completions work.
                 tags_url = _ollama_tags_url(base_url)
                 if tags_url:
                     try:
@@ -388,17 +366,28 @@ class ModelPrefsStore:
     def _parse_key_list(raw_items: Any) -> tuple[str, ...]:
         if not isinstance(raw_items, list):
             return ()
-        out: list[str] = []
+        seen: dict[str, None] = {}
         for item in raw_items:
             if isinstance(item, str) and item.strip():
-                out.append(item)
+                try:
+                    parsed = json.loads(item)
+                except ValueError:
+                    parsed = None
+                if (
+                    isinstance(parsed, list)
+                    and len(parsed) == 2
+                    and all(isinstance(part, str) and part.strip() for part in parsed)
+                ):
+                    seen.setdefault(model_key(parsed[0], parsed[1]), None)
+                else:
+                    seen.setdefault(item, None)
             elif (
                 isinstance(item, list)
                 and len(item) == 2
                 and all(isinstance(part, str) and part.strip() for part in item)
             ):
-                out.append(model_key(item[0], item[1]))
-        return tuple(out)
+                seen.setdefault(model_key(item[0], item[1]), None)
+        return tuple(seen)
 
     def _read_unlocked(self) -> ModelPrefs:
         if not self.path.is_file():
@@ -456,12 +445,178 @@ class ModelPrefsStore:
             self._write_unlocked(ModelPrefs(favorites=prefs.favorites, recent=tuple(recent)))
 
 
+class LiveModelCacheStore:
+    """Atomic, file-locked user-level cache of live `/models` lists for Terminal `/model`."""
+
+    def __init__(self, home: Path | None = None) -> None:
+        base = mosscode_home(home)
+        self.path = base / LIVE_MODELS_FILE
+        self._lock_path = base / LIVE_MODELS_LOCK
+
+    @staticmethod
+    def endpoint_key(protocol: str, base_url: str | None) -> str:
+        proto = ALIASES.get(protocol, protocol)
+        target = (base_url or OFFICIAL.get(proto, "") or "").strip().rstrip("/").lower()
+        return f"{proto}|{target}"
+
+    def _read_unlocked(self) -> dict[str, dict[str, Any]]:
+        if not self.path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        providers = raw.get("providers")
+        return providers if isinstance(providers, dict) else {}
+
+    def _write_unlocked(self, providers: dict[str, dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"version": 1, "providers": providers}, ensure_ascii=False, indent=2)
+        tmp = self.path.with_name(f".{self.path.name}.{secrets.token_hex(4)}.tmp")
+        try:
+            tmp.write_text(payload + "\n", encoding="utf-8")
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def get_entry(
+        self,
+        provider_name: str,
+        protocol: str,
+        base_url: str | None,
+    ) -> tuple[tuple[str, ...], float] | None:
+        from .catalog import _version_sort_key
+
+        providers = self._read_unlocked()
+        item = providers.get(provider_name)
+        if not isinstance(item, dict):
+            return None
+        if item.get("endpoint") != self.endpoint_key(protocol, base_url):
+            return None
+        models = tuple(sorted(filter_chat_model_ids(item.get("models")), key=_version_sort_key))
+        if not models:
+            return None
+        raw_ts = item.get("updated_at")
+        updated_at = float(raw_ts) if isinstance(raw_ts, (int, float)) else 0.0
+        return models, updated_at
+
+    def get_models(self, provider_name: str, protocol: str, base_url: str | None) -> tuple[str, ...]:
+        entry = self.get_entry(provider_name, protocol, base_url)
+        return entry[0] if entry is not None else ()
+
+    def is_fresh(
+        self,
+        provider_name: str,
+        protocol: str,
+        base_url: str | None,
+        *,
+        ttl: float = LIVE_MODELS_TTL_SECS,
+    ) -> bool:
+        entry = self.get_entry(provider_name, protocol, base_url)
+        return entry is not None and (time.time() - entry[1]) < ttl
+
+    def save_models(
+        self,
+        provider_name: str,
+        protocol: str,
+        base_url: str | None,
+        models: Any,
+    ) -> tuple[str, ...]:
+        from .catalog import _version_sort_key
+
+        cleaned = tuple(sorted(filter_chat_model_ids(models), key=_version_sort_key))
+        if not provider_name or not cleaned:
+            return ()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(self._lock_path), timeout=CONFIG_LOCK_TIMEOUT):
+            providers = dict(self._read_unlocked())
+            providers[provider_name] = {
+                "endpoint": self.endpoint_key(protocol, base_url),
+                "models": list(cleaned),
+                "updated_at": time.time(),
+            }
+            self._write_unlocked(providers)
+        return cleaned
+
+    def remove_provider(self, provider_name: str) -> None:
+        if not provider_name or not self.path.is_file():
+            return
+        with suppress(OSError, FileLockTimeout):
+            with FileLock(str(self._lock_path), timeout=CONFIG_LOCK_TIMEOUT):
+                providers = dict(self._read_unlocked())
+                if provider_name in providers:
+                    providers.pop(provider_name, None)
+                    self._write_unlocked(providers)
+
+
+async def probe_configured_provider_models(
+    provider: Any,
+    *,
+    home: Path | None = None,
+    vault: Any = None,
+    transport: Any = None,
+    timeout: float = 6.0,
+) -> ProbeResult:
+    """Query a configured API/local provider's live `/models` endpoint and persist to `LiveModelCacheStore`."""
+    from .catalog import _version_sort_key
+    from .credentials import KeyringError, keyring_get, remember
+
+    if getattr(provider, "follow", None):
+        return ProbeResult(False, error="该提供方由跟随配置管理模型列表。")
+
+    api_key: str | None = None
+    if provider.auth_type != "none":
+        if provider.api_key_env:
+            api_key = os.environ.get(provider.api_key_env) or None
+        elif provider.api_key_keyring:
+            try:
+                if vault is not None and callable(getattr(vault, "get", None)):
+                    api_key = vault.get(provider.api_key_keyring)
+                else:
+                    api_key = keyring_get(provider.api_key_keyring)
+            except (KeyringError, OSError) as exc:
+                return ProbeResult(False, error=redact(f"无法读取凭据：{exc}"))
+        else:
+            api_key = provider.api_key or None
+        remember(api_key)
+        if not api_key:
+            return ProbeResult(False, error="未找到可用凭据，无法拉取实时模型列表。")
+
+    res = await probe_provider(
+        provider.protocol,
+        provider.base_url,
+        api_key,
+        auth_type=provider.auth_type,
+        headers=provider.headers,
+        timeout=timeout,
+        transport=transport,
+    )
+    if not res.ok or not res.models:
+        return ProbeResult(
+            False,
+            latency_ms=res.latency_ms,
+            status_code=res.status_code,
+            error=redact(res.error or "服务商未返回实时模型列表。"),
+        )
+    ordered = tuple(sorted(filter_chat_model_ids(res.models), key=_version_sort_key))
+    saved = LiveModelCacheStore(home).save_models(provider.name, provider.protocol, provider.base_url, ordered)
+    return ProbeResult(
+        True,
+        models=saved or ordered,
+        latency_ms=res.latency_ms,
+        detail=f"已从服务端实时拉取 {len(saved or ordered)} 个可用模型",
+        status_code=res.status_code,
+        resolved_base_url=res.resolved_base_url,
+    )
+
+
 def _replace_default_in_text(original: str, provider_name: str, model: str | None) -> str | None:
     """Update `default_provider` (and optionally a non-follow provider's `model`) while preserving YAML comments."""
     newline = "\r\n" if "\r\n" in original else "\n"
     lines = original.splitlines()
 
-    # 1. Update or insert top-level default_provider.
     updated_default = False
     for idx, line in enumerate(lines):
         match = re.match(r"^default_provider:\s*([^#\r\n]*?)(\s*#.*)?$", line)
@@ -474,7 +629,6 @@ def _replace_default_in_text(original: str, provider_name: str, model: str | Non
         insert_at = next((i for i, line in enumerate(lines) if re.match(r"^providers:\s*(#.*)?$", line)), 0)
         lines.insert(insert_at, f"default_provider: {provider_name}")
 
-    # 2. Optionally update the target provider's `model:` inside block-style providers list.
     if model is not None:
         start = next((i for i, line in enumerate(lines) if re.match(r"^providers:\s*(#.*)?$", line)), None)
         if start is None:
@@ -511,12 +665,10 @@ def _replace_default_in_text(original: str, provider_name: str, model: str | Non
         replaced_model = False
         for seg_start, seg_end, base_indent in entry_ranges:
             block_text = "\n".join(lines[seg_start:seg_end])
-            # Match `name: <provider_name>` (quoted or unquoted).
             name_pat = rf"(?:^|\n)[ ]{{{base_indent}}}(?:-\s+|\s+)name:\s*['\"]?{re.escape(provider_name)}['\"]?\s*(?:#.*)?(?:\n|$)"
             if not re.search(name_pat, block_text):
                 continue
             if re.search(rf"(?:^|\n)[ ]{{{base_indent}}}(?:-\s+|\s+)follow:\s*", block_text):
-                # Do not override model on a follow provider unless explicitly written.
                 replaced_model = True
                 break
             field_indent = " " * (base_indent + 2)
@@ -528,7 +680,6 @@ def _replace_default_in_text(original: str, provider_name: str, model: str | Non
                     replaced_model = True
                     break
             if not replaced_model:
-                # Preset entry without explicit model line: insert right after the `- ` start line.
                 lines.insert(seg_start + 1, f"{field_indent}model: {model}")
                 replaced_model = True
             break
@@ -655,6 +806,14 @@ def set_default_model(
         )
         if target_entry is None:
             return False, f"配置文件中没有名为 {provider_name} 的 Provider。"
+        entry_preset = target_entry.get("preset") if isinstance(target_entry.get("preset"), str) else None
+        entry_url = target_entry.get("base_url") if isinstance(target_entry.get("base_url"), str) else None
+        if model:
+            model = normalize_model_id(model, preset=entry_preset, base_url=entry_url)
+        elif isinstance(target_entry.get("model"), str):
+            healed = normalize_model_id(target_entry["model"], preset=entry_preset, base_url=entry_url)
+            if healed != target_entry["model"]:
+                model = healed
         expected = dict(loaded)
         expected["default_provider"] = provider_name
         updated_providers = []
@@ -726,7 +885,7 @@ def insert_provider_text(original: str, provider: dict[str, Any]) -> str | None:
         depth = len(line) - len(stripped)
         if indent is None:
             if not stripped.startswith("- "):
-                return None  # A flow sequence or something unexpected: leave it to the fallback.
+                return None
             indent = depth
         if depth > indent or (depth == indent and stripped.startswith("- ")):
             last = index
@@ -818,6 +977,12 @@ def save_provider_entry(
             raise ConfigError("配置文件正在被其他进程修改，请稍后重试。") from None
 
         entry = dict(provider)
+        if isinstance(entry.get("model"), str):
+            entry["model"] = normalize_model_id(
+                entry["model"],
+                preset=entry.get("preset") if isinstance(entry.get("preset"), str) else None,
+                base_url=entry.get("base_url") if isinstance(entry.get("base_url"), str) else None,
+            )
         extra_taken = set(extra_taken_names or ())
         if not path.exists():
             original_name = str(entry["name"])
@@ -825,7 +990,6 @@ def save_provider_entry(
                 entry["name"] = _unique(original_name, extra_taken)
                 if "api_key_keyring" in entry and str(entry["api_key_keyring"]) == original_name:
                     entry["api_key_keyring"] = str(entry["name"])
-            # Validate draft BEFORE consulting or writing the credential backend.
             tmp = _stage_new(entry)
             stored_keyring: str | None = None
             if pending_key is not None:
@@ -894,7 +1058,6 @@ def save_provider_entry(
             )
             entry["api_key_keyring"] = _unique(keyring_base, taken)
 
-        # Validate candidate YAML BEFORE consulting or writing the credential store.
         tmp, kept = _stage_append(original, loaded, entry)
         stored_keyring = None
         if pending_key is not None:
@@ -940,3 +1103,285 @@ def save_provider_entry(
                 tmp.unlink(missing_ok=True)
             raise
         return path, str(entry["name"])
+
+
+def remove_provider_entry(
+    config_path: Path,
+    provider_name: str,
+    *,
+    home: Path | None = None,
+    lock_timeout: float = CONFIG_LOCK_TIMEOUT,
+) -> tuple[bool, str]:
+    """Atomically remove one named provider from `config_path` (resetting to unconfigured if it was the last one)."""
+    import yaml
+
+    if not config_path.is_file():
+        return False, f"配置文件不存在：{config_path}"
+    lock = FileLock(str(config_lock_path(config_path)), timeout=lock_timeout)
+    try:
+        lock.acquire()
+    except FileLockTimeout:
+        return False, "配置文件正在被其他进程修改，请稍后重试。"
+    except OSError as exc:
+        return False, f"无法打开配置锁文件：{exc}"
+    try:
+        try:
+            original = config_path.read_text(encoding="utf-8")
+            loaded = yaml.safe_load(original)
+        except (OSError, yaml.YAMLError, UnicodeError) as exc:
+            return False, f"无法读取配置文件：{exc}"
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("providers"), list):
+            return False, "配置文件缺少有效的 providers 列表。"
+        providers = list(loaded["providers"])
+        remaining = [item for item in providers if not (isinstance(item, dict) and item.get("name") == provider_name)]
+        if len(remaining) == len(providers):
+            return False, f"配置文件中没有名为 {provider_name} 的 Provider。"
+
+        backup = config_path.with_name(config_path.name + ".bak")
+        if not remaining:
+            try:
+                write_private_backup(config_path, backup)
+                config_path.unlink(missing_ok=True)
+            except OSError as exc:
+                return False, f"移除最后一个供应商失败：{exc}"
+            LiveModelCacheStore(home).remove_provider(provider_name)
+            return True, f"已移除 {provider_name}（无剩余供应商，已重置为未配置状态，原文件已备份至 {backup.name}）。"
+
+        expected = dict(loaded)
+        expected["providers"] = remaining
+        if expected.get("default_provider") == provider_name:
+            expected.pop("default_provider", None)
+        if expected.get("memory_provider") == provider_name:
+            expected.pop("memory_provider", None)
+        if expected.get("goal_provider") == provider_name:
+            expected.pop("goal_provider", None)
+
+        rendered = (
+            "# MossCode 配置。\n"
+            "# 字段说明见 config.example.yaml；添加或管理供应商：运行 moss setup --add 或 /connect。\n"
+            + yaml.safe_dump(expected, sort_keys=False, allow_unicode=True)
+        )
+        has_plaintext = any(isinstance(item, dict) and "api_key" in item for item in remaining)
+        tmp = config_path.with_name(f".config-{secrets.token_hex(4)}.yaml.tmp")
+        try:
+            write_temp_file(tmp, rendered, private=has_plaintext)
+            load_settings(tmp, home)
+            write_private_backup(config_path, backup)
+            os.replace(tmp, config_path)
+        except (ConfigError, OSError) as exc:
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            return False, f"移除供应商失败：{exc}"
+    finally:
+        lock.release()
+    LiveModelCacheStore(home).remove_provider(provider_name)
+    return True, f"已移除供应商 {provider_name}。"
+
+
+def update_provider_model(
+    config_path: Path,
+    provider_name: str,
+    model: str,
+    *,
+    home: Path | None = None,
+    lock_timeout: float = CONFIG_LOCK_TIMEOUT,
+) -> tuple[bool, str]:
+    """Atomically update `model` on one named provider without changing `default_provider`."""
+    import yaml
+
+    model = model.strip()
+    if not model:
+        return False, "模型名不能为空。"
+    if not config_path.is_file():
+        return False, f"配置文件不存在：{config_path}"
+    lock = FileLock(str(config_lock_path(config_path)), timeout=lock_timeout)
+    try:
+        lock.acquire()
+    except FileLockTimeout:
+        return False, "配置文件正在被其他进程修改，请稍后重试。"
+    except OSError as exc:
+        return False, f"无法打开配置锁文件：{exc}"
+    try:
+        try:
+            original = config_path.read_text(encoding="utf-8")
+            loaded = yaml.safe_load(original)
+        except (OSError, yaml.YAMLError, UnicodeError) as exc:
+            return False, f"无法读取配置文件：{exc}"
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("providers"), list):
+            return False, "配置文件缺少有效的 providers 列表。"
+        found = False
+        updated_providers = []
+        for item in loaded["providers"]:
+            if isinstance(item, dict) and item.get("name") == provider_name:
+                if item.get("follow"):
+                    return False, f"{provider_name} 为跟随外部配置条目，无法直接修改模型。"
+                model = normalize_model_id(
+                    model,
+                    preset=item.get("preset") if isinstance(item.get("preset"), str) else None,
+                    base_url=item.get("base_url") if isinstance(item.get("base_url"), str) else None,
+                )
+                cloned = dict(item)
+                cloned["model"] = model
+                updated_providers.append(cloned)
+                found = True
+            else:
+                updated_providers.append(item)
+        if not found:
+            return False, f"配置文件中没有名为 {provider_name} 的 Provider。"
+
+        expected = {**loaded, "providers": updated_providers}
+        rendered = (
+            "# MossCode 配置。\n"
+            "# 字段说明见 config.example.yaml；添加或管理供应商：运行 moss setup --add 或 /connect。\n"
+            + yaml.safe_dump(expected, sort_keys=False, allow_unicode=True)
+        )
+        has_plaintext = any(isinstance(item, dict) and "api_key" in item for item in updated_providers)
+        tmp = config_path.with_name(f".config-{secrets.token_hex(4)}.yaml.tmp")
+        try:
+            write_temp_file(tmp, rendered, private=has_plaintext)
+            load_settings(tmp, home)
+            write_private_backup(config_path, config_path.with_name(config_path.name + ".bak"))
+            os.replace(tmp, config_path)
+        except (ConfigError, OSError) as exc:
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            return False, f"更新模型失败：{exc}"
+    finally:
+        lock.release()
+    return True, f"已将 {provider_name} 的模型更新为 {model}。"
+
+
+_PRESET_SUGGESTED_MODELS: dict[str, tuple[tuple[str, str], ...]] = {
+    "anthropic": (
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+        ("claude-haiku-5-5", "Claude Haiku 5.5"),
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ("claude-opus-4-6", "Claude Opus 4.6"),
+    ),
+    "openai": (
+        ("gpt-6-sol", "GPT-6 Sol"),
+        ("gpt-5.6", "GPT-5.6"),
+        ("gpt-5.6-sol", "GPT-5.6 Sol"),
+        ("gpt-5.6-terra", "GPT-5.6 Terra"),
+        ("gpt-5", "GPT-5"),
+        ("gpt-5-mini", "GPT-5 Mini"),
+        ("o3", "o3"),
+        ("o4-mini", "o4-mini"),
+    ),
+    "gemini": (
+        ("gemini-4-neon", "Gemini 4 Neon"),
+        ("gemini-4-carbon", "Gemini 4 Carbon"),
+        ("gemini-4-argon", "Gemini 4 Argon"),
+        ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("gemini-3.5-flash", "Gemini 3.5 Flash"),
+        ("gemini-2.5-pro", "Gemini 2.5 Pro"),
+    ),
+    "deepseek": (
+        ("deepseek-v4-pro", "DeepSeek V4 Pro"),
+        ("deepseek-v4-flash", "DeepSeek V4 Flash"),
+        ("deepseek-flash", "DeepSeek Flash"),
+        ("deepseek-chat", "DeepSeek Chat"),
+        ("deepseek-reasoner", "DeepSeek Reasoner"),
+    ),
+    "kimi": (
+        ("kimi-k3.1-pro", "Kimi K3.1 Pro"),
+        ("kimi-k2.7-code", "Kimi K2.7 Code"),
+        ("kimi-k2.6", "Kimi K2.6"),
+        ("kimi-k2.5", "Kimi K2.5"),
+    ),
+    "glm": (
+        ("glm-5.3", "GLM-5.3"),
+        ("glm-5.2", "GLM-5.2"),
+        ("glm-5.1", "GLM-5.1"),
+        ("glm-5-code", "GLM-5 Code"),
+        ("glm-4.7", "GLM-4.7"),
+    ),
+    "qwen": (
+        ("qwen4-max", "Qwen 4 Max"),
+        ("qwen3.8-max", "Qwen 3.8 Max"),
+        ("qwen3.8-flash", "Qwen 3.8 Flash"),
+        ("qwen3-coder-plus", "Qwen 3 Coder Plus"),
+        ("qwen-plus", "通义千问 Plus"),
+    ),
+    "openrouter": (
+        ("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5"),
+        ("anthropic/claude-opus-5.5", "Claude Opus 5.5"),
+        ("openai/gpt-6-sol", "GPT-6 Sol"),
+        ("google/gemini-4-neon", "Gemini 4 Neon"),
+        ("deepseek/deepseek-chat", "DeepSeek Chat"),
+    ),
+}
+
+_PRESET_CATALOG_FILTERS: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+    "anthropic": (("anthropic",), ("claude-",), ()),
+    "openai": (("openai",), ("gpt-", "o3", "o4"), ()),
+    "gemini": (("gemini",), ("gemini-",), ()),
+    "deepseek": (("deepseek",), ("deepseek-",), ()),
+    "kimi": (("moonshot",), ("kimi-",), ()),
+    "glm": (("bigmodel", "zai"), ("glm-",), ()),
+    "qwen": (("dashscope",), ("qwen",), ()),
+    "openrouter": (("openrouter",), (), ()),
+}
+
+_PRESET_CATALOG_EXCLUDES: dict[str, tuple[str, ...]] = {
+    "deepseek": ("deepseek-coder", "deepseek-r1", "deepseek-v3", "deepseek-v3.2"),
+    "glm": ("glm-4-32b-0414-128k",),
+    "gemini": ("gemini-2.5-flash-lite",),
+}
+
+
+def _format_catalog_model_entry(
+    mid: str,
+    display: str,
+    *,
+    base_url: str | None,
+    protocol: str | None,
+    home: Path | None = None,
+) -> dict[str, Any]:
+    from .catalog import load_catalog, lookup, tokens_label
+
+    info = lookup(mid, base_url=base_url, protocol=protocol, catalog=load_catalog(home))
+    tags: list[str] = []
+    if info and info.reasoning:
+        tags.append("推理")
+    if info and info.vision:
+        tags.append("视觉")
+    return {
+        "id": mid,
+        "name": display,
+        "context": tokens_label(info.context_window) if (info and info.context_window) else "",
+        "tags": tags,
+    }
+
+
+def suggested_models_for_preset(preset: Any, *, home: Path | None = None) -> list[dict[str, Any]]:
+    """Return curated and catalog-backed selectable models for `preset`."""
+    from .catalog import _version_sort_key, catalog_models_for_vendor
+
+    entries: dict[str, dict[str, Any]] = {}
+    for mid, display in _PRESET_SUGGESTED_MODELS.get(preset.key, ()):
+        if mid not in entries:
+            entries[mid] = _format_catalog_model_entry(
+                mid, display, base_url=preset.base_url, protocol=preset.protocol, home=home
+            )
+
+    spec = _PRESET_CATALOG_FILTERS.get(preset.key)
+    if spec is not None:
+        providers, prefixes, contains = spec
+        excludes = _PRESET_CATALOG_EXCLUDES.get(preset.key, ())
+        for mid, _info in catalog_models_for_vendor(
+            providers, prefixes=prefixes, contains=contains, exclude=excludes, limit=10
+        ):
+            if mid not in entries:
+                entries[mid] = _format_catalog_model_entry(
+                    mid, mid, base_url=preset.base_url, protocol=preset.protocol, home=home
+                )
+    if not entries:
+        return [
+            _format_catalog_model_entry(
+                preset.model, preset.model, base_url=preset.base_url, protocol=preset.protocol, home=home
+            )
+        ]
+    return [entries[mid] for mid in sorted(entries, key=_version_sort_key)]

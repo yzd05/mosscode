@@ -4,12 +4,10 @@ import pytest
 
 from mosscode.conversation import Conversation
 from mosscode.messages import ProviderError, Usage
-from mosscode.teams import TeamError
 from test_agent import SequenceProvider, call, response
 from test_context import chat, seeded, summary_reply
 from test_goal import verdict
 from test_subagents import ScriptProvider, agents_dir, conversation, write_agent
-from waiting import until
 
 
 async def test_concurrent_children_spend_the_parents_request_allowance(tmp_path):
@@ -64,26 +62,3 @@ async def test_goal_judging_cannot_start_after_the_shared_budget_is_spent():
     step = await conv.goal_after_turn()
     assert step.action == "paused" and "请求预算 1 次" in step.note and not judge.requests
     await conv.close()
-
-
-async def test_a_budgeted_team_keeps_members_in_the_shared_process(tmp_path):
-    conv = conversation(
-        tmp_path,
-        ScriptProvider(lambda *args: response("好")),
-        teams=True,
-        teammate_mode="auto",
-        run_budget={"requests": 1},
-    )
-    try:
-        assert conv.teams._choose().backend == "in-process"
-        await conv.teams.create("budget", "共享额度")
-        await conv.teams.spawn("member", "general", "读代码", isolation="none")
-        await until(lambda: conv.teams.runners["member"].status == "idle")
-        with pytest.raises(ProviderError, match="请求预算 1 次"):
-            await conv.ask("继续")
-        assert len(conv.provider.requests) == 1
-        conv.teams.teammate_mode = "tmux"
-        with pytest.raises(TeamError, match="共享调用预算需要进程内成员"):
-            conv.teams._choose()
-    finally:
-        await conv.close()

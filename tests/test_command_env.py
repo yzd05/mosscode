@@ -56,7 +56,7 @@ def test_secrets_are_recognized_by_name_or_value(name, value):
         ("XAUTHORITY", "/run/user/1000/xauth"),
         ("HTTPS_PROXY", "http://user:pass@127.0.0.1:7897"),
         ("DATABASE_URL", "postgres://db.example.com/app"),
-        ("MOSSCODE_COMMAND", "echo ghp_" + "a" * 36),  # MossCode's own variables carry the command itself.
+        ("MOSSCODE_COMMAND", "echo ghp_" + "a" * 36),
         ("KEYBOARD_LAYOUT", "us"),
     ],
 )
@@ -80,7 +80,7 @@ async def test_commands_and_skill_tools_lose_secrets_but_hooks_keep_them(tmp_pat
     confined = json.loads((await run_process(script, tmp_path, confined=True))["stdout"])
     assert "MOSS_TEST_TOKEN" not in confined and confined["MOSS_TEST_PLAIN"] == "plain"
     hook = json.loads((await run_process(script, tmp_path))["stdout"])
-    assert hook["MOSS_TEST_TOKEN"] == "t-1"  # Hooks are the user's own commands.
+    assert hook["MOSS_TEST_TOKEN"] == "t-1"
 
 
 async def test_execute_command_runs_confined(tmp_path, monkeypatch):
@@ -106,7 +106,7 @@ async def test_private_temp_directory(tmp_path, isolated_home):
     assert temp.name.startswith(f"{os.getpid()}-")
     env = command_environment({"TEMP": "C:/elsewhere", "tmp": "C:/elsewhere"})
     assert {name for name in env if name.upper() in {"TEMP", "TMP", "TMPDIR"}} == {"TEMP", "TMP", "TMPDIR"}
-    command_env.reset()  # Another process gets another directory.
+    command_env.reset()
     assert private_temp() != temp
 
 
@@ -128,7 +128,6 @@ def test_noninteractive_git_and_pager_defaults_respect_existing_env():
     assert defaults["PAGER"] == "cat"
     assert defaults["GIT_PAGER"] == "cat"
 
-    # Case-insensitive preservation of explicit caller/user settings without duplicate keys.
     custom = command_environment({"git_pager": "delta", "Pager": "less -FRX", "GIT_TERMINAL_PROMPT": "1"})
     assert custom["git_pager"] == "delta" and "GIT_PAGER" not in custom
     assert custom["Pager"] == "less -FRX" and "PAGER" not in custom
@@ -152,9 +151,8 @@ print(available, bool(data), error)
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Job Object UI limits are Windows only")
 async def test_commands_cannot_read_the_clipboard_on_windows(tmp_path):
-    # Reads only: the test never changes what is on the clipboard.
     hook = (await run_process([sys.executable, "-c", CLIPBOARD_READ], tmp_path))["stdout"].split()
     if hook != ["1", "True", "0"]:
         pytest.skip("no text on the clipboard to compare against")
     confined = (await run_process([sys.executable, "-c", CLIPBOARD_READ], tmp_path, confined=True))["stdout"].split()
-    assert confined[1:] == ["False", "5"]  # ERROR_ACCESS_DENIED
+    assert confined[1:] == ["False", "5"]

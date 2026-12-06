@@ -10,18 +10,18 @@ from pathlib import Path
 
 @dataclass
 class WorktreeMeta:
-    name: str  # As given, may contain /
-    flat: str  # Directory name and the branch name after mosscode/
-    path: str  # Absolute
+    name: str
+    flat: str
+    path: str
     branch: str
-    base: str  # Full SHA the worktree started from
-    created: str  # ISO time
-    manual: bool  # /worktree create: never cleaned automatically
-    links: list[str] = field(default_factory=list)  # Relative to the worktree's top level
-    copied: list[str] = field(default_factory=list)  # Copied files; not work of the sub-agent
+    base: str
+    created: str
+    manual: bool
+    links: list[str] = field(default_factory=list)
+    copied: list[str] = field(default_factory=list)
     setup_done: bool = False
-    in_use: dict | None = None  # {"pid": 1234, "task": "t3"} while a sub-agent works in it
-    removing: bool = False  # Deletion started and did not finish
+    in_use: dict | None = None
+    removing: bool = False
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False, indent=2)
@@ -61,14 +61,14 @@ def process_alive(pid: int) -> bool:
         kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
         kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
         kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        handle = kernel.OpenProcess(0x1000, False, pid)
         if not handle:
-            return ctypes.get_last_error() == 5  # Access denied: it exists.
+            return ctypes.get_last_error() == 5
         try:
             code = wintypes.DWORD()
             if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return True
-            return code.value == 259  # STILL_ACTIVE
+            return code.value == 259
         finally:
             kernel.CloseHandle(handle)
     try:

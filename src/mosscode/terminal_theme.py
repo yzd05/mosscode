@@ -14,8 +14,6 @@ import time
 
 ENVIRONMENT = "MOSSCODE_THEME"
 THEMES = ("light", "dark")
-# Background color query, then Primary Device Attributes: every terminal answers the second, so its reply ends the
-# wait early on a terminal that ignores the first.
 QUERY = "\x1b]11;?\x1b\\\x1b[c"
 _COLOR = re.compile(r"\x1b\]11;rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})")
 _ATTRIBUTES = re.compile(r"\x1b\[\?[0-9;]*c")
@@ -56,7 +54,7 @@ def _ask_posix(timeout: float) -> str:
     stdin, stdout = sys.stdin.fileno(), sys.stdout.fileno()
     saved = termios.tcgetattr(stdin)
     quiet = termios.tcgetattr(stdin)
-    quiet[3] &= ~(termios.ICANON | termios.ECHO)  # The reply must not be echoed or wait for Enter.
+    quiet[3] &= ~(termios.ICANON | termios.ECHO)
     reply = ""
     try:
         termios.tcsetattr(stdin, termios.TCSANOW, quiet)
@@ -87,8 +85,6 @@ def _ask_windows(timeout: float) -> str:
         return ""
     reply = ""
     try:
-        # Virtual terminal input delivers the reply as typed characters; without line input and echo it is
-        # neither shown nor held back until Enter.
         kernel32.SetConsoleMode(stdin, 0x0200)
         kernel32.SetConsoleMode(stdout, output_mode.value | 0x0004)
         os.write(sys.stdout.fileno(), QUERY.encode())

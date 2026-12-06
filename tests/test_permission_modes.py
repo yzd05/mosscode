@@ -56,7 +56,6 @@ async def test_matrix_reaches_actual_execution_boundary(tmp_path, mode, name, ar
     assert bool(executed) == (mode in allowed)
     if mode == "plan" and name != "read_file":
         assert result.code == "plan_blocked"
-        # execute_command is offered in plan mode, but only for read-only commands.
         assert (name in [d.name for d in reg.definitions(plan=True)]) == (name == "execute_command")
     elif mode not in allowed:
         assert result.code == "approval_required"

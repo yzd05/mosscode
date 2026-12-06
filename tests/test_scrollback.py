@@ -60,7 +60,7 @@ async def send(app, pilot, value):
     await pilot.pause()
 
 
-CLEAR = "\x1b[H\x1b[2J\x1b[3J"  # Starts the repaint after a width change.
+CLEAR = "\x1b[H\x1b[2J\x1b[3J"
 
 
 async def settled_repaint(pilot, output, start):
@@ -185,8 +185,6 @@ def foreground(color: str) -> str:
 def test_committed_markdown_is_laid_out_like_the_live_reply():
     text = "# Heading\n\nbody\n\n---\n\n|A|B|\n|-|-|\n|1|2|\n\nafter\n\n---\n\n- item\n\n## Second\n\nend"
     data = render_transcript([TranscriptMarkdown(text)], 40)
-    # Headings start at the left, a rule is a thin grey line, and one blank line separates blocks:
-    # around the rule and the table too, where Rich's own elements leave two.
     assert [line.rstrip() for line in plain([data]).split("\r\n")][:17] == [
         "  Heading",
         "",
@@ -222,7 +220,6 @@ def test_code_is_colored_only_when_the_fence_names_a_known_language():
         "a": TOOL_SUCCESS_COLOR,
         "42": OPERATION_COLOR,
     }
-    # The info string may carry more than the language.
     assert highlighted_code(code, "python title=demo.py").spans == colored.spans
     for language in ("", "  ", "no-such-language"):
         assert highlighted_code(code, language).plain == code and not highlighted_code(code, language).spans
@@ -231,7 +228,6 @@ def test_code_is_colored_only_when_the_fence_names_a_known_language():
         "+new": TOOL_SUCCESS_COLOR,
         "-old": ERROR_COLOR,
     }
-    # Text the lexer would not give back unchanged is shown exactly as an unlabelled block shows it.
     windows = "a = 1\r\nb = 2"
     assert highlighted_code(windows, "python") == highlighted_code(windows, "")
 
@@ -241,7 +237,7 @@ def test_committed_code_blocks_use_the_same_colors_as_the_live_ones():
     data = render_transcript([TranscriptMarkdown(text)], 40)
     assert foreground(MUTED_COLOR) + "# note" in data
     assert data.count(foreground(BRAND_COLOR) + "return") == 1 and data.count(foreground(OPERATION_COLOR) + "42") == 1
-    assert "    return 42" in data  # The block without a language, indented like the other and left plain.
+    assert "    return 42" in data
 
 
 async def test_cancelled_partial_reply_is_kept_once_in_terminal_but_not_model_history():
@@ -273,12 +269,9 @@ async def test_width_change_repaints_the_whole_history_once_the_resize_settles()
         await send(app, pilot, "FIRST-QUESTION")
         committed = plain(output)
         assert committed.count("WIDE-ANSWER") == 12 and "\x1b[3J" not in "".join(output)
-        # Height alone does not re-wrap rows: no repaint.
         await pilot.resize_terminal(70, 16)
         await pilot.pause(0.3)
         assert "\x1b[3J" not in "".join(output)
-        # A drag: several widths back to back (resize_terminal waits for a refresh after each one,
-        # which on a slow machine outlasts the debounce), one repaint at the final width.
         start = len(output)
         for width in (60, 50, 44):
             app._driver._size = Size(width, 16)
@@ -316,7 +309,6 @@ async def test_clear_wipes_screen_and_scrollback_and_keeps_only_the_banner():
         assert after.count("[H[2J[3J") == 1
         repaint = plain([after.split("[3J", 1)[1]])
         assert "OLD-" not in repaint and "MossCode" in repaint and "已开始新会话" in repaint
-        # A later width change repaints only what came after the clear.
         start = len(output)
         await pilot.resize_terminal(50, 18)
         await settled_repaint(pilot, output, start)
@@ -332,7 +324,7 @@ async def test_a_response_that_only_calls_tools_leaves_no_empty_text_row(tmp_pat
 
     async def think_then_search():
         yield Delta("thinking", "先搜索")
-        await asyncio.sleep(0.05)  # Nonzero thinking time, so its row is shown.
+        await asyncio.sleep(0.05)
         yield response(calls=[call("grep", pattern="NEEDLE")])
 
     output = []
@@ -445,7 +437,7 @@ def test_a_reply_drawn_while_it_streams_matches_the_whole_text_drawn_at_once(wid
 def test_markup_still_open_reads_as_typed_and_an_open_code_block_is_already_code():
     assert drawn_rows(StreamingMarkdown("先看 **两处"), 40, color=False) == ["先看 **两处"]
     fence = drawn_rows(StreamingMarkdown("```python\nx = 1\n"), 40, color=False)
-    assert fence == ["  x = 1"]  # Indented as a code block, not printed as the fence that opens it.
+    assert fence == ["  x = 1"]
 
 
 def test_ordered_list_numbers_keep_the_dot_they_were_written_with():
@@ -464,7 +456,7 @@ async def send_and_wait(app, pilot, text, ready):
 
 async def test_live_reply_rows_match_what_the_scrollback_will_print():
     ready, pending = asyncio.Event(), asyncio.Event()
-    partial = STREAMED_REPLY[: STREAMED_REPLY.index("```\n\n---")]  # The code block is still open.
+    partial = STREAMED_REPLY[: STREAMED_REPLY.index("```\n\n---")]
 
     async def stream():
         yield Delta("text", partial)
@@ -521,7 +513,6 @@ async def test_cut_off_reply_keeps_its_markdown_then_a_blank_row_then_the_note()
 
 async def test_redraws_wait_while_drawing_the_open_block_is_slow(monkeypatch):
     ticks = iter(range(10**6))
-    # Every render is timed at 0.05 s, as a long code block still being written would take.
     monkeypatch.setattr("mosscode.scrollback.perf_counter", lambda: next(ticks) * 0.05)
     clock = [0.0]
     monkeypatch.setattr("mosscode.tui.perf_counter", lambda: clock[0])
@@ -537,7 +528,7 @@ async def test_redraws_wait_while_drawing_the_open_block_is_slow(monkeypatch):
         await send_and_wait(app, pilot, "问题", ready)
         entry = app.query(ChatEntry)[1]
         assert answer_rows(app, entry) == ["甲"] and entry._markdown.tail_seconds == pytest.approx(0.05)
-        clock[0] = 1.0  # Past the redraw interval, independently of how long the runner takes.
+        clock[0] = 1.0
         entry.append(Delta("text", "乙"))
         await pilot.pause()
         assert answer_rows(app, entry) == ["甲乙"]
@@ -562,23 +553,20 @@ async def test_every_gap_above_the_prompt_is_one_row():
 
     app = InlineRecordingApp(Conversation(SequenceProvider(stream)), output)
     async with app.run_test(size=(60, 20)) as pilot:
-        for _ in range(100):  # The startup area moves to the scrollback right after the first frame.
+        for _ in range(100):
             if not app.query("#banner"):
                 break
             await pilot.pause(0.02)
         await pilot.pause()
-        # The startup area, one row, the prompt.
         committed = plain(output).replace("\r", "").rstrip(" ")
         assert committed.endswith("\n\n") and not committed.endswith("\n\n\n")
-        assert "/help" in committed.rstrip().splitlines()[-1] and shown()[0].lstrip().startswith("─")
+        assert len(committed.rstrip().splitlines()) == 4 and shown()[0].lstrip().startswith("─")
         await send_and_wait(app, pilot, "问题", ready)
         rows = shown()
-        # The scrollback already ends with a blank row; another one here would push the reply down.
         assert rows[:5] == ["  ● 第一段", "", "    第二", "", rows[4]] and "输出中" in rows[4]
         pending.set()
         await app._reply_task
         await pilot.pause()
-        # Idle, the blank row that ends the scrollback is the only one above the prompt: the stage row is gone.
         assert shown()[0].lstrip().startswith("─") and not app.query_one("#activity").region.height
         for name in ("#todo-panel", "#queue"):
             panel = app.query_one(name, Static)

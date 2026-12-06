@@ -19,7 +19,14 @@ from mosscode.appearance import (
 
 def render(renderable, width=70) -> str:
     stream = io.StringIO()
-    console = Console(file=stream, width=width, force_terminal=True, color_system="truecolor", legacy_windows=False)
+    console = Console(
+        file=stream,
+        width=width,
+        _environ={},
+        force_terminal=True,
+        color_system="truecolor",
+        legacy_windows=False,
+    )
     console.print(renderable)
     return stream.getvalue()
 
@@ -48,12 +55,10 @@ def test_blend_walks_the_stops_and_stays_inside_them():
 def test_logo_is_a_two_line_comet_drawn_with_foreground_colors_only():
     art = logo()
     assert art.plain == "         ▁▃▅█\n▁▁▂▂▃▄▅▆▇████"
-    # Every drawn cell is a block filled from the bottom, so no cell needs a background or reverse video.
     assert len(art.spans) == sum(not char.isspace() for char in art.plain)
     assert all(span.style.color and span.style.bgcolor is None and not span.style.reverse for span in art.spans)
     bottom = art.spans[-13:]
     assert bottom[0].style.color.name == LOGO_COLORS[0] and bottom[-1].style.color.name == LOGO_COLORS[-1]
-    # A column has one color on both lines.
     top = {span.start: span.style.color.name for span in art.spans[:-13]}
     assert all(top[span.start - 14] == span.style.color.name for span in bottom if span.start - 14 in top)
 
@@ -113,13 +118,12 @@ def test_banner_shows_logo_name_model_directory_branch_and_tip(tmp_path, monkeyp
         "▁▁▂▂▃▄▅▆▇████  Demo Model",
         "",
         where + "  topic",
-        STARTUP_TIP,
     ]
-    # The name and the model are at full strength; the version, the directory, the branch and the tip are grey.
     assert "\x1b[1mMossCode\x1b[0m" in output and "  Demo Model" in output
     muted = foreground(MUTED_COLOR)
-    for secondary in (" v" + version("mosscode"), where + "  topic", STARTUP_TIP):
+    for secondary in (" v" + version("mosscode"), where + "  topic"):
         assert muted + secondary + "\x1b[0m" in output
+    assert STARTUP_TIP not in output
     assert "\x1b[2m" not in output and "\x1b[48;" not in output
 
 
@@ -131,6 +135,6 @@ def test_banner_outside_a_repository_has_no_branch_and_a_narrow_one_is_cut_not_w
     monkeypatch.chdir(deep)
     assert plain_lines(render(startup_banner("Demo")))[3] == short_path(deep)
     narrow = plain_lines(render(startup_banner("A model with a rather long display name"), width=30))
-    assert len(narrow) == 5 and all(len(line) <= 30 for line in narrow)
+    assert len(narrow) == 4 and all(len(line) <= 30 for line in narrow)
     assert narrow[1].startswith("▁▁▂▂▃▄▅▆▇████  A model") and narrow[1].endswith("…")
     assert narrow[3].endswith("…")

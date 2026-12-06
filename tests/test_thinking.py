@@ -48,7 +48,6 @@ def test_anthropic_models_take_adaptive_thinking_with_an_effort_or_a_budget():
     with pytest.raises(Unsupported, match="不能关闭"):
         options("anthropic-messages", "off", OPUS)
     assert options("anthropic-messages", "low", OPUS).summary == "adaptive，effort low"
-    # Older Claude models take a budget, at most half of the output limit.
     assert options("anthropic-messages", "medium", HAIKU).options == {
         "thinking": {"type": "enabled", "budget_tokens": 8192}
     }
@@ -115,12 +114,12 @@ def test_the_catalog_keeps_the_thinking_fields_and_reads_files_written_before_th
     catalog = decode(gzip.compress(json.dumps(slim(raw)).encode()))
     opus, plain = catalog.get("claude-opus-5-5"), catalog.get("gpt-4.1")
     assert (opus.reasoning, opus.adaptive, opus.always_on, opus.none_effort) == (True, True, True, None)
-    assert plain.reasoning is False  # Left out by LiteLLM: no reasoning.
+    assert plain.reasoning is False
     old = slim(raw)
     old["fields"] = FIELDS[:OLDEST_FIELDS]
     old["models"] = {name: row[:OLDEST_FIELDS] for name, row in old["models"].items()}
     earlier = decode(gzip.compress(json.dumps(old).encode())).get("gpt-4.1")
-    assert earlier.reasoning is None  # Not known, so /thinking is still sent.
+    assert earlier.reasoning is None
     assert thinking_options(config("openai-responses", earlier), "low").options == {"reasoning": {"effort": "low"}}
 
 
@@ -182,7 +181,6 @@ async def test_thinking_command_sets_reports_and_follows_a_model_switch():
     assert ctx.ui.calls[-1] == ("choose", "思考强度 · p", 5, 4)
     await ctx.ui.pick(1)
     assert conv.thinking == "off" and "thinking disabled" in ctx.ui.notes[-1]
-    # A model that cannot stop thinking keeps the level but is sent nothing for it.
     switched = ConfiguredProvider(config("anthropic-messages", OPUS))
     await conv.set_provider(switched)
     assert switched.thinking == "off" and "不能关闭" in conv.thinking_problem()

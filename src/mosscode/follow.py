@@ -14,11 +14,9 @@ from collections.abc import Mapping
 from pathlib import Path
 
 SOURCES = {"claude-code": "Claude Code", "codex": "Codex"}
-# Where requests go and with which key come from the followed tool; a following entry may tune the rest. So a
-# project's file cannot send the user's key anywhere the user did not point that tool at.
 FROM_SOURCE = ("protocol", "base_url", "api_key", "api_key_env", "api_key_keyring", "auth_type", "headers", "preset")
 ALIASES = ("opus", "sonnet", "haiku")
-ONE_MILLION = re.compile(r"\[1m\]$", re.IGNORECASE)  # Claude Code's mark for a model run with a 1M window.
+ONE_MILLION = re.compile(r"\[1m\]$", re.IGNORECASE)
 WIRE_APIS = {"responses": "openai-responses", "chat": "openai-chat-completions"}
 
 
@@ -102,7 +100,6 @@ def _claude(home, environ) -> dict:
     env = data.get("env") if isinstance(data.get("env"), dict) else {}
 
     def value(name: str) -> str | None:
-        # Claude Code lays its settings' env over the process environment.
         found = env.get(name) if isinstance(env.get(name), str) else None
         return (found or environ.get(name) or "").strip() or None
 
@@ -120,8 +117,8 @@ def _claude(home, environ) -> dict:
         found["headers"] = headers
     chosen = value("ANTHROPIC_MODEL") or (data["model"] if isinstance(data.get("model"), str) else None)
     wide = bool(chosen and ONE_MILLION.search(chosen))
-    alias = ONE_MILLION.sub("", chosen or "sonnet").strip().lower()  # Claude Code starts with sonnet.
-    if alias in ALIASES:  # opus / sonnet / haiku stand for whatever the settings map them to.
+    alias = ONE_MILLION.sub("", chosen or "sonnet").strip().lower()
+    if alias in ALIASES:
         mapped = value(f"ANTHROPIC_DEFAULT_{alias.upper()}_MODEL")
         chosen = mapped + "[1m]" if mapped and wide and not ONE_MILLION.search(mapped) else mapped
     if chosen:

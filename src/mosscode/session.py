@@ -44,7 +44,6 @@ class Session:
     def __init__(self, directory: Path, *, id: str | None = None, transcript: Path | None = None):
         self.directory = directory.resolve()
         self.id = id or self.directory.name
-        # <id>.jsonl beside the directory; None for sessions that keep no transcript.
         self.transcript_path = transcript
 
     @classmethod
@@ -106,9 +105,6 @@ class Session:
                 return path
             except FileExistsError:
                 number += 1
-
-
-# Transcript records -------------------------------------------------------------------------
 
 
 def _now() -> str:
@@ -189,9 +185,6 @@ def title_record(title: str) -> dict:
     return {"type": "title", "time": _now(), "title": _clean_title(title)}
 
 
-# Locks --------------------------------------------------------------------------------------
-
-
 class SessionLocked(Exception):
     pass
 
@@ -243,7 +236,7 @@ class Lock:
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
             except OSError:
                 pass
-        stream.close()  # Also releases the lock; a crash releases it the same way.
+        stream.close()
 
 
 def is_locked(lock_path: Path) -> bool:
@@ -256,9 +249,6 @@ def is_locked(lock_path: Path) -> bool:
         return True
     probe.release()
     return False
-
-
-# Transcript ---------------------------------------------------------------------------------
 
 
 def _repair_tail(path: Path) -> None:
@@ -292,7 +282,6 @@ class Transcript:
         self.lock = Lock(self.path.with_suffix(".lock"))
         self.failed: str | None = None
         self._stream = None
-        # Checkpoint records arrive from the file tools' worker threads.
         self._guard = threading.Lock()
 
     def open_existing(self) -> None:
@@ -347,9 +336,6 @@ class Transcript:
             except OSError:
                 pass
         self.lock.release()
-
-
-# Listing ------------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -550,9 +536,6 @@ def find_session(root: Path, id: str, *, home: Path | None = None) -> Path | Non
     return path if SESSION_ID.fullmatch(id) and path.is_file() else None
 
 
-# Restoring ----------------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class Restored:
     id: str
@@ -563,13 +546,13 @@ class Restored:
     last_time: datetime | None = None
     title: str = "（无标题）"
     stripped: bool = False
-    skills: tuple[tuple[str, str, bool], ...] = ()  # (name, arguments, pinned) in record order.
-    lost_images: int = 0  # Image files missing from the session directory.
-    snapshots: tuple[Snapshot, ...] = ()  # File checkpoints in record order.
-    marks: dict[str, int] = field(default_factory=dict)  # Message id -> snapshots taken before it was sent.
-    todos: tuple = ()  # The main agent's latest checklist (TodoItem).
-    goal: str | None = None  # The condition of a goal set and not yet ended.
-    collapses: tuple[Collapse, ...] = ()  # In record order; each ends where the next begins.
+    skills: tuple[tuple[str, str, bool], ...] = ()
+    lost_images: int = 0
+    snapshots: tuple[Snapshot, ...] = ()
+    marks: dict[str, int] = field(default_factory=dict)
+    todos: tuple = ()
+    goal: str | None = None
+    collapses: tuple[Collapse, ...] = ()
 
 
 def _apply_clear(history: Sequence[Message], results) -> list[Message]:
@@ -619,7 +602,7 @@ def repair(history: Sequence[Message]) -> tuple[list[Message], int]:
         message = history[index]
         index += 1
         if message.role == "tool":
-            continue  # Not directly after a tool request: an orphan.
+            continue
         repaired.append(message)
         if message.role != "assistant" or not message.tool_calls:
             continue
@@ -645,7 +628,7 @@ def load_session(path: Path, provider: tuple[str, str] | None = None) -> Restore
     skills: list[tuple[str, str, bool]] = []
     snapshots: list[Snapshot] = []
     marks: dict[str, int] = {}
-    todos: list[tuple[int, tuple]] = []  # (keep, items) per change, so rewinds can step back.
+    todos: list[tuple[int, tuple]] = []
     goal: str | None = None
     custom_title: str | None = None
     collapses: list[Collapse] = []
@@ -716,7 +699,7 @@ def load_session(path: Path, provider: tuple[str, str] | None = None) -> Restore
                         raise ValueError("title 记录不合法")
                     custom_title = _clean_title(raw_title)
                 elif kind != "session":
-                    pass  # A later version's record type.
+                    pass
             except (ValueError, TypeError, KeyError, UnicodeError):
                 skipped += 1
                 continue
@@ -732,10 +715,9 @@ def load_session(path: Path, provider: tuple[str, str] | None = None) -> Restore
             history, stripped = _strip(history), True
     repaired, filled = repair(history)
     if filled or len(repaired) != len(history):
-        collapses = []  # Their ends count messages of a history that was not well formed.
+        collapses = []
     history = repaired
     unanswered = []
-    # A reminder added for a request that never got its reply is told again with the next one.
     while history and history[-1].role == "user" and history[-1].synthetic in (None, REMINDER):
         message = history.pop()
         if message.synthetic is None:
@@ -776,9 +758,6 @@ def _mark(snapshots: list[Snapshot], message: str) -> int:
     while mark and snapshots[mark - 1].message == message:
         mark -= 1
     return mark
-
-
-# Pruning ------------------------------------------------------------------------------------
 
 
 def prune_sessions(base: Path | None = None, now: datetime | None = None, days: int = KEEP_DAYS) -> int:
@@ -827,7 +806,7 @@ def _prune_project(base: Path, cutoff: float) -> int:
             lock.unlink(missing_ok=True)
             removed += 1
         except OSError:
-            continue  # In use or not ours to delete: try again next start.
+            continue
     return removed
 
 

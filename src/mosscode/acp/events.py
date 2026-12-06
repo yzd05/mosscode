@@ -96,7 +96,6 @@ SESSION_MODES: tuple[SessionMode, ...] = (
     ),
 )
 
-# Terminal-only commands or lifecycle commands replaced by ACP host UI.
 EXCLUDED_ACP_COMMANDS = frozenset(
     {
         "connect",
@@ -106,7 +105,6 @@ EXCLUDED_ACP_COMMANDS = frozenset(
         "rewind",
         "sandbox",
         "worktree",
-        "team",
     }
 )
 
@@ -128,17 +126,6 @@ TOOL_KIND_MAP: dict[str, ToolKind] = {
     "ask_user": "other",
     "task_output": "other",
     "task_stop": "other",
-    "team_create": "other",
-    "team_spawn": "other",
-    "team_delete": "other",
-    "team_merge": "other",
-    "team_task_create": "other",
-    "team_task_get": "other",
-    "team_task_list": "other",
-    "team_task_update": "other",
-    "send_message": "other",
-    "post_board": "other",
-    "read_board": "read",
 }
 
 SessionUpdateItem = (
@@ -249,19 +236,6 @@ def tool_title(name: str, raw_input: dict[str, Any], cwd: Path, *, source: str =
     elif name == "load_skill":
         skill = raw_input.get("name", "")
         base = f"加载 Skill {skill}".strip()
-    elif name == "post_board":
-        summary = raw_input.get("summary") or raw_input.get("body") or ""
-        short = str(summary).strip().splitlines()[0][:60] if summary else ""
-        base = f"发布黑板 {short}".strip() if short else "发布团队黑板"
-    elif name == "read_board":
-        seqs = raw_input.get("seqs")
-        if isinstance(seqs, list) and seqs:
-            shown = " ".join(f"#{item}" for item in seqs[:8])
-            base = f"读取黑板 {shown}"
-        elif raw_input.get("since") is not None:
-            base = f"读取黑板 since #{raw_input['since']}"
-        else:
-            base = "读取团队黑板"
     elif name.startswith(("mcp__", "skill__")):
         parts = name.split("__", 2)
         base = f"{parts[1]}/{parts[2]}" if len(parts) == 3 else name
@@ -343,7 +317,6 @@ def preview_file_diff(
     if old_text is None:
         return None, None
     try:
-        # Validate the same shape the tool takes, so batch `edits` get a diff too.
         params = EditParams.model_validate({**raw_input, "path": str(resolved)})
         new_text, _, first_line, _ = EditFile._replace(old_text, params)
     except Exception:
@@ -691,7 +664,6 @@ class AcpEventMapper:
                 )
             ]
 
-        # phase == "finished"
         result = event.result
         self._calls.pop(call.id, None)
         if result is None:
