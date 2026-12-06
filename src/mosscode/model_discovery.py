@@ -15,9 +15,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from filelock import FileLock
-from filelock import Timeout as FileLockTimeout
-
 from .config import (
     ALIASES,
     OFFICIAL,
@@ -421,6 +418,8 @@ class ModelPrefsStore:
 
     def toggle_favorite(self, provider_name: str, model: str) -> bool:
         """Toggle favorite status for `<provider>/<model>`; returns True if now favorited."""
+        from filelock import FileLock
+
         key = model_key(provider_name, model)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(str(self._lock_path), timeout=CONFIG_LOCK_TIMEOUT):
@@ -437,6 +436,8 @@ class ModelPrefsStore:
 
     def record_recent(self, provider_name: str, model: str) -> None:
         """Record `<provider>/<model>` at the front of the MRU list."""
+        from filelock import FileLock
+
         key = model_key(provider_name, model)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(str(self._lock_path), timeout=CONFIG_LOCK_TIMEOUT):
@@ -529,6 +530,8 @@ class LiveModelCacheStore:
         cleaned = tuple(sorted(filter_chat_model_ids(models), key=_version_sort_key))
         if not provider_name or not cleaned:
             return ()
+        from filelock import FileLock
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(str(self._lock_path), timeout=CONFIG_LOCK_TIMEOUT):
             providers = dict(self._read_unlocked())
@@ -543,6 +546,9 @@ class LiveModelCacheStore:
     def remove_provider(self, provider_name: str) -> None:
         if not provider_name or not self.path.is_file():
             return
+        from filelock import FileLock
+        from filelock import Timeout as FileLockTimeout
+
         with suppress(OSError, FileLockTimeout):
             with FileLock(str(self._lock_path), timeout=CONFIG_LOCK_TIMEOUT):
                 providers = dict(self._read_unlocked())
@@ -782,6 +788,8 @@ def set_default_model(
 ) -> tuple[bool, str]:
     """Persist `default_provider` (and optionally `model`) into `config_path` atomically."""
     import yaml
+    from filelock import FileLock
+    from filelock import Timeout as FileLockTimeout
 
     if not config_path.is_file():
         return False, f"配置文件不存在：{config_path}"
@@ -970,6 +978,9 @@ def save_provider_entry(
             raise
         return tmp
 
+    from filelock import FileLock
+    from filelock import Timeout as FileLockTimeout
+
     with ExitStack() as stack:
         try:
             stack.enter_context(FileLock(str(config_lock_path(path)), timeout=lock_timeout))
@@ -1114,6 +1125,8 @@ def remove_provider_entry(
 ) -> tuple[bool, str]:
     """Atomically remove one named provider from `config_path` (resetting to unconfigured if it was the last one)."""
     import yaml
+    from filelock import FileLock
+    from filelock import Timeout as FileLockTimeout
 
     if not config_path.is_file():
         return False, f"配置文件不存在：{config_path}"
@@ -1194,6 +1207,9 @@ def update_provider_model(
         return False, "模型名不能为空。"
     if not config_path.is_file():
         return False, f"配置文件不存在：{config_path}"
+    from filelock import FileLock
+    from filelock import Timeout as FileLockTimeout
+
     lock = FileLock(str(config_lock_path(config_path)), timeout=lock_timeout)
     try:
         lock.acquire()

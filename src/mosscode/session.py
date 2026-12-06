@@ -7,10 +7,10 @@ import re
 import secrets
 import shutil
 import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ from .messages import REMINDER, Collapse, Message, ToolResult
 from .paths import SESSION_ID, mosscode_home, new_session_id, project_dir
 from .serialization import jsonable, message_from_json, message_to_json
 from .todo import items_from_json
+from .version import version
 
 MARKER = ".mosscode-session"
 KEEP_DAYS = 30
@@ -304,7 +305,7 @@ class Transcript:
                 "id": self.session.id,
                 "cwd": str(self.cwd),
                 "created": _now(),
-                "mosscode": version("mosscode"),
+                "mosscode": version(),
             }
         )
 
@@ -377,33 +378,89 @@ def _extract_title(line: bytes) -> str | None:
     return clean or None
 
 
-def read_title(path: Path) -> str:
-    """Latest non-empty title record anywhere in the file, or the first real user message in the first 64 KiB."""
+_TRANSCRIPT_META_CACHE: OrderedDict[tuple[str, int, int], tuple[str, int]] = OrderedDict()
+_META_CACHE_MAX = 512
+_META_LOCK = threading.Lock()
+_META_DISK_FILENAME = "session-meta-v1.json"
+_MSG_NL_PREFIX = b"\n" + MESSAGE_PREFIX
+_TITLE_NL_PREFIXES = tuple(b"\n" + prefix for prefix in TITLE_PREFIXES)
+
+
+def _clear_transcript_cache() -> None:
+    with _META_LOCK:
+        _TRANSCRIPT_META_CACHE.clear()
+
+
+def _latest_title_in_chunk(buf: bytes) -> str | None:
+    best_pos = -1
+    for prefix, nl_prefix in zip(TITLE_PREFIXES, _TITLE_NL_PREFIXES):
+        pos = buf.rfind(nl_prefix)
+        if pos != -1:
+            cand = pos + 1
+            if cand > best_pos:
+                best_pos = cand
+        elif best_pos < 0 and buf.startswith(prefix):
+            best_pos = 0
+    while best_pos >= 0:
+        nl = buf.find(b"\n", best_pos)
+        line = buf[best_pos:] if nl < 0 else buf[best_pos:nl]
+        title = _extract_title(line)
+        if title:
+            return title
+        if best_pos == 0:
+            return None
+        next_pos = -1
+        for prefix, nl_prefix in zip(TITLE_PREFIXES, _TITLE_NL_PREFIXES):
+            pos = buf.rfind(nl_prefix, 0, best_pos)
+            if pos != -1:
+                cand = pos + 1
+                if cand > next_pos:
+                    next_pos = cand
+            elif next_pos < 0 and buf.startswith(prefix):
+                next_pos = 0
+        best_pos = next_pos
+    return None
+
+
+def _inspect_transcript(path: Path) -> tuple[str, int]:
+    """Single-pass scan returning (title, message_count) without splitting 1 MiB chunks."""
     custom: str | None = None
+    count = 0
+    msg_tail = b""
+    line_carry = b""
+    head = b""
+    first = True
+    tail_keep = len(_MSG_NL_PREFIX) - 1
     try:
         with path.open("rb") as stream:
-            head = stream.read(TITLE_BYTES)
-            carry = head
-            while True:
-                chunk = stream.read(1 << 20)
-                if not chunk:
-                    if b'"title"' in carry:
-                        for line in carry.split(b"\n"):
-                            custom = _extract_title(line) or custom
-                    break
-                data = carry + chunk
+            while chunk := stream.read(1 << 20):
+                if first:
+                    if chunk.startswith(MESSAGE_PREFIX):
+                        count += 1
+                    head = chunk[:TITLE_BYTES]
+                    first = False
+                elif len(head) < TITLE_BYTES:
+                    head += chunk[: TITLE_BYTES - len(head)]
+                msg_data = msg_tail + chunk
+                count += msg_data.count(_MSG_NL_PREFIX)
+                msg_tail = msg_data[-tail_keep:]
+                data = line_carry + chunk
                 cut = data.rfind(b"\n")
                 if cut < 0:
-                    carry = data
+                    line_carry = data
                     continue
-                complete, carry = data[:cut], data[cut + 1 :]
-                if b'"title"' in complete:
-                    for line in complete.split(b"\n"):
-                        custom = _extract_title(line) or custom
+                complete, line_carry = data[:cut], data[cut + 1 :]
+                found = _latest_title_in_chunk(complete)
+                if found:
+                    custom = found
+            if line_carry:
+                found = _latest_title_in_chunk(line_carry)
+                if found:
+                    custom = found
     except OSError:
-        return "（无标题）"
+        return "（无标题）", 0
     if custom:
-        return custom
+        return custom, count
     for line in head.split(b"\n"):
         if line.startswith(MESSAGE_PREFIX):
             try:
@@ -411,8 +468,78 @@ def read_title(path: Path) -> str:
             except ValueError:
                 continue
             if title:
-                return title
-    return "（无标题）"
+                return title, count
+    return "（无标题）", count
+
+
+def _cached_meta(path: Path) -> tuple[str, int]:
+    try:
+        st = path.stat()
+    except OSError:
+        return "（无标题）", 0
+    key = (os.path.normcase(str(path)), st.st_mtime_ns, st.st_size)
+    with _META_LOCK:
+        hit = _TRANSCRIPT_META_CACHE.get(key)
+        if hit is not None:
+            _TRANSCRIPT_META_CACHE.move_to_end(key)
+            return hit
+    result = _inspect_transcript(path)
+    with _META_LOCK:
+        _TRANSCRIPT_META_CACHE[key] = result
+        _TRANSCRIPT_META_CACHE.move_to_end(key)
+        while len(_TRANSCRIPT_META_CACHE) > _META_CACHE_MAX:
+            _TRANSCRIPT_META_CACHE.popitem(last=False)
+    return result
+
+
+def _load_disk_meta(home: Path | None) -> dict[str, tuple[int, int, str, int]]:
+    cache_path = mosscode_home(home) / "cache" / _META_DISK_FILENAME
+    try:
+        raw = json.loads(cache_path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("entries"), dict):
+        return {}
+    out: dict[str, tuple[int, int, str, int]] = {}
+    for k, v in raw["entries"].items():
+        if (
+            isinstance(k, str)
+            and isinstance(v, list)
+            and len(v) == 4
+            and isinstance(v[0], int)
+            and isinstance(v[1], int)
+            and isinstance(v[2], str)
+            and isinstance(v[3], int)
+        ):
+            out[k] = (v[0], v[1], v[2], v[3])
+    return out
+
+
+def _save_disk_meta(home: Path | None, entries: dict[str, tuple[int, int, str, int]]) -> None:
+    cache_path = mosscode_home(home) / "cache" / _META_DISK_FILENAME
+    if len(entries) > 256:
+        kept = sorted(entries.items(), key=lambda item: item[1][0], reverse=True)[:256]
+        entries = dict(kept)
+    payload = json.dumps(
+        {"version": 1, "entries": {k: list(v) for k, v in entries.items()}},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    temp = cache_path.with_name(f".{cache_path.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        temp.write_bytes(payload)
+        os.replace(temp, cache_path)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def read_title(path: Path) -> str:
+    """Latest non-empty title record anywhere in the file, or the first real user message in the first 64 KiB."""
+    return _cached_meta(path)[0]
 
 
 def write_title(
@@ -489,46 +616,107 @@ def fork_session(session: Session, root: Path, *, home: Path | None = None, titl
 
 def count_messages(path: Path) -> int:
     """Lines starting with {"type":"message", counted on bytes without parsing JSON."""
-    pattern = b"\n" + MESSAGE_PREFIX
-    count, tail, first = 0, b"", True
+    return _cached_meta(path)[1]
+
+
+def _scan_session_files(base: Path) -> tuple[list[tuple[float, int, int, str, Path]], set[str]]:
+    stamped: list[tuple[float, int, int, str, Path]] = []
+    locks: set[str] = set()
     try:
-        with path.open("rb") as stream:
-            while chunk := stream.read(1 << 20):
-                if first:
-                    count += chunk.startswith(MESSAGE_PREFIX)
-                    first = False
-                data = tail + chunk
-                count += data.count(pattern)
-                tail = data[-(len(pattern) - 1) :]
+        with os.scandir(base) as it:
+            for entry in it:
+                name = entry.name
+                if name.endswith(".lock"):
+                    locks.add(name)
+                    continue
+                if not name.endswith(".jsonl"):
+                    continue
+                stem = name[:-6]
+                if not SESSION_ID.fullmatch(stem):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=True)
+                except OSError:
+                    continue
+                stamped.append((st.st_mtime, st.st_mtime_ns, st.st_size, stem, Path(entry.path)))
     except OSError:
-        return 0
-    return count
+        return [], set()
+    stamped.sort(key=lambda item: item[0], reverse=True)
+    return stamped, locks
+
+
+def recent_session_ids(
+    root: Path,
+    *,
+    home: Path | None = None,
+    limit: int = 20,
+    exclude: str | None = None,
+) -> list[str]:
+    """Newest session IDs for this project without opening any transcript file."""
+    stamped, _ = _scan_session_files(project_sessions(root, home))
+    ids: list[str] = []
+    for _, _, _, stem, _ in stamped:
+        if exclude is not None and stem == exclude:
+            continue
+        ids.append(stem)
+        if len(ids) >= limit:
+            break
+    return ids
+
+
+def latest_session_id(root: Path, *, home: Path | None = None, exclude: str | None = None) -> str | None:
+    """Newest session ID for this project other than `exclude`, or None."""
+    ids = recent_session_ids(root, home=home, limit=1, exclude=exclude)
+    return ids[0] if ids else None
 
 
 def list_sessions(root: Path, *, home: Path | None = None, limit: int = 20) -> list[SessionSummary]:
     base = project_sessions(root, home)
-    try:
-        files = [p for p in base.iterdir() if p.suffix == ".jsonl" and SESSION_ID.fullmatch(p.stem)]
-    except OSError:
+    stamped, locks = _scan_session_files(base)
+    if not stamped:
         return []
-    stamped = []
-    for path in files:
-        try:
-            stamped.append((path.stat().st_mtime, path))
-        except OSError:
-            continue
-    stamped.sort(key=lambda item: item[0], reverse=True)
-    return [
-        SessionSummary(
-            path.stem,
-            path,
-            datetime.fromtimestamp(mtime),
-            read_title(path),
-            count_messages(path),
-            is_locked(path.with_suffix(".lock")),
-        )
-        for mtime, path in stamped[:limit]
-    ]
+    selected = stamped[:limit]
+    resolved_meta: dict[str, tuple[str, int]] = {}
+    missing: list[tuple[str, int, int, Path]] = []
+    with _META_LOCK:
+        for _, mtime_ns, size, stem, path in selected:
+            norm = os.path.normcase(str(path))
+            hit = _TRANSCRIPT_META_CACHE.get((norm, mtime_ns, size))
+            if hit is not None:
+                _TRANSCRIPT_META_CACHE.move_to_end((norm, mtime_ns, size))
+                resolved_meta[stem] = hit
+            else:
+                missing.append((stem, mtime_ns, size, path))
+    if missing:
+        disk = _load_disk_meta(home)
+        dirty = False
+        new_mem: list[tuple[tuple[str, int, int], tuple[str, int]]] = []
+        for stem, mtime_ns, size, path in missing:
+            norm = os.path.normcase(str(path))
+            disk_row = disk.get(norm)
+            if disk_row is not None and disk_row[0] == mtime_ns and disk_row[1] == size:
+                meta = (disk_row[2], disk_row[3])
+            else:
+                meta = _inspect_transcript(path)
+                disk[norm] = (mtime_ns, size, meta[0], meta[1])
+                dirty = True
+            resolved_meta[stem] = meta
+            new_mem.append(((norm, mtime_ns, size), meta))
+        with _META_LOCK:
+            for key, meta in new_mem:
+                _TRANSCRIPT_META_CACHE[key] = meta
+                _TRANSCRIPT_META_CACHE.move_to_end(key)
+            while len(_TRANSCRIPT_META_CACHE) > _META_CACHE_MAX:
+                _TRANSCRIPT_META_CACHE.popitem(last=False)
+        if dirty:
+            _save_disk_meta(home, disk)
+    out: list[SessionSummary] = []
+    for mtime, _, _, stem, path in selected:
+        title, msg_count = resolved_meta[stem]
+        lock_name = f"{stem}.lock"
+        locked = lock_name in locks and is_locked(path.with_suffix(".lock"))
+        out.append(SessionSummary(stem, path, datetime.fromtimestamp(mtime), title, msg_count, locked))
+    return out
 
 
 def find_session(root: Path, id: str, *, home: Path | None = None) -> Path | None:

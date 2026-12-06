@@ -66,9 +66,11 @@ from .session import (
     checkpoint_record,
     find_session,
     goal_record,
+    latest_session_id,
     list_sessions,
     load_session,
     provider_record,
+    recent_session_ids,
     todo_record,
 )
 from .skills import ForkRequest, SkillCatalog
@@ -710,13 +712,13 @@ class Conversation(_ConversationSkillsMixin):
             raise ProviderError(reason)
         if session_id:
             if find_session(self._sessions_root(), session_id, home=self.sessions_home) is None:
-                recent = "、".join(s.id for s in self.sessions(5)) or "无"
+                recent = "、".join(recent_session_ids(self._sessions_root(), home=self.sessions_home, limit=5)) or "无"
                 raise ProviderError(f"未找到会话 {session_id}。最近的会话：{recent}")
             return session_id
-        recent = [s for s in self.sessions() if s.id != self.session_id]
-        if not recent:
+        latest = latest_session_id(self._sessions_root(), home=self.sessions_home, exclude=self.session_id)
+        if latest is None:
             raise ProviderError("本项目没有可恢复的会话。")
-        return recent[0].id
+        return latest
 
     async def resume(self, session_id: str):
         """Restore a saved session, then compact it if it no longer fits. Yields Resumed first."""

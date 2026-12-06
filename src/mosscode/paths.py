@@ -1,14 +1,17 @@
 """Per-project storage under ~/.mosscode, shared by session transcripts and memory notes."""
 
+from __future__ import annotations
+
 import hashlib
 import os
 import re
-import secrets
-import shutil
 import stat
 from contextlib import suppress
-from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from datetime import datetime
 
 SESSION_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")
 _GIT_POINTER_LIMIT = 4096
@@ -172,6 +175,8 @@ def memory_project_dir(root: Path, home: Path | None = None) -> Path:
     if not legacy_notes:
         return primary
     try:
+        import shutil
+
         primary.mkdir(parents=True, exist_ok=True)
         for src in legacy_notes:
             dst = primary / src.name
@@ -185,4 +190,16 @@ def memory_project_dir(root: Path, home: Path | None = None) -> Path:
 
 
 def new_session_id(now: datetime | None = None) -> str:
-    return f"{(now or datetime.now()).strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+    import secrets
+    from datetime import datetime as _datetime
+
+    return f"{(now or _datetime.now()).strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+
+
+def __getattr__(name: str):
+    if name == "shutil":
+        import shutil as _shutil
+
+        globals()["shutil"] = _shutil
+        return _shutil
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

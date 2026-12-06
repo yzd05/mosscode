@@ -205,3 +205,38 @@ def test_keyring_problem_detects_runtime_broken_backend(monkeypatch):
     monkeypatch.setattr(keyring, "get_password", broken.get_password)
     prob = credentials.keyring_problem()
     assert prob is not None and "D-Bus session unavailable" in prob
+
+
+def test_redaction_handles_single_shared_prefix_diverse_prefix_and_overlapping_secrets():
+    from mosscode import redaction
+
+    redaction.forget_secrets()
+    try:
+        redaction.remember("moss-only-secret-01")
+        assert redaction.redact("clean text without key") == "clean text without key"
+        assert redaction.redact("tiny") == "tiny"
+        assert redaction.redact("x moss-only-secret-01 y") == f"x {PLACEHOLDER} y"
+
+        redaction.forget_secrets()
+        short_shared = "moss-shared-1234"
+        long_shared = "moss-shared-12345678"
+        other_shared = "moss-shared-99999999"
+        diverse_a = "alpha-token-abcdefgh"
+        diverse_b = "omega-token-87654321"
+        for value in (short_shared, long_shared, other_shared, diverse_a, diverse_b):
+            redaction.remember(value)
+
+        sample = f"head {long_shared} mid {short_shared} {other_shared} {diverse_a} tail {diverse_b}"
+        redacted = redaction.redact(sample)
+        assert redacted == f"head {PLACEHOLDER} mid {PLACEHOLDER} {PLACEHOLDER} {PLACEHOLDER} tail {PLACEHOLDER}"
+        for value in (short_shared, long_shared, other_shared, diverse_a, diverse_b):
+            assert value not in redacted
+
+        clean_payload = {"ok": True, "count": 42, "nested": ["clean", ("still-clean", None)]}
+        assert redaction.redact_value(clean_payload) is clean_payload
+        dirty_payload = {"ok": True, "nested": ["clean", (f"v={diverse_a}", 7)]}
+        cleaned = redaction.redact_value(dirty_payload)
+        assert cleaned == {"ok": True, "nested": ["clean", (f"v={PLACEHOLDER}", 7)]}
+        assert diverse_a in dirty_payload["nested"][1][0]
+    finally:
+        redaction.forget_secrets()

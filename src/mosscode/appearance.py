@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from rich.console import Group
-from rich.style import Style
-from rich.table import Table
-from rich.text import Text
-
 from .commands import KEY_HELP as KEY_HELP
 from .terminal_theme import is_light
+from .version import version
 
 if TYPE_CHECKING:
+    from rich.console import Group
+    from rich.text import Text
     from textual.theme import Theme
 
 TEXT_COLOR = "ansi_default"
@@ -122,6 +119,9 @@ def blend(stops: tuple[str, ...], position: float) -> str:
 
 
 def logo() -> Text:
+    from rich.style import Style
+    from rich.text import Text
+
     art = Text(no_wrap=True)
     for line in range(LOGO_LINES):
         if line:
@@ -156,10 +156,15 @@ def short_path(path: Path) -> str:
 
 
 def startup_banner(provider: str) -> Group:
+    from rich.console import Group
+    from rich.style import Style
+    from rich.table import Table
+    from rich.text import Text
+
     muted = Style(color=MUTED_COLOR)
     info = Text(no_wrap=True, overflow="ellipsis")
     info.append("MossCode", Style(bold=True))
-    info.append(f" v{version('mosscode')}", muted)
+    info.append(f" v{version()}", muted)
     info.append("\n" + provider)
     top = Table.grid(padding=(0, 2), expand=True)
     top.add_column(width=len(LOGO_HEIGHTS), no_wrap=True)

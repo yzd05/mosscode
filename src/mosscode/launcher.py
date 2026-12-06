@@ -6,9 +6,8 @@ imports the rest through cli.run.
 
 from __future__ import annotations
 
-import argparse
+import os
 import sys
-from pathlib import Path
 
 from .version import version as version
 
@@ -39,11 +38,14 @@ moss 与 mosscode 是同一个命令。要把 setup、config、doctor、models�
 
 
 def program() -> str:
-    name = Path(sys.argv[0]).stem if sys.argv and sys.argv[0] else ""
+    raw = sys.argv[0].rstrip("/\\") if sys.argv and sys.argv[0] else ""
+    name = os.path.splitext(os.path.basename(raw))[0] if raw else ""
     return name if name in NAMES else "moss"
 
 
 def _permission_mode(value: str) -> str:
+    import argparse
+
     from .permissions import PermissionConfigError, normalize_mode
 
     try:
@@ -52,7 +54,19 @@ def _permission_mode(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
-def parser() -> argparse.ArgumentParser:
+def parser():
+    import argparse
+
+    class _LazyVersionAction(argparse.Action):
+        def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, help=None):
+            super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+
+        def __call__(self, target_parser, namespace, values, option_string=None):
+            formatter = target_parser._get_formatter()
+            formatter.add_text(f"mosscode {version()}")
+            target_parser._print_message(formatter.format_help(), sys.stdout)
+            target_parser.exit()
+
     parser = argparse.ArgumentParser(
         prog=program(),
         usage=USAGE,
@@ -63,7 +77,7 @@ def parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "initial", nargs="?", metavar="PROMPT", help="启动后立即发送的第一条消息；与 -p 一起用时是无界面执行的任务"
     )
-    parser.add_argument("-v", "--version", action="version", version=f"mosscode {version()}", help="显示版本后退出")
+    parser.add_argument("-v", "--version", action=_LazyVersionAction, help="显示版本后退出")
     parser.add_argument(
         "-p", "--prompt", nargs="?", const="", help="无界面执行一次任务并输出结果；管道输入附在任务之后"
     )
@@ -114,7 +128,7 @@ def parser() -> argparse.ArgumentParser:
     return parser
 
 
-def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
+def parse_arguments(argv: list[str] | None = None):
     """Parse and check the combinations; exits with 2 on a mistake, as argparse does."""
     command = parser()
     args = command.parse_args(argv)
@@ -189,6 +203,9 @@ def _subcommand(name: str, argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else list(argv)
+    if len(argv) == 1 and argv[0] in ("-v", "--version"):
+        print(f"mosscode {version()}")
+        raise SystemExit(0)
     if argv and argv[0] in SUBCOMMANDS:
         raise SystemExit(_subcommand(argv[0], argv[1:]))
     args = parse_arguments(argv)

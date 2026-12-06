@@ -1086,3 +1086,28 @@ async def test_anchored_estimate_does_not_double_count_active_skills_and_invalid
     assert conv._agent.meter.anchor is None
     assert conv._agent.estimate() > 12_300
     await conv.close()
+
+
+def test_estimate_text_parity_and_message_token_cache_invalidation():
+    import math
+    from dataclasses import asdict, replace
+
+    def reference(value: str) -> int:
+        if not value:
+            return 0
+        ascii_count = len(value.encode("ascii", "ignore"))
+        return math.ceil(ascii_count / 4) + len(value) - ascii_count
+
+    for length in range(0, 65):
+        sample = "a" * length
+        assert estimate_text(sample) == reference(sample)
+    for sample in ("", "中文", "a中b文c", "hello 世界! 🚀\nline2", "x" * 1025 + "测" * 17):
+        assert estimate_text(sample) == reference(sample)
+
+    msg = Message("user", (ContentBlock("text", "abcd" * 10),))
+    first = estimate_message(msg)
+    assert first == 14 and estimate_message(msg) == first
+    updated = replace(msg, content=(ContentBlock("text", "abcd" * 50),))
+    assert estimate_message(updated) == 54
+    assert "_cached_tokens" not in asdict(msg)
+    assert msg == Message("user", (ContentBlock("text", "abcd" * 10),))

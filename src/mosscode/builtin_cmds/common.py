@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from rich.cells import cell_len
-from rich.text import Text
+from typing import TYPE_CHECKING
 
 from ..commands import KEY_HELP, Command, CommandContext, CommandRegistry, Parsed, argument_problem
 from ..messages import ProviderError
 from ..skills import ForkRequest, source_label
+
+if TYPE_CHECKING:
+    from rich.text import Text
 
 USAGE_WIDTH = 22
 
@@ -94,6 +96,8 @@ def help_text(registry: CommandRegistry, name: str = "", skills=None) -> str:
         if skill is not None:
             lines.append("规程首行：" + _first_line(skill.body))
         return "\n".join(lines)
+    from rich.cells import cell_len
+
     commands = registry.visible()
     width = max([USAGE_WIDTH, *(cell_len(command.usage) + 2 for command in commands)])
     rows = [
@@ -123,6 +127,8 @@ def _muted(ui) -> str:
 
 def choice_row(name: str, detail: str = "", *, muted_color: str = DEFAULT_MUTED_COLOR) -> Text:
     """A row of a list to choose from: what is chosen at full strength, its details in the supporting grey."""
+    from rich.text import Text
+
     text = Text(name, no_wrap=True, overflow="ellipsis")
     if detail:
         text.append("  " + detail, style=muted_color)

@@ -345,6 +345,7 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
         self._connect_history = []
         self._connect_choices = []
         self._connect_status_text = Text("")
+        self._last_delta_tick = 0.0
         self._model_switch_lock = asyncio.Lock()
         self._hooks_confirmed = False
         self.commands = commands if commands is not None else BUILTIN.with_skills(conversation.skills)[0]
@@ -1198,8 +1199,12 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
                             self._active_reply = reply
                             self._last_turn_entries.append(reply)
                             continuation = False
+                        prev_phase = reply.phase
                         reply.append(event)
-                        self._tick()
+                        now = monotonic()
+                        if reply.phase != prev_phase or (now - self._last_delta_tick) >= 0.1:
+                            self._last_delta_tick = now
+                            self._tick()
                     elif isinstance(event, ResponseBoundary):
                         if continuation:
                             reply = ChatEntry("MossCode", show_details=self._show_details)

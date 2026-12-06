@@ -7,7 +7,6 @@ from pathlib import Path
 from pydantic import Field
 
 from ..permissions import Operation, PermissionPolicy
-from ..repomap import build_repo_map
 from ..security import inside
 from .base import CURRENT_REGISTRY, Params, Tool, ToolFailure, file_io
 
@@ -69,6 +68,8 @@ class RepoMap(Tool):
             return True
 
         def run():
+            from ..repomap import build_repo_map
+
             result = build_repo_map(
                 self.root,
                 target,

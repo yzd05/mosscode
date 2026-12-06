@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import ast
 import functools
+import json
 import keyword
 import math
 import os
 import re
+import sqlite3
 import threading
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from operator import sub
 from pathlib import Path
 
-from pathspec import GitIgnoreSpec
-
 from .context import estimate_text
+from .paths import mosscode_home
 from .security import inside
 
 MAX_CACHE_FILES = 4096
@@ -59,7 +61,8 @@ SUPPORTED_EXTENSIONS: dict[str, str] = {
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _QUERY_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[\u4e00-\u9fff]{2,}")
-_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
 
 _JS_TS_KEYWORDS = frozenset(
     (
@@ -171,11 +174,144 @@ _CacheKey = tuple[str, int, int]
 _CacheValue = tuple[tuple[SymbolDef, ...], frozenset[str], dict[str, int]]
 _SYMBOL_CACHE: OrderedDict[_CacheKey, _CacheValue] = OrderedDict()
 _CACHE_LOCK = threading.Lock()
+_TS_PARSERS = threading.local()
+_DISK_CACHE_FILENAME = "repomap-v1.sqlite3"
+_DISK_SCHEMA_SQL = (
+    "CREATE TABLE IF NOT EXISTS file_symbols ("
+    "path TEXT NOT NULL,"
+    "mtime_ns INTEGER NOT NULL,"
+    "size INTEGER NOT NULL,"
+    "lang TEXT NOT NULL,"
+    "backend TEXT NOT NULL,"
+    "payload BLOB NOT NULL,"
+    "PRIMARY KEY (path, lang, backend)"
+    ")"
+)
 
 
-def clear_symbol_cache() -> None:
+def _disk_cache_path() -> Path:
+    return mosscode_home() / "cache" / _DISK_CACHE_FILENAME
+
+
+def _encode_cache_value(value: _CacheValue) -> bytes:
+    defs, _, ref_counts = value
+    payload = [
+        [[s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.depth] for s in defs],
+        ref_counts,
+    ]
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _decode_cache_value(raw: bytes | memoryview) -> _CacheValue | None:
+    try:
+        data = json.loads(bytes(raw) if isinstance(raw, memoryview) else raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, list) or len(data) != 2:
+        return None
+    raw_defs, raw_refs = data
+    if not isinstance(raw_defs, list) or not isinstance(raw_refs, dict):
+        return None
+    try:
+        defs = tuple(SymbolDef(*row) for row in raw_defs)
+        ref_counts = {str(k): int(v) for k, v in raw_refs.items()}
+    except (TypeError, ValueError):
+        return None
+    return defs, frozenset(ref_counts), ref_counts
+
+
+def _disk_cache_get_many(
+    requests: Sequence[tuple[str, int, int, str, str]],
+) -> dict[_CacheKey, _CacheValue]:
+    if not requests:
+        return {}
+    db_path = _disk_cache_path()
+    if not db_path.is_file():
+        return {}
+    wanted = {(p, lang, backend): (mtime_ns, size) for p, mtime_ns, size, lang, backend in requests}
+    found: dict[_CacheKey, _CacheValue] = {}
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=1.0)
+        unique_paths = list({req[0] for req in requests})
+        for offset in range(0, len(unique_paths), 400):
+            batch = unique_paths[offset : offset + 400]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"SELECT path, mtime_ns, size, lang, backend, payload FROM file_symbols WHERE path IN ({placeholders})",
+                batch,
+            ).fetchall()
+            for p, mtime_ns, size, lang, backend, payload in rows:
+                expected = wanted.get((p, lang, backend))
+                if expected is None or expected != (mtime_ns, size):
+                    continue
+                decoded = _decode_cache_value(payload)
+                if decoded is not None:
+                    found[(p, mtime_ns, size)] = decoded
+    except (sqlite3.Error, OSError):
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    return found
+
+
+def _disk_cache_put_many(entries: Sequence[tuple[str, int, int, str, str, _CacheValue]]) -> None:
+    if not entries:
+        return
+    db_path = _disk_cache_path()
+    conn: sqlite3.Connection | None = None
+    try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), timeout=1.0)
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(_DISK_SCHEMA_SQL)
+        rows = [
+            (p, mtime_ns, size, lang, backend, sqlite3.Binary(_encode_cache_value(value)))
+            for p, mtime_ns, size, lang, backend, value in entries
+        ]
+        conn.executemany(
+            "INSERT OR REPLACE INTO file_symbols (path, mtime_ns, size, lang, backend, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _get_ts_parser(lang_name: str, ts_lang):
+    parsers = getattr(_TS_PARSERS, "parsers", None)
+    if parsers is None:
+        parsers = {}
+        _TS_PARSERS.parsers = parsers
+    cached = parsers.get(lang_name)
+    if cached is not None and cached[0] is ts_lang:
+        return cached[1]
+    from tree_sitter import Parser
+
+    parser = Parser(ts_lang)
+    parsers[lang_name] = (ts_lang, parser)
+    return parser
+
+
+def clear_symbol_cache(*, disk: bool = False) -> None:
     with _CACHE_LOCK:
         _SYMBOL_CACHE.clear()
+    if disk:
+        try:
+            _disk_cache_path().unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def language_for_path(path: Path) -> str | None:
@@ -1380,29 +1516,48 @@ def _extract_references(
     kw = KEYWORDS.get(lang_name, frozenset())
     counts: Counter[str] = Counter()
     is_bash = lang_name == "bash"
-    stack = [root_node]
-    while stack:
-        node = stack.pop()
-        if is_bash:
-            if node.type == "command_name" and node.named_child_count >= 1:
-                w = node.named_children[0]
-                if w.type == "word" and (w.start_byte, w.end_byte) not in def_spans:
-                    tok = _node_text(source, w)
-                    if len(tok) >= 2 and tok not in kw and _IDENT_RE.match(tok):
-                        counts[tok] += 1
-                continue
-            if node.type == "variable_name" and (node.start_byte, node.end_byte) not in def_spans:
-                tok = _node_text(source, node)
-                if len(tok) >= 2 and tok not in kw and _IDENT_RE.match(tok):
-                    counts[tok] += 1
-                continue
-        elif node.type in _IDENTIFIER_NODE_TYPES and (node.start_byte, node.end_byte) not in def_spans:
-            tok = _node_text(source, node)
-            if len(tok) >= 2 and tok not in kw and _IDENT_RE.match(tok):
-                counts[tok] += 1
-                continue
-        if node.named_child_count:
-            stack.extend(reversed(node.named_children))
+    ident_types = _IDENTIFIER_NODE_TYPES
+    ident_match = _IDENT_RE.match
+    cursor = root_node.walk()
+    retracing = False
+    while True:
+        if not retracing:
+            node = cursor.node
+            if node.is_named:
+                skip_children = False
+                ntype = node.type
+                if is_bash:
+                    if ntype == "command_name" and node.named_child_count >= 1:
+                        w = node.named_children[0]
+                        if (
+                            w.type == "word"
+                            and w.end_byte - w.start_byte >= 2
+                            and (w.start_byte, w.end_byte) not in def_spans
+                        ):
+                            tok = source[w.start_byte : w.end_byte].decode("utf-8", "replace")
+                            if len(tok) >= 2 and tok not in kw and ident_match(tok):
+                                counts[tok] += 1
+                        skip_children = True
+                    elif ntype == "variable_name" and (node.start_byte, node.end_byte) not in def_spans:
+                        if node.end_byte - node.start_byte >= 2:
+                            tok = source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+                            if len(tok) >= 2 and tok not in kw and ident_match(tok):
+                                counts[tok] += 1
+                        skip_children = True
+                elif ntype in ident_types and (node.start_byte, node.end_byte) not in def_spans:
+                    if node.end_byte - node.start_byte >= 2:
+                        tok = source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+                        if len(tok) >= 2 and tok not in kw and ident_match(tok):
+                            counts[tok] += 1
+                            skip_children = True
+                if not skip_children and cursor.goto_first_child():
+                    continue
+        if cursor.goto_next_sibling():
+            retracing = False
+        elif cursor.goto_parent():
+            retracing = True
+        else:
+            break
     return frozenset(counts), dict(counts)
 
 
@@ -1418,9 +1573,7 @@ def parse_source_symbols(source: str | bytes, lang_name: str, *, filename: str =
             return _parse_python_ast_fallback(text, filename)
         return (), frozenset(), {}
 
-    from tree_sitter import Parser
-
-    root = Parser(ts_lang).parse(data).root_node
+    root = _get_ts_parser(lang_name, ts_lang).parse(data).root_node
     if lang_name == "python":
         defs, def_spans = _extract_python_ts(data, root)
     elif lang_name in {"javascript", "typescript", "tsx"}:
@@ -1442,6 +1595,18 @@ def parse_source_symbols(source: str | bytes, lang_name: str, *, filename: str =
     return tuple(defs), refs, ref_counts
 
 
+def _cache_put_mem(key: _CacheKey, value: _CacheValue) -> None:
+    with _CACHE_LOCK:
+        _SYMBOL_CACHE[key] = value
+        _SYMBOL_CACHE.move_to_end(key)
+        while len(_SYMBOL_CACHE) > MAX_CACHE_FILES:
+            _SYMBOL_CACHE.popitem(last=False)
+
+
+def _backend_for(lang: str) -> str:
+    return "ts" if _load_ts_language(lang) is not None else "ast"
+
+
 def _parse_file_cached(path: Path) -> _CacheValue:
     lang = language_for_path(path)
     if lang is None:
@@ -1451,12 +1616,18 @@ def _parse_file_cached(path: Path) -> _CacheValue:
         st = resolved.stat()
     except OSError:
         return (), frozenset(), {}
-    key: _CacheKey = (os.path.normcase(str(resolved)), st.st_mtime_ns, st.st_size)
+    norm = os.path.normcase(str(resolved))
+    key: _CacheKey = (norm, st.st_mtime_ns, st.st_size)
     with _CACHE_LOCK:
         cached = _SYMBOL_CACHE.get(key)
         if cached is not None:
             _SYMBOL_CACHE.move_to_end(key)
             return cached
+    backend = _backend_for(lang)
+    disk_hit = _disk_cache_get_many(((norm, st.st_mtime_ns, st.st_size, lang, backend),)).get(key)
+    if disk_hit is not None:
+        _cache_put_mem(key, disk_hit)
+        return disk_hit
     try:
         data = resolved.read_bytes()
     except OSError:
@@ -1464,11 +1635,8 @@ def _parse_file_cached(path: Path) -> _CacheValue:
     if b"\x00" in data:
         return (), frozenset(), {}
     parsed = parse_source_symbols(data, lang, filename=str(resolved))
-    with _CACHE_LOCK:
-        _SYMBOL_CACHE[key] = parsed
-        _SYMBOL_CACHE.move_to_end(key)
-        while len(_SYMBOL_CACHE) > MAX_CACHE_FILES:
-            _SYMBOL_CACHE.popitem(last=False)
+    _cache_put_mem(key, parsed)
+    _disk_cache_put_many(((norm, st.st_mtime_ns, st.st_size, lang, backend, parsed),))
     return parsed
 
 
@@ -1476,6 +1644,18 @@ def parse_file_symbols(path: Path) -> tuple[tuple[SymbolDef, ...], frozenset[str
     """Extract (defs, refs) for `path`, backed by the process-wide `(path, mtime_ns, size)` LRU cache."""
     defs, refs, _ = _parse_file_cached(path)
     return defs, refs
+
+
+def _compile_layer_regex(patterns) -> re.Pattern[str] | None:
+    try:
+        return re.compile("|".join(f"(?:{p.regex.pattern})" for p in patterns))
+    except re.error:
+        return None
+
+
+def _dir_prefix(directory: Path) -> str:
+    raw = directory.as_posix().rstrip("/") + "/"
+    return raw.casefold() if FOLD else raw
 
 
 class _Ignore:
@@ -1489,25 +1669,45 @@ class _Ignore:
             text = (directory / ".gitignore").read_text(encoding="utf-8", errors="replace")
         except OSError:
             return self
+        from pathspec import GitIgnoreSpec
+
         spec = GitIgnoreSpec.from_lines((text.casefold() if FOLD else text).splitlines())
         patterns = tuple(pattern for pattern in spec.patterns if pattern.include is not None)
-        return _Ignore((*self.layers, (directory, patterns))) if patterns else self
+        if not patterns:
+            return self
+        has_negation = any(not p.include for p in patterns)
+        combined = _compile_layer_regex(patterns)
+        layer = (_dir_prefix(directory), combined, has_negation, patterns)
+        return _Ignore((*self.layers, layer))
 
-    def ignored(self, path: Path, is_dir: bool) -> bool:
+    def ignored_posix(self, path_norm: str, is_dir: bool) -> bool:
+        if not self.layers:
+            return False
+        target = f"{path_norm}/" if is_dir else path_norm
         result = False
-        for base, patterns in self.layers:
-            try:
-                relative = path.relative_to(base).as_posix()
-            except ValueError:
+        for base_prefix, combined, has_negation, patterns in self.layers:
+            if not target.startswith(base_prefix):
                 continue
-            if FOLD:
-                relative = relative.casefold()
-            if is_dir:
-                relative += "/"
-            for pattern in patterns:
+            relative = target[len(base_prefix) :]
+            if not relative or relative == "/":
+                continue
+            if combined is not None:
+                if combined.fullmatch(relative) is None:
+                    continue
+                if not has_negation:
+                    result = True
+                    continue
+            for pattern in reversed(patterns):
                 if pattern.regex.fullmatch(relative):
                     result = pattern.include
+                    break
         return result
+
+    def ignored(self, path: Path, is_dir: bool) -> bool:
+        if not self.layers:
+            return False
+        raw = path.as_posix()
+        return self.ignored_posix(raw.casefold() if FOLD else raw, is_dir)
 
 
 def _inside_worktrees(path: Path) -> bool:
@@ -1534,6 +1734,151 @@ def _is_non_binary_source(path: Path) -> bool:
     return b"\x00" not in chunk
 
 
+_RepoEntry = tuple[Path, str, int, int, str]
+
+
+def _collect_repo_entries(
+    target: Path,
+    root: Path | None = None,
+    *,
+    allow_file: Callable[[Path], bool] | None = None,
+    max_files: int = MAX_REPO_FILES,
+    verify_binary: bool = True,
+) -> list[_RepoEntry]:
+    boundary = target.resolve()
+    base = root.resolve() if root is not None else None
+    if boundary.is_file():
+        lang = language_for_path(boundary)
+        if lang is None:
+            return []
+        if allow_file is not None and not allow_file(boundary):
+            return []
+        try:
+            st = boundary.stat()
+        except OSError:
+            return []
+        if st.st_size > MAX_FILE_BYTES:
+            return []
+        norm = os.path.normcase(str(boundary))
+        if verify_binary:
+            with _CACHE_LOCK:
+                known = (norm, st.st_mtime_ns, st.st_size) in _SYMBOL_CACHE
+            if not known and not _is_non_binary_source(boundary):
+                return []
+        return [(boundary, norm, st.st_mtime_ns, st.st_size, lang)]
+    if not boundary.is_dir():
+        raise FileNotFoundError(str(target))
+
+    target_in_worktree = _inside_worktrees(boundary)
+    boundary_posix = boundary.as_posix().rstrip("/")
+    boundary_norm = boundary_posix.casefold() if FOLD else boundary_posix
+    rel_prefix_len = len(boundary_posix) + 1
+    candidates: list[tuple[int, str, Path, str, int, str]] = []
+    stack: list[tuple[Path, str, str, _Ignore, bool]] = [
+        (boundary, boundary_posix, boundary_norm, _initial_ignore(boundary, base), True)
+    ]
+
+    while stack:
+        current, cur_posix, cur_norm, ignore, ignore_loaded = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+
+        if not ignore_loaded:
+            for entry in entries:
+                if entry.name == ".gitignore":
+                    ignore = ignore.extend(current)
+                    break
+
+        cur_is_tool_meta = not target_in_worktree and current.name in {".mosscode", ".claude"}
+        sub_dirs: list[tuple[str, os.DirEntry[str]]] = []
+        sub_files: list[tuple[str, os.DirEntry[str], str]] = []
+
+        for entry in entries:
+            name = entry.name
+            try:
+                is_sym = entry.is_symlink()
+                is_junc = (not is_sym) and hasattr(entry, "is_junction") and entry.is_junction()
+                if is_junc:
+                    continue
+                if is_sym:
+                    if entry.is_dir(follow_symlinks=True):
+                        continue
+                    ext = os.path.splitext(name)[1].lower()
+                    lang = SUPPORTED_EXTENSIONS.get(ext)
+                    if lang is not None:
+                        sub_files.append((name, entry, lang))
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if name in SKIP_DIRS or (cur_is_tool_meta and name == "worktrees"):
+                        continue
+                    sub_dirs.append((name, entry))
+                    continue
+            except OSError:
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            lang = SUPPORTED_EXTENSIONS.get(ext)
+            if lang is not None:
+                sub_files.append((name, entry, lang))
+
+        sub_dirs.sort(key=lambda pair: pair[0], reverse=True)
+        for name, entry in sub_dirs:
+            name_folded = name.casefold() if FOLD else name
+            sub_norm = f"{cur_norm}/{name_folded}"
+            if ignore.ignored_posix(sub_norm, True):
+                continue
+            stack.append((Path(entry.path), f"{cur_posix}/{name}", sub_norm, ignore, False))
+
+        sub_files.sort(key=lambda triple: triple[0])
+        for name, entry, lang in sub_files:
+            name_folded = name.casefold() if FOLD else name
+            file_norm_posix = f"{cur_norm}/{name_folded}"
+            if ignore.ignored_posix(file_norm_posix, False):
+                continue
+            try:
+                if entry.is_symlink():
+                    resolved_file = Path(entry.path).resolve()
+                    if not inside(boundary, resolved_file) or not resolved_file.is_file():
+                        continue
+                    st = resolved_file.stat()
+                    rel_key = resolved_file.relative_to(boundary).as_posix()
+                else:
+                    resolved_file = Path(entry.path)
+                    st = entry.stat(follow_symlinks=False)
+                    rel_key = f"{cur_posix}/{name}"[rel_prefix_len:]
+                if allow_file is not None and not allow_file(resolved_file):
+                    continue
+            except (OSError, RuntimeError):
+                continue
+            if st.st_size > MAX_FILE_BYTES:
+                continue
+            norm_path = os.path.normcase(str(resolved_file))
+            candidates.append((st.st_mtime_ns, rel_key, resolved_file, norm_path, st.st_size, lang))
+
+    if len(candidates) > max_files:
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        need_binary_check = True
+    else:
+        candidates.sort(key=lambda item: item[1])
+        need_binary_check = verify_binary
+
+    selected: list[_RepoEntry] = []
+    if need_binary_check:
+        with _CACHE_LOCK:
+            cached_keys = set(_SYMBOL_CACHE.keys())
+        for mtime_ns, _, resolved_file, norm_path, size, lang in candidates:
+            if len(selected) >= max_files:
+                break
+            if (norm_path, mtime_ns, size) in cached_keys or _is_non_binary_source(resolved_file):
+                selected.append((resolved_file, norm_path, mtime_ns, size, lang))
+    else:
+        for mtime_ns, _, resolved_file, norm_path, size, lang in candidates[:max_files]:
+            selected.append((resolved_file, norm_path, mtime_ns, size, lang))
+    return selected
+
+
 def collect_repo_files(
     target: Path,
     root: Path | None = None,
@@ -1542,85 +1887,13 @@ def collect_repo_files(
     max_files: int = MAX_REPO_FILES,
 ) -> list[Path]:
     """Discover supported code files under `target`, honoring `.gitignore`, size/binary caps, and `allow_file`."""
-    boundary = target.resolve()
-    base = root.resolve() if root is not None else None
-    if boundary.is_file():
-        if not is_supported_file(boundary):
-            return []
-        if allow_file is not None and not allow_file(boundary):
-            return []
-        try:
-            if boundary.stat().st_size > MAX_FILE_BYTES:
-                return []
-        except OSError:
-            return []
-        return [boundary] if _is_non_binary_source(boundary) else []
-    if not boundary.is_dir():
-        raise FileNotFoundError(str(target))
-
-    target_in_worktree = _inside_worktrees(boundary)
-    ignores = {boundary: _initial_ignore(boundary, base)}
-    candidates: list[tuple[int, str, Path]] = []
-
-    for directory, folders, names in os.walk(boundary):
-        current = Path(directory)
-        ignore = ignores.pop(current, None) or _Ignore()
-        kept: list[str] = []
-        for name in sorted(folders):
-            sub = current / name
-            if name in SKIP_DIRS:
-                continue
-            if not target_in_worktree and name == "worktrees" and current.name in {".mosscode", ".claude"}:
-                continue
-            try:
-                if sub.is_symlink() or sub.is_junction():
-                    continue
-                resolved_sub = sub.resolve()
-            except (OSError, RuntimeError):
-                continue
-            if not inside(boundary, resolved_sub) or ignore.ignored(sub, True):
-                continue
-            kept.append(name)
-            ignores[sub] = ignore.extend(sub)
-        folders[:] = kept
-
-        for name in sorted(names):
-            file_path = current / name
-            if not is_supported_file(file_path):
-                continue
-            if ignore.ignored(file_path, False):
-                continue
-            try:
-                resolved_file = file_path.resolve()
-                if not inside(boundary, resolved_file) or not resolved_file.is_file():
-                    continue
-                if allow_file is not None and not allow_file(resolved_file):
-                    continue
-                st = resolved_file.stat()
-            except (OSError, RuntimeError):
-                continue
-            if st.st_size > MAX_FILE_BYTES:
-                continue
-            rel_key = resolved_file.relative_to(boundary).as_posix()
-            candidates.append((st.st_mtime_ns, rel_key, resolved_file))
-
-    if len(candidates) > max_files:
-        candidates.sort(key=lambda item: (-item[0], item[1]))
-    else:
-        candidates.sort(key=lambda item: item[1])
-
-    selected: list[Path] = []
-    for _, _, resolved_file in candidates:
-        if len(selected) >= max_files:
-            break
-        if _is_non_binary_source(resolved_file):
-            selected.append(resolved_file)
-    return selected
+    return [entry[0] for entry in _collect_repo_entries(target, root, allow_file=allow_file, max_files=max_files)]
 
 
-def _subtokens(identifier: str) -> set[str]:
-    expanded = _CAMEL_BOUNDARY_RE.sub(lambda m: f"{m.group(1) or m.group(3)}_{m.group(2) or m.group(4)}", identifier)
-    return {part.lower() for part in expanded.split("_") if len(part) >= 2}
+@functools.lru_cache(maxsize=8192)
+def _subtokens(identifier: str) -> frozenset[str]:
+    expanded = _CAMEL_BOUNDARY_2.sub(r"\1_\2", _CAMEL_BOUNDARY_1.sub(r"\1_\2", identifier))
+    return frozenset(part.lower() for part in expanded.split("_") if len(part) >= 2)
 
 
 def tokenize_query(query: str) -> tuple[frozenset[str], frozenset[str]]:
@@ -1633,14 +1906,56 @@ def tokenize_query(query: str) -> tuple[frozenset[str], frozenset[str]]:
         if len(low) < 2 or low in _QUERY_STOPWORDS:
             continue
         exact.add(low)
-        for sub in _subtokens(tok):
-            if sub not in _QUERY_STOPWORDS:
-                subs.add(sub)
+        for sub_tok in _subtokens(tok):
+            if sub_tok not in _QUERY_STOPWORDS:
+                subs.add(sub_tok)
     return frozenset(exact), frozenset(subs | exact)
 
 
 def _is_specific_symbol(sym: str) -> bool:
     return ("_" in sym or any(c.isupper() for c in sym[1:]) or len(sym) >= 8) and not sym.startswith("_")
+
+
+def _ppr_indexed(
+    n: int,
+    in_srcs: list[list[int]],
+    in_weights: list[list[float]],
+    dangling: Sequence[int],
+    pers_raw: list[float],
+    *,
+    alpha: float = PAGERANK_ALPHA,
+    max_iter: int = PAGERANK_MAX_ITER,
+    tol: float = PAGERANK_TOL,
+) -> list[float]:
+    if n == 0:
+        return []
+    if n == 1:
+        return [1.0]
+    pers_sum = sum(pers_raw)
+    if pers_sum <= 0.0 or not math.isfinite(pers_sum):
+        inv_n = 1.0 / n
+        pers = [inv_n] * n
+    else:
+        inv_sum = 1.0 / pers_sum
+        pers = [v * inv_sum for v in pers_raw]
+    in_graph = [(pers[i], tuple(in_srcs[i]), tuple(in_weights[i])) for i in range(n)]
+    dangling_tuple = tuple(dangling)
+    sumprod = math.sumprod
+    rank = list(pers)
+    teleport_scale = 1.0 - alpha
+    for _ in range(max_iter):
+        get = rank.__getitem__
+        if dangling_tuple:
+            dangling_mass = sum(map(get, dangling_tuple))
+            base_factor = teleport_scale + alpha * dangling_mass
+        else:
+            base_factor = teleport_scale
+        nxt = [base_factor * p + (sumprod(map(get, us), ws) if us else 0.0) for p, us, ws in in_graph]
+        diff = sum(map(abs, map(sub, nxt, rank)))
+        rank = nxt
+        if diff < tol:
+            break
+    return rank
 
 
 def personalized_pagerank(
@@ -1657,51 +1972,42 @@ def personalized_pagerank(
     n = len(node_list)
     if n == 0:
         return {}
-    node_set = set(node_list)
-
-    pers_raw = {u: max(0.0, float(personalization.get(u, 0.0))) for u in node_list}
-    pers_sum = sum(pers_raw.values())
-    if pers_sum <= 0.0 or not math.isfinite(pers_sum):
-        pers = {u: 1.0 / n for u in node_list}
-    else:
-        pers = {u: pers_raw[u] / pers_sum for u in node_list}
-
     if n == 1:
         return {node_list[0]: 1.0}
 
-    norm_out: dict[str, list[tuple[str, float]]] = {}
-    dangling: list[str] = []
-    for u in node_list:
+    idx_of = {u: i for i, u in enumerate(node_list)}
+    pers_raw = [max(0.0, float(personalization.get(u, 0.0))) for u in node_list]
+
+    in_srcs: list[list[int]] = [[] for _ in range(n)]
+    in_weights: list[list[float]] = [[] for _ in range(n)]
+    dangling: list[int] = []
+    for u_idx, u in enumerate(node_list):
         raw_targets = edges.get(u)
         if not raw_targets:
-            dangling.append(u)
+            dangling.append(u_idx)
             continue
-        valid = [
-            (v, float(w)) for v, w in raw_targets.items() if v != u and v in node_set and w > 0.0 and math.isfinite(w)
-        ]
-        total_w = sum(w for _, w in valid)
-        if total_w <= 0.0:
-            dangling.append(u)
-        else:
-            norm_out[u] = [(v, w / total_w) for v, w in valid]
-
-    rank = dict(pers)
-    teleport_scale = 1.0 - alpha
-    for _ in range(max_iter):
-        dangling_mass = sum(rank[u] for u in dangling)
-        base_factor = teleport_scale + alpha * dangling_mass
-        nxt = {v: base_factor * pers[v] for v in node_list}
-        for u, targets in norm_out.items():
-            ru = alpha * rank[u]
-            if ru <= 0.0:
+        valid: list[tuple[int, float]] = []
+        total_w = 0.0
+        for v, w in raw_targets.items():
+            if v == u:
                 continue
-            for v, prob in targets:
-                nxt[v] += ru * prob
-        diff = sum(abs(nxt[v] - rank[v]) for v in node_list)
-        rank = nxt
-        if diff < tol:
-            break
-    return rank
+            v_idx = idx_of.get(v)
+            if v_idx is None:
+                continue
+            fw = float(w)
+            if fw > 0.0 and math.isfinite(fw):
+                valid.append((v_idx, fw))
+                total_w += fw
+        if total_w <= 0.0:
+            dangling.append(u_idx)
+        else:
+            scale = alpha / total_w
+            for v_idx, fw in valid:
+                in_srcs[v_idx].append(u_idx)
+                in_weights[v_idx].append(fw * scale)
+
+    rank = _ppr_indexed(n, in_srcs, in_weights, dangling, pers_raw, alpha=alpha, max_iter=max_iter, tol=tol)
+    return {node_list[i]: rank[i] for i in range(n)}
 
 
 def _resolve_focus_keys(
@@ -1767,102 +2073,208 @@ def build_repo_map(
     """Build a token-budgeted repository structural map ranked via Personalized PageRank."""
     root_resolved = root.resolve()
     target_resolved = (target or root).resolve()
-    discovered = collect_repo_files(target_resolved, root_resolved, allow_file=allow_file)
+    discovered = _collect_repo_entries(target_resolved, root_resolved, allow_file=allow_file, verify_binary=False)
     if not discovered:
         msg = "未找到可索引的代码文件。"
         return RepoMapResult(msg, 0, 0, 0, 0, estimate_text(msg), False)
 
-    file_defs: dict[str, tuple[SymbolDef, ...]] = {}
-    file_ref_counts: dict[str, dict[str, int]] = {}
-    indexed_by_norm: dict[str, str] = {}
-    defines: dict[str, list[str]] = defaultdict(list)
+    parsed_by_key: dict[_CacheKey, _CacheValue] = {}
+    missing_entries: list[tuple[Path, str, int, int, str, str]] = []
+    backend_cache: dict[str, str] = {}
+    with _CACHE_LOCK:
+        for path, norm, mtime_ns, size, lang in discovered:
+            key: _CacheKey = (norm, mtime_ns, size)
+            cached = _SYMBOL_CACHE.get(key)
+            if cached is not None:
+                _SYMBOL_CACHE.move_to_end(key)
+                parsed_by_key[key] = cached
+            else:
+                backend = backend_cache.get(lang)
+                if backend is None:
+                    backend = _backend_for(lang)
+                    backend_cache[lang] = backend
+                missing_entries.append((path, norm, mtime_ns, size, lang, backend))
 
-    for path in discovered:
-        if path.is_relative_to(root_resolved):
-            rel = path.relative_to(root_resolved).as_posix()
-        elif path.is_relative_to(target_resolved):
-            rel = path.relative_to(target_resolved).as_posix()
+    if missing_entries:
+        disk_hits = _disk_cache_get_many([(n, m, s, lang, b) for _, n, m, s, lang, b in missing_entries])
+        newly_parsed_disk: list[tuple[str, int, int, str, str, _CacheValue]] = []
+        newly_parsed_mem: list[tuple[_CacheKey, _CacheValue]] = []
+        for path, norm, mtime_ns, size, lang, backend in missing_entries:
+            key = (norm, mtime_ns, size)
+            hit = disk_hits.get(key)
+            if hit is not None:
+                parsed_by_key[key] = hit
+                newly_parsed_mem.append((key, hit))
+                continue
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in data:
+                continue
+            parsed = parse_source_symbols(data, lang, filename=str(path))
+            parsed_by_key[key] = parsed
+            newly_parsed_mem.append((key, parsed))
+            newly_parsed_disk.append((norm, mtime_ns, size, lang, backend, parsed))
+        if newly_parsed_mem:
+            with _CACHE_LOCK:
+                for key, val in newly_parsed_mem:
+                    _SYMBOL_CACHE[key] = val
+                    _SYMBOL_CACHE.move_to_end(key)
+                while len(_SYMBOL_CACHE) > MAX_CACHE_FILES:
+                    _SYMBOL_CACHE.popitem(last=False)
+        if newly_parsed_disk:
+            _disk_cache_put_many(newly_parsed_disk)
+
+    file_defs: dict[str, tuple[SymbolDef, ...]] = {}
+    file_ref_counts: list[dict[str, int]] = []
+    all_files: list[str] = []
+    indexed_by_norm: dict[str, str] = {}
+    defines: dict[str, list[int]] = defaultdict(list)
+
+    root_prefix = root_resolved.as_posix().rstrip("/") + "/"
+    target_prefix = target_resolved.as_posix().rstrip("/") + "/"
+    root_prefix_fold = root_prefix.casefold() if FOLD else root_prefix
+    target_prefix_fold = target_prefix.casefold() if FOLD else target_prefix
+    root_prefix_len = len(root_prefix)
+    target_prefix_len = len(target_prefix)
+
+    for path, norm, mtime_ns, size, _ in discovered:
+        entry_val = parsed_by_key.get((norm, mtime_ns, size))
+        if entry_val is None:
+            continue
+        p_posix = str(path).replace("\\", "/") if os.sep == "\\" else str(path)
+        p_cmp = p_posix.casefold() if FOLD else p_posix
+        if p_cmp.startswith(root_prefix_fold):
+            rel = p_posix[root_prefix_len:]
+        elif p_cmp.startswith(target_prefix_fold):
+            rel = p_posix[target_prefix_len:]
         else:
-            rel = path.as_posix()
-        indexed_by_norm[os.path.normcase(str(path))] = rel
-        defs, _, ref_counts = _parse_file_cached(path)
+            rel = p_posix
+        f_idx = len(all_files)
+        all_files.append(rel)
+        indexed_by_norm[norm] = rel
+        defs, _, ref_counts = entry_val
         file_defs[rel] = defs
-        file_ref_counts[rel] = ref_counts
+        file_ref_counts.append(ref_counts)
         seen_names: set[str] = set()
         for sym in defs:
             if sym.name and sym.name not in seen_names:
                 seen_names.add(sym.name)
-                defines[sym.name].append(rel)
+                defines[sym.name].append(f_idx)
 
-    all_files = list(file_defs.keys())
+    if not all_files:
+        msg = "未找到可索引的代码文件。"
+        return RepoMapResult(msg, 0, 0, 0, 0, estimate_text(msg), False)
+
+    n_files = len(all_files)
     total_symbols = sum(len(v) for v in file_defs.values())
     if total_symbols == 0:
-        msg = f"已扫描 {len(all_files)} 个代码文件，未提取到顶层符号定义。"
-        return RepoMapResult(msg, len(all_files), 0, 0, 0, estimate_text(msg), False)
+        msg = f"已扫描 {n_files} 个代码文件，未提取到顶层符号定义。"
+        return RepoMapResult(msg, n_files, 0, 0, 0, estimate_text(msg), False)
 
     exact_q, all_q = tokenize_query(query)
     focus_set = _resolve_focus_keys(focus_files, root_resolved, target_resolved, indexed_by_norm, all_files)
 
-    edges: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
-    sym_edge_weights: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
+    sym_base_weights: dict[str, float] = {}
+    in_srcs: list[list[int]] = [[] for _ in range(n_files)]
+    in_weights: list[list[float]] = [[] for _ in range(n_files)]
+    dangling: list[int] = []
+    out_totals: list[float] = [0.0] * n_files
+    src_sym_flows: list[list[tuple[str, float, bool]]] = [[] for _ in range(n_files)]
+    sqrt = math.sqrt
 
-    for src, ref_counts in file_ref_counts.items():
+    for src_idx, ref_counts in enumerate(file_ref_counts):
+        src_edges: dict[int, float] = {}
+        matched_syms = src_sym_flows[src_idx]
         for sym, count in ref_counts.items():
             definers = defines.get(sym)
             if not definers:
                 continue
-            w = 1.0
-            sym_low = sym.lower()
-            if len(sym) >= 2 and (sym_low in all_q or bool(_subtokens(sym) & all_q)):
-                w *= 10.0
-            if _is_specific_symbol(sym):
-                w *= 10.0
-            if sym.startswith("_"):
-                w *= 0.1
-            if len(definers) > 5:
-                w *= 1.0 / math.sqrt(len(definers))
-            w *= math.sqrt(max(count, 1))
-            for dst in definers:
-                if dst != src:
-                    edges[src][dst] += w
-                    sym_edge_weights[src].append((dst, sym, w))
+            if len(definers) == 1 and definers[0] == src_idx:
+                continue
+            base_w = sym_base_weights.get(sym)
+            if base_w is None:
+                base_w = 1.0
+                if all_q and len(sym) >= 2 and (sym.lower() in all_q or not all_q.isdisjoint(_subtokens(sym))):
+                    base_w *= 10.0
+                if _is_specific_symbol(sym):
+                    base_w *= 10.0
+                if sym.startswith("_"):
+                    base_w *= 0.1
+                if len(definers) > 5:
+                    base_w *= 1.0 / sqrt(len(definers))
+                sym_base_weights[sym] = base_w
+            w = base_w if count <= 1 else base_w * sqrt(count)
+            has_self = False
+            for dst_idx in definers:
+                if dst_idx != src_idx:
+                    src_edges[dst_idx] = src_edges.get(dst_idx, 0.0) + w
+                else:
+                    has_self = True
+            matched_syms.append((sym, w, has_self))
+        total_w = sum(src_edges.values())
+        if total_w <= 0.0:
+            dangling.append(src_idx)
+        else:
+            out_totals[src_idx] = total_w
+            scale = PAGERANK_ALPHA / total_w
+            for dst_idx, ew in src_edges.items():
+                in_srcs[dst_idx].append(src_idx)
+                in_weights[dst_idx].append(ew * scale)
 
-    pers: dict[str, float] = {}
+    q_len = len(all_q)
+    pers_raw: list[float] = []
     for rel in all_files:
         score = 1.0
         if rel in focus_set:
             score += 50.0
         if all_q:
-            stem = Path(rel).stem
-            file_tokens = {stem.lower(), *_subtokens(stem)}
-            for s in file_defs[rel]:
-                file_tokens.add(s.name.lower())
-                file_tokens.update(_subtokens(s.name))
-            matched_q = all_q & file_tokens
+            stem = rel.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            matched_q: set[str] = set()
+            stem_low = stem.lower()
+            if stem_low in all_q:
+                matched_q.add(stem_low)
+            if len(matched_q) < q_len:
+                matched_q.update(all_q.intersection(_subtokens(stem)))
+            if len(matched_q) < q_len:
+                for s in file_defs[rel]:
+                    s_low = s.name.lower()
+                    if s_low in all_q:
+                        matched_q.add(s_low)
+                    if len(matched_q) < q_len:
+                        matched_q.update(all_q.intersection(_subtokens(s.name)))
+                    if len(matched_q) == q_len:
+                        break
             if matched_q:
                 score += 10.0 * len(matched_q)
-        pers[rel] = score
+        pers_raw.append(score)
 
-    file_rank = personalized_pagerank(all_files, edges, pers)
+    rank_list = _ppr_indexed(n_files, in_srcs, in_weights, dangling, pers_raw)
+    file_rank = {all_files[i]: rank_list[i] for i in range(n_files)}
 
-    sym_inbound_flow: dict[tuple[str, str], float] = defaultdict(float)
-    for src, triples in sym_edge_weights.items():
-        out_total = sum(edges[src].values())
+    total_sym_flow: dict[str, float] = defaultdict(float)
+    self_sym_flow: dict[tuple[int, str], float] = {}
+    for src_idx in range(n_files):
+        out_total = out_totals[src_idx]
         if out_total <= 0.0:
             continue
-        src_flow = PAGERANK_ALPHA * file_rank.get(src, 0.0) / out_total
-        for dst, sym_name, w in triples:
-            sym_inbound_flow[(dst, sym_name)] += src_flow * w
+        src_flow = PAGERANK_ALPHA * rank_list[src_idx] / out_total
+        for sym_name, w, has_self in src_sym_flows[src_idx]:
+            flow = src_flow * w
+            total_sym_flow[sym_name] += flow
+            if has_self:
+                self_sym_flow[(src_idx, sym_name)] = flow
 
     parent_index: dict[tuple[str, int], int] = {}
     scored_symbols: list[tuple[float, float, int, str, int]] = []
 
-    for rel in all_files:
+    for f_idx, rel in enumerate(all_files):
         defs = file_defs[rel]
         if not defs:
             continue
-        f_rank = file_rank.get(rel, 0.0)
-        base_sym_rank = f_rank / math.sqrt(len(defs))
+        f_rank = rank_list[f_idx]
+        base_sym_rank = f_rank / sqrt(len(defs))
         last_top_idx: int | None = None
         for idx, sym in enumerate(defs):
             if sym.depth == 0:
@@ -1870,13 +2282,18 @@ def build_repo_map(
             elif last_top_idx is not None:
                 parent_index[(rel, idx)] = last_top_idx
 
-            s_score = base_sym_rank + sym_inbound_flow.get((rel, sym.name), 0.0)
+            inbound = total_sym_flow.get(sym.name, 0.0)
+            if inbound:
+                self_f = self_sym_flow.get((f_idx, sym.name))
+                if self_f:
+                    inbound -= self_f
+            s_score = base_sym_rank + inbound
             if all_q:
                 sym_low = sym.name.lower()
                 qname_low = sym.qualified_name.lower()
                 if sym_low in exact_q or qname_low in exact_q:
                     s_score *= 8.0
-                elif sym_low in all_q or bool(_subtokens(sym.name) & all_q):
+                elif sym_low in all_q or not all_q.isdisjoint(_subtokens(sym.name)):
                     s_score *= 3.0
             if sym.name.startswith("_") and sym.name != "__init__":
                 s_score *= 0.5
@@ -1884,6 +2301,10 @@ def build_repo_map(
 
     scored_symbols.sort(reverse=True)
     file_order = sorted(all_files, key=lambda f: (-file_rank.get(f, 0.0), f))
+    formatted_lines = {
+        rel: tuple(f"{'  ' * (sym.depth + 1)}[L{sym.start_line}-L{sym.end_line}] {sym.signature}" for sym in defs)
+        for rel, defs in file_defs.items()
+    }
 
     def render_prefix(count: int, *, with_footer: bool) -> tuple[str, int, int]:
         chosen_by_file: dict[str, set[int]] = defaultdict(set)
@@ -1901,13 +2322,9 @@ def build_repo_map(
             if not indices:
                 continue
             shown_files += 1
-            defs = file_defs[rel]
-            lines = [f"{rel}:"]
-            for idx in sorted(indices):
-                sym = defs[idx]
-                shown_syms += 1
-                indent = "  " * (sym.depth + 1)
-                lines.append(f"{indent}[L{sym.start_line}-L{sym.end_line}] {sym.signature}")
+            sym_lines = formatted_lines[rel]
+            shown_syms += len(indices)
+            lines = [f"{rel}:", *(sym_lines[idx] for idx in sorted(indices))]
             blocks.append("\n".join(lines))
         body = "\n\n".join(blocks)
         if with_footer:
@@ -1915,10 +2332,12 @@ def build_repo_map(
             body = body + footer if body else footer.lstrip()
         return body, shown_files, shown_syms
 
-    full_text, full_files, full_syms = render_prefix(len(scored_symbols), with_footer=False)
-    full_tokens = estimate_text(full_text)
-    if full_tokens <= max_tokens:
-        return RepoMapResult(full_text, len(all_files), full_files, total_symbols, full_syms, full_tokens, False)
+    total_chars = sum(len(rel) + 2 + sum(len(line) + 1 for line in lines) for rel, lines in formatted_lines.items())
+    if (total_chars >> 2) <= max_tokens:
+        full_text, full_files, full_syms = render_prefix(len(scored_symbols), with_footer=False)
+        full_tokens = estimate_text(full_text)
+        if full_tokens <= max_tokens:
+            return RepoMapResult(full_text, len(all_files), full_files, total_symbols, full_syms, full_tokens, False)
 
     lo, hi = 1, len(scored_symbols) - 1
     best: tuple[str, int, int, int] | None = None

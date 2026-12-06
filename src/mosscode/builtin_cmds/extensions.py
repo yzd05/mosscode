@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from rich.cells import cell_len
-
 from ..agents import claude_model
 from ..agents.runtime import GLOBAL_BAN, WORKSPACE_TOOLS, effective_mode, stats
 from ..agents.tasks import ORIGIN_LABELS, STATUS_LABELS
@@ -67,6 +65,8 @@ def _server_names(ctx: CommandContext):
 
 
 def skills_report(catalog, name: str = "", active=()) -> str:
+    from rich.cells import cell_len
+
     if name:
         skill = catalog.get(name)
         if skill is None:
@@ -373,6 +373,8 @@ def _agent_model(conversation, agent) -> str:
 
 
 def agents_report(conversation, name: str = "") -> str:
+    from rich.cells import cell_len
+
     if conversation.registry is None or not getattr(conversation, "agents_enabled", False):
         return "当前会话未启用工具，子 Agent 不可用。"
     catalog = conversation.agents
@@ -471,6 +473,8 @@ def _preview(text: str, lines: int = 12, size: int = 1500) -> list[str]:
 
 
 def tasks_report(conversation, task_id: str = "") -> str:
+    from rich.cells import cell_len
+
     tasks = conversation.tasks
     if task_id:
         task = tasks.get(task_id)
@@ -519,6 +523,8 @@ def tasks_report(conversation, task_id: str = "") -> str:
 
 
 def _command_report(task) -> str:
+    from rich.cells import cell_len
+
     from ..tools.background import OUTPUT_LINES, size_text, status_text
 
     info = task.command

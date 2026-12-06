@@ -1,6 +1,5 @@
 """Approximate context accounting: no tokenizer, anchored on the last reported usage."""
 
-import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -19,20 +18,36 @@ def estimate_text(text: str) -> int:
     """ASCII at 4 characters per token, every other character (CJK etc.) as one token: errs high."""
     if not text:
         return 0
+    if text.isascii():
+        return (len(text) + 3) >> 2
     ascii_count = len(text.encode("ascii", "ignore"))
-    return math.ceil(ascii_count / 4) + len(text) - ascii_count
+    return ((ascii_count + 3) >> 2) + len(text) - ascii_count
 
 
 def estimate_message(message: Message) -> int:
+    cached = getattr(message, "_cached_tokens", None)
+    if cached is not None:
+        return cached
     total = MESSAGE_OVERHEAD
-    total += sum(b.image.tokens if b.image is not None else estimate_text(b.text) for b in message.content)
-    total += sum(estimate_text(call.name) + estimate_text(call.arguments) for call in message.tool_calls)
-    total += sum(estimate_text(result.model_text()) for result in message.tool_results)
-    return total + sum(image.tokens for result in message.tool_results for image in result.images)
+    for block in message.content:
+        total += block.image.tokens if block.image is not None else estimate_text(block.text)
+    for call in message.tool_calls:
+        total += estimate_text(call.name) + estimate_text(call.arguments)
+    for result in message.tool_results:
+        total += estimate_text(result.model_text())
+        for image in result.images:
+            total += image.tokens
+    if type(message) is Message:
+        object.__setattr__(message, "_cached_tokens", total)
+    return total
 
 
 def estimate_messages(messages: Sequence[Message]) -> int:
-    return sum(estimate_message(m) for m in messages)
+    total = 0
+    for message in messages:
+        cached = getattr(message, "_cached_tokens", None)
+        total += cached if cached is not None else estimate_message(message)
+    return total
 
 
 @dataclass(frozen=True)
@@ -119,6 +134,7 @@ class ContextMeter:
         fixed: Callable[[], str] = lambda: "",
         *,
         extra_tokens: int | None = None,
+        fixed_tokens: int | None = None,
     ) -> ContextSnapshot:
         current_extra = estimate_text(extra) if extra_tokens is None else extra_tokens
         if self.anchor is not None and self.anchor_length <= len(history):
@@ -128,7 +144,8 @@ class ContextMeter:
             tokens = max(0, self.anchor + delta)
             source: ContextSource = "reported" if len(history) == self.anchor_length and delta_extra == 0 else "mixed"
             return ContextSnapshot(tokens=tokens, source=source, anchored_tokens=self.anchor, delta_tokens=delta)
-        tokens = estimate_text(fixed()) + estimate_messages(history) + current_extra
+        base_tokens = estimate_text(fixed()) if fixed_tokens is None else fixed_tokens
+        tokens = base_tokens + estimate_messages(history) + current_extra
         return ContextSnapshot(tokens=tokens, source="estimated")
 
     def estimate(

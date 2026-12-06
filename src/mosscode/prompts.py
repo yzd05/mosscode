@@ -1,14 +1,14 @@
 """Stable instructions and request-only supplements; no SDK or history mutation."""
 
-import json
+from __future__ import annotations
+
 import os
-import platform
 import re
-import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .messages import (
     PREFIX_KINDS as PREFIX_KINDS,
@@ -26,7 +26,10 @@ from .messages import (
 from .messages import (
     split_global_and_project_prompt as split_global_and_project_prompt,
 )
-from .security import SecurityError, inside, resolve_path
+from .paths import SecurityError, inside, resolve_path
+
+if TYPE_CHECKING:
+    from datetime import datetime
 
 
 @dataclass(frozen=True)
@@ -348,6 +351,8 @@ def memory_section(indexes: str) -> str:
 
 def git_snapshot(root: Path, *, timeout: float = 3.0, max_lines: int = 30) -> dict:
     """A start-of-session snapshot; it is not refreshed as the agent edits files."""
+    import subprocess
+
     options = {"creationflags": 0x08000000} if os.name == "nt" else {}
 
     def git(*args):
@@ -427,6 +432,9 @@ def environment(
     shell: str | None = None,
     today: str | None = None,
 ) -> Supplement:
+    import json
+    import platform
+
     facts = {
         "date": today or current_date(),
         "os": platform.system(),
@@ -474,7 +482,10 @@ def gap_reminder(last: datetime | None, now: datetime | None = None, *, hours: i
     """After resuming a session last active >= 6 hours ago: files may have changed since."""
     if last is None:
         return None
-    now = now or datetime.now().astimezone()
+    if now is None:
+        from datetime import datetime as _datetime
+
+        now = _datetime.now().astimezone()
     elapsed = (now - last).total_seconds() / 3600
     if elapsed < hours:
         return None

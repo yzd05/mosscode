@@ -445,3 +445,31 @@ def test_web_search_configuration(tmp_path):
         with pytest.raises(ConfigError):
             load_settings(write(tmp_path, web_search=bad))
     assert create_backend(WebSearchConfig("tavily", api_key="v")) is not None
+
+
+def test_page_end_chunk_algorithm_matches_character_scan():
+    from mosscode.tools.web import page_end
+
+    def reference_page_end(text: str, start: int, tokens: int) -> int:
+        cost, end = 0.0, len(text)
+        for index in range(start, len(text)):
+            cost += 0.25 if text[index] < "\x80" else 1.0
+            if cost > tokens:
+                end = index
+                break
+        if end < len(text):
+            cut = text.rfind("\n", start, end)
+            if cut > start + (end - start) // 2:
+                end = cut + 1
+        return end
+
+    samples = [
+        "",
+        "abcdefg\nhijklmn\nopqrst\n",
+        "中文段落内容测试\n第二行混合English和汉字12345\n" * 40,
+        "a" * 500 + "\n" + "汉" * 300 + "\n" + "xyz" * 200,
+    ]
+    for sample in samples:
+        for start in (0, min(5, len(sample)), len(sample)):
+            for budget in (0, 1, 2, 3, 4, 15, 50, 200):
+                assert page_end(sample, start, budget) == reference_page_end(sample, start, budget)

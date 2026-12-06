@@ -1,7 +1,6 @@
 """Project-owned messages and stream events; SDK types stop at the adapters."""
 
 import re
-import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -40,6 +39,8 @@ def user_content(text: str, images: Mapping[str, ImageRef] | None = None) -> tup
 
 
 def message_id() -> str:
+    import secrets
+
     return secrets.token_hex(6)
 
 

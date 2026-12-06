@@ -90,8 +90,16 @@ def find_mentions(text: str, root: Path) -> list[Mention]:
 
 
 def _listing(path: Path) -> tuple[str, int]:
-    entries = sorted(path.iterdir(), key=lambda item: (not item.is_dir(), item.name.casefold()))
-    lines = [item.name + ("/" if item.is_dir() else "") for item in entries[:LISTING_LIMIT]]
+    entries: list[tuple[bool, str, str]] = []
+    with os.scandir(path) as it:
+        for item in it:
+            try:
+                is_dir = item.is_dir()
+            except OSError:
+                is_dir = False
+            entries.append((not is_dir, item.name.casefold(), item.name + ("/" if is_dir else "")))
+    entries.sort()
+    lines = [label for _, _, label in entries[:LISTING_LIMIT]]
     if len(entries) > LISTING_LIMIT:
         lines.append(f"…（另有 {len(entries) - LISTING_LIMIT} 项）")
     return "\n".join(lines) or "（空目录）", len(entries)

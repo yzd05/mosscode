@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -232,6 +233,11 @@ class ExecutionCancelled(asyncio.CancelledError):
         self.result = result
 
 
+@lru_cache(maxsize=128)
+def _params_json_schema(model: type[Params]) -> dict[str, Any]:
+    return model.model_json_schema()
+
+
 class Tool(ABC):
     name: str
     description: str
@@ -267,11 +273,17 @@ class Tool(ABC):
         return path.relative_to(self.root).as_posix() if path.is_relative_to(self.root) else str(path)
 
     def definition(self) -> ToolDefinition:
+        key = (self.name, self.description, self.prompt_summary, self.prompt_guidelines, self.params_model)
+        cached = getattr(self, "_cached_definition", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         guidelines = tuple(dict.fromkeys(rule.strip() for rule in self.prompt_guidelines if rule.strip()))
         description = "\n".join((self.description, *(f"- {rule}" for rule in guidelines)))
-        return ToolDefinition(
-            self.name, description, self.params_model.model_json_schema(), self.prompt_summary, guidelines
+        result = ToolDefinition(
+            self.name, description, _params_json_schema(self.params_model), self.prompt_summary, guidelines
         )
+        self._cached_definition = (key, result)
+        return result
 
     @abstractmethod
     async def execute(self, params: Params) -> tuple[str, dict[str, Any]]: ...

@@ -397,6 +397,7 @@ class AgentLoop:
         self._anchored_supplements = ""
         self._anchored_env = ""
         self._last_env_tokens = 0
+        self._fixed_cache: tuple[tuple, str, str, str, str, Any, str, int] | None = None
         self.compact_failures = 0
         self.compactions = 0
         self.collapses: list[Collapse] = []
@@ -601,11 +602,39 @@ class AgentLoop:
         prompt = PromptRequest(self._prompt(definitions), prefix + extra)
         return stream(self.provider, messages, prompt, definitions, limits=self.run_budget)
 
+    def _fixed_bundle(self, definitions=None) -> tuple[str, int]:
+        defs = self._definitions() if definitions is None else definitions
+        cached = self._fixed_cache
+        if cached is not None:
+            c_defs, c_sys, c_inst, c_skill, c_agent, c_builder, c_text, c_tokens = cached
+            if (
+                c_sys == self.system
+                and c_inst == self.instructions
+                and c_skill == self.skill_catalog
+                and c_agent == self.agent_catalog
+                and c_builder is self.policies.build_system_prompt
+                and len(defs) == len(c_defs)
+                and all(a is b for a, b in zip(defs, c_defs))
+            ):
+                return c_text, c_tokens
+        schemas = json.dumps([asdict(d) for d in defs], ensure_ascii=False)
+        text = self._prompt(defs) + schemas
+        tokens = estimate_text(text)
+        self._fixed_cache = (
+            defs,
+            self.system,
+            self.instructions,
+            self.skill_catalog,
+            self.agent_catalog,
+            self.policies.build_system_prompt,
+            text,
+            tokens,
+        )
+        return text, tokens
+
     def _fixed_text(self) -> str:
         """System prompt and tool definitions, for a full estimate when no usage anchors it."""
-        definitions = self._definitions()
-        schemas = json.dumps([asdict(d) for d in definitions], ensure_ascii=False)
-        return self._prompt(definitions) + schemas
+        return self._fixed_bundle()[0]
 
     def projected(self) -> list[Message]:
         """The messages requests are built from: the history with its collapsed part replaced by summaries."""
@@ -647,9 +676,10 @@ class AgentLoop:
     def context_snapshot(self, extra: Sequence[Message] = (), env_text: str = "") -> ContextSnapshot:
         definitions = self._definitions()
         tool_names = tuple(d.name for d in definitions)
+        fixed_text, fixed_tokens = self._fixed_bundle(definitions)
         if self.meter.anchor is not None and (
             (self._anchored_tools is not None and tool_names != self._anchored_tools)
-            or (self._anchored_fixed is not None and self._fixed_text() != self._anchored_fixed)
+            or (self._anchored_fixed is not None and fixed_text != self._anchored_fixed)
         ):
             self.meter.invalidate()
             self._reset_anchor_meta()
@@ -661,10 +691,18 @@ class AgentLoop:
             if self.meter.anchor is not None and not normalized_env and self._last_env_tokens
             else estimate_text(normalized_env)
         )
+        messages: Sequence[Message]
+        if extra:
+            messages = self.projected() + list(extra)
+        elif self.collapses:
+            messages = self.projected()
+        else:
+            messages = self.history
         snapshot = self.meter.measure(
-            self.projected() + list(extra),
-            fixed=self._fixed_text,
+            messages,
+            fixed=lambda: fixed_text,
             extra_tokens=env_tokens + supplements_tokens,
+            fixed_tokens=fixed_tokens,
         )
         if snapshot.source == "reported" and (
             supplements_text != self._anchored_supplements

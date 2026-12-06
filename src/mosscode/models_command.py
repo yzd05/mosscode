@@ -1,19 +1,26 @@
 """`moss models`: search the model catalog, show what each provider matched, refresh the user's copy."""
 
+from __future__ import annotations
+
 import argparse
-import io
 import json
 import sys
+import unicodedata
 from pathlib import Path
-
-import httpx
+from typing import TYPE_CHECKING
 
 from .catalog import HOST_PROVIDERS, SOURCE, Catalog, ModelInfo, decode, encode, load_catalog, save, slim, tokens_label
 
+if TYPE_CHECKING:
+    import httpx
+
 LIMIT = 30
+_HEADERS = ("条目", "服务商", "窗口", "输出上限", "输入/百万", "输出/百万", "图片")
 
 
 def download(url: str = SOURCE, *, transport: httpx.BaseTransport | None = None) -> bytes:
+    import httpx
+
     with httpx.Client(transport=transport, timeout=60, follow_redirects=True) as client:
         response = client.get(url)
         response.raise_for_status()
@@ -28,18 +35,20 @@ def _vision(value: bool | None) -> str:
     return "?" if value is None else "是" if value else "否"
 
 
-def _table(rows: list[list[str]]) -> str:
-    from rich.console import Console
-    from rich.table import Table
+def _display_width(text: str) -> int:
+    if text.isascii():
+        return len(text)
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
 
-    table = Table(box=None, pad_edge=False, show_edge=False)
-    for header in ("条目", "服务商", "窗口", "输出上限", "输入/百万", "输出/百万", "图片"):
-        table.add_column(header, no_wrap=True)
-    for row in rows:
-        table.add_row(*row)
-    console = Console(width=200, file=io.StringIO())
-    console.print(table)
-    return "\n".join(line.rstrip() for line in console.file.getvalue().splitlines())
+
+def _table(rows: list[list[str]]) -> str:
+    all_rows = [list(_HEADERS), *rows]
+    widths = [max(_display_width(row[i]) for row in all_rows) for i in range(len(_HEADERS))]
+    lines: list[str] = []
+    for row in all_rows:
+        parts = [cell + " " * (widths[i] - _display_width(cell)) for i, cell in enumerate(row)]
+        lines.append("  ".join(parts).rstrip())
+    return "\n".join(lines)
 
 
 def _row(info: ModelInfo) -> list[str]:
@@ -99,6 +108,8 @@ def matches(config: str | None) -> tuple[str, int]:
 
 
 def update(home: Path | None = None, fetch=download) -> tuple[str, int]:
+    import httpx
+
     try:
         raw = json.loads(fetch())
         if not isinstance(raw, dict):

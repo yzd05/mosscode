@@ -10,9 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import yaml
-
-from .catalog import ModelInfo, load_catalog, lookup, tokens_label
+from .catalog import Catalog, ModelInfo, load_catalog, lookup, tokens_label
 from .context import ContextBudget
 from .prompts import DEFAULT_SYSTEM_PROMPT, stable_prompt
 from .redaction import (
@@ -349,6 +347,8 @@ def _user_sections(home: Path | None) -> tuple[SandboxConfig, tuple[str, ...], t
     path = (Path.home() if home is None else home) / ".mosscode" / "config.yaml"
     if not path.is_file():
         return SandboxConfig(), (), ()
+    import yaml
+
     problem = f"项目配置不能放宽沙箱和命令环境，这两项以用户配置 {path} 为准，但"
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -487,7 +487,7 @@ def _links(raw: Any) -> tuple[str, ...]:
     return tuple(links)
 
 
-def _provider(raw: Any, home: Path | None = None) -> ProviderConfig:
+def _provider(raw: Any, home: Path | None = None, *, catalog: Catalog | None = None) -> ProviderConfig:
     if not isinstance(raw, dict):
         raise ConfigError("providers 的每一项必须是配置对象。")
     allowed = set(ProviderConfig.__dataclass_fields__) - {"catalog", "from_catalog", "entry"}
@@ -586,7 +586,7 @@ def _provider(raw: Any, home: Path | None = None) -> ProviderConfig:
     for key in ("context_window", "compact_threshold"):
         if data.get(key) is not None:
             data[key] = _positive_int(data[key], key)
-    _catalog_defaults(data)
+    _catalog_defaults(data, catalog=catalog)
     if (
         thinking is not None
         and thinking["type"] == "enabled"
@@ -617,12 +617,12 @@ def catalog_window(info: ModelInfo, output: int | None = None) -> int | None:
     return None
 
 
-def _catalog_defaults(data: dict) -> None:
+def _catalog_defaults(data: dict, *, catalog: Catalog | None = None) -> None:
     """Fill the window, output limit and image support the configuration leaves out from the model catalog."""
     alias = data.get("catalog_model")
     if alias is not None and (not isinstance(alias, str) or not alias.strip()):
         raise ConfigError("catalog_model 必须是非空字符串。")
-    catalog = load_catalog()
+    catalog = catalog if catalog is not None else load_catalog()
     info = lookup(data["model"], base_url=data.get("base_url"), protocol=data["protocol"], alias=alias, catalog=catalog)
     if alias and info is None:
         raise ConfigError(
@@ -706,17 +706,20 @@ def settings_from_env(
     if not matched:
         return None
     model_override = str(env.get("MOSSCODE_MODEL") or "").strip() or None
+    cat = load_catalog()
     providers: list[ProviderConfig] = []
     for idx, (var, preset_key) in enumerate(matched):
         entry: dict[str, Any] = {"name": preset_key, "preset": preset_key, "api_key_env": var}
         if idx == 0 and model_override is not None:
             entry["model"] = model_override
-        providers.append(_provider(entry, home))
+        providers.append(_provider(entry, home, catalog=cat))
     return Settings(providers=tuple(providers), default_provider=providers[0].name, source=None)
 
 
 def render_config(provider: dict[str, Any]) -> str:
     """The file `moss setup` writes, with one provider made the default."""
+    import yaml
+
     body = yaml.safe_dump(
         {"default_provider": provider["name"], "providers": [provider]}, sort_keys=False, allow_unicode=True
     )
@@ -727,6 +730,8 @@ def render_config(provider: dict[str, Any]) -> str:
 
 
 def load_settings(path: str | Path, home: Path | None = None) -> Settings:
+    import yaml
+
     try:
         content = Path(path).read_bytes()
         raw = yaml.safe_load(content.decode("utf-8"))
@@ -767,7 +772,8 @@ def load_settings(path: str | Path, home: Path | None = None) -> Settings:
         "sandbox",
     }:
         raise ConfigError("配置顶层包含未知字段。")
-    providers = tuple(_provider(item, home) for item in raw["providers"])
+    cat = load_catalog()
+    providers = tuple(_provider(item, home, catalog=cat) for item in raw["providers"])
     if len({p.name for p in providers}) != len(providers):
         raise ConfigError("Provider name 不能重复。")
     default = raw.get("default_provider")

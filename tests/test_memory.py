@@ -807,3 +807,34 @@ async def test_plan_mode_requires_approval_for_global_user_scope_memory_writes(t
     )
     assert not allowed.is_error
     await conv.close()
+
+
+def test_memory_store_cache_invalidates_on_external_edit_add_and_delete(tmp_path):
+    store = MemoryStore(tmp_path / "user", tmp_path / "project")
+    store.save("project", "cache-rule", "project", "初始描述", "初始正文关键词 alpha_quartz", today="2026-05-01")
+    assert [n.name for n in store.load("project")] == ["cache-rule"]
+    assert store.search("alpha_quartz")[0][0].name == "cache-rule"
+
+    note_path = tmp_path / "project" / "cache-rule.md"
+    note_path.write_text(
+        "---\nname: cache-rule\ndescription: 修改后描述\ntype: project\nupdated: 2026-05-02\n---\n\n"
+        "更新后的正文关键词 beta_zircon\n",
+        encoding="utf-8",
+    )
+    reloaded = store.load("project")
+    assert reloaded[0].description == "修改后描述"
+    assert store.search("beta_zircon")[0][0].name == "cache-rule"
+    assert store.search("alpha_quartz") == []
+
+    extra_path = tmp_path / "project" / "hand-added.md"
+    extra_path.write_text(
+        "---\nname: hand-added\ndescription: 手动添加\ntype: project\nupdated: 2026-05-03\n---\n\n"
+        "额外关键词 gamma_cobalt\n",
+        encoding="utf-8",
+    )
+    assert {n.name for n in store.load("project")} == {"cache-rule", "hand-added"}
+    assert store.search("gamma_cobalt")[0][0].name == "hand-added"
+
+    note_path.unlink()
+    assert [n.name for n in store.load("project")] == ["hand-added"]
+    assert store.search("beta_zircon") == []

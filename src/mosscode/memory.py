@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 from collections import Counter
@@ -32,6 +33,8 @@ BM25_K1 = 1.5
 BM25_B = 0.75
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TOKEN_RUN = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+)*|[\u4e00-\u9fff\u3400-\u4dbf]+")
+_SPLIT_SEP = re.compile(r"[_-]+")
+_SLUG_SEP = re.compile(r"[_\s]+")
 _CJK_PARTICLES = frozenset("的了着吗呢吧啊呀")
 
 SECRET_PATTERNS = (
@@ -148,7 +151,7 @@ def tokenize_memory(text: str, *, cjk_unigrams: bool = False) -> list[str]:
                 if cjk_unigrams:
                     tokens.extend(ch for ch in run if ch not in _CJK_PARTICLES)
         else:
-            parts = [part for part in re.split(r"[_-]+", run) if part]
+            parts = [part for part in _SPLIT_SEP.split(run) if part]
             if not parts:
                 continue
             tokens.append(run)
@@ -220,6 +223,22 @@ class MemoryStore:
     def __init__(self, user_dir: Path, project_dir: Path):
         self.dirs = {"user": Path(user_dir), "project": Path(project_dir)}
         self._lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._note_cache: dict[tuple[str, str], tuple[int, int, int, Note]] = {}
+        self._scope_cache: dict[str, tuple[tuple[tuple[str, int, int, int], ...], tuple[Note, ...]]] = {}
+        self._bm25_doc_cache: dict[tuple[str, str, int, int, int, bool], tuple[dict[str, int], int, str, str]] = {}
+        self._corpus_cache: dict[
+            tuple[tuple[str, ...], tuple[tuple[str, str, int, int, int], ...], bool],
+            tuple[
+                tuple[Note, ...],
+                tuple[dict[str, int], ...],
+                tuple[int, ...],
+                tuple[str, ...],
+                tuple[str, ...],
+                float,
+                dict[str, int],
+            ],
+        ] = {}
 
     @classmethod
     def for_project(cls, root: Path, home: Path | None = None) -> "MemoryStore":
@@ -228,25 +247,73 @@ class MemoryStore:
     def directory(self, scope: str) -> Path:
         return self.dirs[scope]
 
+    def _invalidate_scope(self, scope: str, filename: str | None = None) -> None:
+        with self._cache_lock:
+            self._scope_cache.pop(scope, None)
+            if filename is not None:
+                self._note_cache.pop((scope, filename), None)
+            self._corpus_cache.clear()
+
+    def _load_scope_stamped(self, scope: str) -> tuple[tuple[Note, ...], tuple[tuple[str, int, int, int], ...]]:
+        folder = self.dirs[scope]
+        entries: list[tuple[str, str, int, int, int]] = []
+        s_isreg = stat.S_ISREG
+        try:
+            with os.scandir(folder) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == INDEX_FILE or not name.endswith(".md"):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=entry.is_symlink())
+                        if not s_isreg(st.st_mode):
+                            continue
+                    except OSError:
+                        continue
+                    entries.append((name, entry.path, st.st_mtime_ns, st.st_size, st.st_ctime_ns))
+        except OSError:
+            return (), ()
+        entries.sort(key=lambda item: item[0])
+        fingerprint = tuple((name, mtime_ns, size, ctime_ns) for name, _, mtime_ns, size, ctime_ns in entries)
+        with self._cache_lock:
+            cached_scope = self._scope_cache.get(scope)
+            if cached_scope is not None and cached_scope[0] == fingerprint:
+                return cached_scope[1], fingerprint
+            existing_notes = {name: self._note_cache.get((scope, name)) for name, _, _, _, _ in entries}
+        loaded: list[Note] = []
+        updated_notes: list[tuple[str, int, int, int, Note]] = []
+        for name, raw_path, mtime_ns, size, ctime_ns in entries:
+            hit = existing_notes.get(name)
+            if hit is not None and hit[0] == mtime_ns and hit[1] == size and hit[2] == ctime_ns:
+                loaded.append(hit[3])
+                continue
+            path = Path(raw_path)
+            try:
+                note = parse_note(scope, path, path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError):
+                note = Note(scope, path.stem, "", "", "", "", path, "无法读取")
+            loaded.append(note)
+            updated_notes.append((name, mtime_ns, size, ctime_ns, note))
+        loaded.sort(key=lambda n: (not n.error, n.pinned, n.updated), reverse=True)
+        result = tuple(loaded)
+        with self._cache_lock:
+            for name, mtime_ns, size, ctime_ns, note in updated_notes:
+                self._note_cache[(scope, name)] = (mtime_ns, size, ctime_ns, note)
+            live_names = {name for name, _, _, _, _ in entries}
+            stale_keys = [k for k in self._note_cache if k[0] == scope and k[1] not in live_names]
+            for k in stale_keys:
+                self._note_cache.pop(k, None)
+            self._scope_cache[scope] = (fingerprint, result)
+        return result, fingerprint
+
     def load(self, scope: str | None = None) -> list[Note]:
         """Valid and broken notes, pinned then newest first within each scope; user scope before project."""
         if scope is not None and scope not in SCOPES:
             raise MemoryFailure("invalid_scope", "scope 只能是 user 或 project。")
-        notes = []
+        notes: list[Note] = []
         for name in (scope,) if scope else SCOPES:
-            folder = self.dirs[name]
-            try:
-                files = sorted(p for p in folder.glob("*.md") if p.name != INDEX_FILE and p.is_file())
-            except OSError:
-                files = []
-            loaded = []
-            for path in files:
-                try:
-                    loaded.append(parse_note(name, path, path.read_text(encoding="utf-8")))
-                except (OSError, UnicodeError):
-                    loaded.append(Note(name, path.stem, "", "", "", "", path, "无法读取"))
-            loaded.sort(key=lambda n: (not n.error, n.pinned, n.updated), reverse=True)
-            notes += loaded
+            loaded, _ = self._load_scope_stamped(name)
+            notes.extend(loaded)
         return notes
 
     def find(self, name: str) -> list[Note]:
@@ -287,47 +354,119 @@ class MemoryStore:
             return []
         need_cjk_unigrams = any(len(tok) == 1 and "\u3400" <= tok <= "\u9fff" for tok in q_tokens)
         scopes = (scope,) if scope else ("project", "user")
-        notes = [note for sc in scopes for note in self.load(sc) if not note.error]
+
+        scope_results: list[tuple[str, tuple[Note, ...], tuple[tuple[str, int, int, int], ...]]] = []
+        corpus_fp_parts: list[tuple[str, str, int, int, int]] = []
+        for sc in scopes:
+            loaded, fp = self._load_scope_stamped(sc)
+            scope_results.append((sc, loaded, fp))
+            for fname, mtime_ns, size, ctime_ns in fp:
+                corpus_fp_parts.append((sc, fname, mtime_ns, size, ctime_ns))
+        corpus_key = (scopes, tuple(corpus_fp_parts), need_cjk_unigrams)
+
+        with self._cache_lock:
+            cached_corpus = self._corpus_cache.get(corpus_key)
+
+        if cached_corpus is not None:
+            notes, doc_tfs, doc_lens, names_lower, descs_lower, avgdl, df_counts = cached_corpus
+        else:
+            stamp_by_note: dict[tuple[str, str], tuple[int, int, int]] = {
+                (sc, fname): (mtime_ns, size, ctime_ns) for sc, fname, mtime_ns, size, ctime_ns in corpus_fp_parts
+            }
+            valid_notes = tuple(note for _, loaded, _ in scope_results for note in loaded if not note.error)
+            if not valid_notes:
+                return []
+            doc_tfs_list: list[dict[str, int]] = []
+            doc_lens_list: list[int] = []
+            names_lower_list: list[str] = []
+            descs_lower_list: list[str] = []
+            df_counts = {}
+            new_doc_entries: list[
+                tuple[tuple[str, str, int, int, int, bool], tuple[dict[str, int], int, str, str]]
+            ] = []
+            with self._cache_lock:
+                doc_cache = self._bm25_doc_cache
+                for note in valid_notes:
+                    st = stamp_by_note.get((note.scope, note.filename), (0, 0, 0))
+                    dkey = (note.scope, note.filename, st[0], st[1], st[2], need_cjk_unigrams)
+                    dhit = doc_cache.get(dkey)
+                    if dhit is not None:
+                        tf_map, doc_len, n_low, d_low = dhit
+                    else:
+                        name_toks = tokenize_memory(note.name, cjk_unigrams=need_cjk_unigrams)
+                        desc_toks = tokenize_memory(note.description, cjk_unigrams=need_cjk_unigrams)
+                        body_toks = tokenize_memory(note.body, cjk_unigrams=need_cjk_unigrams)
+                        tf_map = {}
+                        for tok in name_toks:
+                            tf_map[tok] = tf_map.get(tok, 0) + 3
+                        for tok in desc_toks:
+                            tf_map[tok] = tf_map.get(tok, 0) + 2
+                        for tok in body_toks:
+                            tf_map[tok] = tf_map.get(tok, 0) + 1
+                        doc_len = len(name_toks) * 3 + len(desc_toks) * 2 + len(body_toks)
+                        n_low = note.name.lower()
+                        d_low = note.description.lower()
+                        new_doc_entries.append((dkey, (tf_map, doc_len, n_low, d_low)))
+                    doc_tfs_list.append(tf_map)
+                    doc_lens_list.append(doc_len)
+                    names_lower_list.append(n_low)
+                    descs_lower_list.append(d_low)
+                    for term in tf_map:
+                        df_counts[term] = df_counts.get(term, 0) + 1
+                if new_doc_entries:
+                    if len(doc_cache) > 2048:
+                        doc_cache.clear()
+                    for dkey, dval in new_doc_entries:
+                        doc_cache[dkey] = dval
+            total_len = sum(doc_lens_list)
+            avgdl = total_len / len(valid_notes) if total_len > 0 else 1.0
+            notes = valid_notes
+            doc_tfs = tuple(doc_tfs_list)
+            doc_lens = tuple(doc_lens_list)
+            names_lower = tuple(names_lower_list)
+            descs_lower = tuple(descs_lower_list)
+            with self._cache_lock:
+                if len(self._corpus_cache) >= 8:
+                    self._corpus_cache.clear()
+                self._corpus_cache[corpus_key] = (
+                    notes,
+                    doc_tfs,
+                    doc_lens,
+                    names_lower,
+                    descs_lower,
+                    avgdl,
+                    df_counts,
+                )
+
         if not notes:
             return []
-
-        doc_tfs: list[Counter[str]] = []
-        doc_lens: list[int] = []
-        for note in notes:
-            bag = (
-                tokenize_memory(note.name, cjk_unigrams=need_cjk_unigrams) * 3
-                + tokenize_memory(note.description, cjk_unigrams=need_cjk_unigrams) * 2
-                + tokenize_memory(note.body, cjk_unigrams=need_cjk_unigrams)
-            )
-            doc_tfs.append(Counter(bag))
-            doc_lens.append(len(bag))
-
         n_docs = len(notes)
-        total_len = sum(doc_lens)
-        avgdl = total_len / n_docs if total_len > 0 else 1.0
         q_counts = Counter(q_tokens)
-        idf: dict[str, float] = {}
-        for term in q_counts:
-            df = sum(1 for tf_map in doc_tfs if term in tf_map)
+        q_weights: list[tuple[str, float]] = []
+        k1_plus_1 = BM25_K1 + 1.0
+        for term, q_tf in q_counts.items():
+            df = df_counts.get(term, 0)
             if df > 0:
-                idf[term] = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+                q_weights.append((term, math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)) * q_tf * k1_plus_1))
 
         norm_q = cleaned.lower()
-        slug_q = re.sub(r"[_\s]+", "-", norm_q).strip("-")
+        slug_q = _SLUG_SEP.sub("-", norm_q).strip("-")
+        has_slug = len(slug_q) >= 2
+        k1_base = BM25_K1 * (1.0 - BM25_B)
+        k1_b_inv_avgdl = BM25_K1 * BM25_B / avgdl
         scored: list[tuple[Note, float]] = []
-        for note, tf_map, doc_len in zip(notes, doc_tfs, doc_lens):
+        for note, tf_map, doc_len, name_lower, desc_lower in zip(notes, doc_tfs, doc_lens, names_lower, descs_lower):
             bm25 = 0.0
-            for term, q_tf in q_counts.items():
-                tf = tf_map.get(term, 0)
-                if tf > 0:
-                    denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc_len / avgdl))
-                    bm25 += idf[term] * ((tf * (BM25_K1 + 1.0)) / denom) * q_tf
+            if q_weights:
+                length_norm = k1_base + k1_b_inv_avgdl * doc_len
+                for term, weight in q_weights:
+                    tf = tf_map.get(term)
+                    if tf is not None:
+                        bm25 += weight * (tf / (tf + length_norm))
             bonus = 0.0
-            name_lower = note.name.lower()
-            desc_lower = note.description.lower()
-            if norm_q in name_lower or (len(slug_q) >= 2 and slug_q in name_lower):
+            if norm_q in name_lower or (has_slug and slug_q in name_lower):
                 bonus += 2.0
-            if norm_q in desc_lower or (len(slug_q) >= 2 and slug_q in desc_lower):
+            if norm_q in desc_lower or (has_slug and slug_q in desc_lower):
                 bonus += 1.0
             score = bm25 + bonus
             if score <= 0.0:
@@ -416,6 +555,7 @@ class MemoryStore:
                     pass
             note = Note(scope, name, type_, description.strip(), updated, body.strip(), path, pinned=effective_pinned)
             atomic_write(path, note.text())
+            self._invalidate_scope(scope, path.name)
             self._write_index(scope)
         return note, created
 
@@ -430,6 +570,7 @@ class MemoryStore:
                 hint = f"；{SCOPE_LABELS[other]}有同名笔记" if (self.dirs[other] / f"{name}.md").is_file() else ""
                 raise MemoryFailure("not_found", f"{SCOPE_LABELS[scope]}没有名为 {name} 的笔记{hint}。")
             path.unlink()
+            self._invalidate_scope(scope, path.name)
             self._write_index(scope)
         return path
 

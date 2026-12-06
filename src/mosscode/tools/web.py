@@ -82,13 +82,37 @@ def untrusted(text: str) -> str:
 
 def page_end(text: str, start: int, tokens: int = PAGE_TOKENS) -> int:
     """Where a page starting at `start` ends, by context.estimate_text's measure, preferring a line break."""
-    cost, end = 0.0, len(text)
-    for index in range(start, len(text)):
-        cost += 0.25 if text[index] < "\x80" else 1.0
-        if cost > tokens:
-            end = index
-            break
-    if end < len(text):
+    n = len(text)
+    if start >= n:
+        return n
+    limit_q = tokens * 4
+    if limit_q < 0:
+        return start
+    if text.isascii():
+        end = min(n, start + limit_q)
+    else:
+        pos = start
+        rem_q = limit_q
+        while rem_q >= 4 and pos < n:
+            step = rem_q >> 2
+            nxt = pos + step
+            if nxt > n:
+                nxt = n
+            chunk = text[pos:nxt]
+            if chunk.isascii():
+                rem_q -= nxt - pos
+            else:
+                ascii_count = len(chunk.encode("ascii", "ignore"))
+                rem_q -= ascii_count + ((nxt - pos - ascii_count) << 2)
+            pos = nxt
+        end = n
+        while pos < n:
+            rem_q -= 1 if text[pos] < "\x80" else 4
+            if rem_q < 0:
+                end = pos
+                break
+            pos += 1
+    if end < n:
         cut = text.rfind("\n", start, end)
         if cut > start + (end - start) // 2:
             end = cut + 1

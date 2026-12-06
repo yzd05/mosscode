@@ -632,3 +632,71 @@ async def test_repomap_symlink_escape_excluded_and_read_symbol_credential_redact
     assert not sym_res.is_error, sym_res.output
     assert secret_value not in sym_res.output
     assert "[已隐藏的密钥]" in sym_res.output
+
+
+def test_repomap_disk_cache_persists_invalidates_on_edit_and_handles_corrupt_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repomap.clear_symbol_cache(disk=True)
+    mod = tmp_path / "cached_mod.py"
+    mod.write_text("def initial_symbol(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+
+    first = repomap.build_repo_map(tmp_path)
+    assert "initial_symbol" in first.text
+    assert repomap._disk_cache_path().is_file()
+
+    repomap.clear_symbol_cache()
+    parse_calls = 0
+    original_parse = repomap.parse_source_symbols
+
+    def counting_parse(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return original_parse(*args, **kwargs)
+
+    monkeypatch.setattr(repomap, "parse_source_symbols", counting_parse)
+    second = repomap.build_repo_map(tmp_path)
+    assert second.text == first.text and parse_calls == 0
+
+    mod.write_text("def updated_symbol_name(y: str) -> str:\n    return y.strip()\n", encoding="utf-8")
+    third = repomap.build_repo_map(tmp_path)
+    assert "updated_symbol_name" in third.text and "initial_symbol" not in third.text and parse_calls == 1
+
+    repomap.clear_symbol_cache()
+    repomap._disk_cache_path().write_bytes(b"corrupted sqlite bytes")
+    fourth = repomap.build_repo_map(tmp_path)
+    assert "updated_symbol_name" in fourth.text and parse_calls == 2
+
+
+def test_personalized_pagerank_matches_reference_power_iteration():
+    nodes = ["a", "b", "c", "d", "e"]
+    edges = {
+        "a": {"b": 2.0, "c": 1.0, "a": 9.0},
+        "b": {"c": 3.0, "d": 1.0},
+        "c": {"a": 1.0},
+        "d": {},
+        "e": {"b": 4.0, "d": 2.0},
+    }
+    pers = {"a": 5.0, "b": 1.0, "c": 1.0, "d": 0.0, "e": 2.0}
+    actual = repomap.personalized_pagerank(nodes, edges, pers)
+
+    total_p = sum(pers.values())
+    norm_p = {u: pers[u] / total_p for u in nodes}
+    rank = dict(norm_p)
+    alpha = repomap.PAGERANK_ALPHA
+    for _ in range(repomap.PAGERANK_MAX_ITER):
+        dangling_mass = rank["d"]
+        nxt = {v: (1.0 - alpha + alpha * dangling_mass) * norm_p[v] for v in nodes}
+        for u, targets in edges.items():
+            valid = [(v, w) for v, w in targets.items() if v != u and w > 0]
+            s = sum(w for _, w in valid)
+            if s > 0:
+                for v, w in valid:
+                    nxt[v] += alpha * rank[u] * (w / s)
+        diff = sum(abs(nxt[v] - rank[v]) for v in nodes)
+        rank = nxt
+        if diff < repomap.PAGERANK_TOL:
+            break
+
+    for node in nodes:
+        assert actual[node] == pytest.approx(rank[node], abs=1e-9)

@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path
-
-from rich.text import Text
+from typing import TYPE_CHECKING
 
 from ..commands import CommandContext
 from ..memory import SCOPE_LABELS
 from ..messages import ProviderError
 from ..session import _clean_title, count_messages, fork_session, read_title, write_title
 from .common import CLEARED, DEFAULT_MUTED_COLOR, _first_line, _muted, choice_row, confirm_tasks
+
+if TYPE_CHECKING:
+    from rich.text import Text
 
 
 async def _clear(ctx: CommandContext, argument: str) -> None:

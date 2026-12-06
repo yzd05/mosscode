@@ -146,3 +146,28 @@ def test_token_labels():
         "252K",
         "?",
     ]
+
+
+def test_lazy_catalog_matches_full_materialization_and_rejects_malformed_rows():
+    import pytest
+
+    from mosscode.catalog import _packaged, catalog_models_for_vendor
+
+    _packaged.cache_clear()
+    packaged = load_catalog()
+    fast_hit = lookup("claude-sonnet-4-5", protocol="anthropic-messages", catalog=packaged)
+    assert fast_hit is not None and fast_hit.context_window
+    assert "claude-sonnet-4-5" in packaged.models
+    assert "no-such-model-xyz" not in packaged.models
+    assert len(packaged.models) > 1000
+    assert packaged.models["claude-sonnet-4-5"] == fast_hit
+    assert lookup("claude-sonnet-4-5", protocol="anthropic-messages", catalog=packaged) == fast_hit
+    vendor_items = catalog_models_for_vendor(("anthropic",), prefixes=("claude-",), limit=5, catalog=packaged)
+    assert vendor_items and all(info.provider == "anthropic" for _, info in vendor_items)
+    assert any(info.name == "claude-sonnet-4-5" for info in packaged.search("claude-sonnet-4-5"))
+
+    with pytest.raises(ValueError):
+        decode(b"not valid gzip bytes")
+    bad_rows = gzip.compress(json.dumps({"fields": list(FIELDS), "models": {"broken": ["only_one"]}}).encode("utf-8"))
+    with pytest.raises(TypeError):
+        decode(bad_rows)

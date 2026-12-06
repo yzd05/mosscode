@@ -1,18 +1,11 @@
-import argparse
-import asyncio
-import json
+from __future__ import annotations
+
 import sys
 from contextlib import aclosing
-from dataclasses import asdict
 from pathlib import Path
-from time import monotonic
+from typing import TYPE_CHECKING
 
-from .agents import AgentCatalog
-from .agents.tasks import Announcer
-from .appearance import compact_notice
-from .builtin_commands import BUILTIN, typed
 from .catalog import load_catalog
-from .commands import CommandRegistry, argument_problem, parse_input, unknown_note
 from .config import (
     ConfigError,
     Settings,
@@ -25,53 +18,71 @@ from .config import (
     project_summary,
     settings_from_env,
 )
-from .conversation import Conversation, Notice, Resumed
-from .credentials import plaintext_notice, protect
 from .launcher import is_terminal, parse_arguments
-from .mcp_config import MCPConfigError, ProjectMCP, load_mcp_settings, project_mcp
-from .messages import (
-    STOPPED_EARLY,
-    AutoContinue,
-    CompactFailed,
-    CompactFinished,
-    CompactStarted,
-    Completed,
-    ContextCollapsed,
-    Delta,
-    FilesAttached,
-    Message,
-    ProviderError,
-    ReplyRetry,
-    ResponseBoundary,
-    ResultsCleared,
-    Retrying,
-    RunStopped,
-    ToolProgress,
-    UsageUpdate,
-)
-from .permissions import PermissionConfigError
-from .providers import create_provider
-from .runtime_factory import (
-    build_conversation,
-    build_hook_engine,
-    build_mcp_manager,
-    build_memory_options,
-    claude_notice,
-    load_skills_and_commands,
-)
-from .sandbox import configure as configure_sandbox
-from .sandbox import first_start_hint
-from .session import Session, prune_all
-from .skills import ForkRequest
-from .tools import create_default_registry
-from .tools.background import HEADLESS_TIME_LIMIT
-from .tools.shell import ShellNotFound
-from .usage import request_usage_text
 
+if TYPE_CHECKING:
+    import argparse
+
+    from .commands import CommandRegistry
+    from .conversation import Conversation
+    from .mcp_config import ProjectMCP
+    from .messages import Message
+
+BUILTIN = None
 ConfigTrustApp = None
 MCPTrustApp = None
 MossCodeApp = None
 ProviderSelectApp = None
+create_default_registry = None
+create_provider = None
+load_mcp_settings = None
+
+
+def _builtin():
+    if BUILTIN is not None:
+        return BUILTIN
+    from .builtin_commands import BUILTIN as loaded
+
+    return loaded
+
+
+def _create_provider():
+    if create_provider is not None:
+        return create_provider
+    from .providers import create_provider as loaded
+
+    return loaded
+
+
+def _create_default_registry():
+    if create_default_registry is not None:
+        return create_default_registry
+    from .tools import create_default_registry as loaded
+
+    return loaded
+
+
+def _load_mcp_settings():
+    if load_mcp_settings is not None:
+        return load_mcp_settings
+    from .mcp_config import load_mcp_settings as loaded
+
+    return loaded
+
+
+def _is_cli_error(exc: BaseException) -> bool:
+    if isinstance(exc, ConfigError):
+        return True
+    for mod_name, attr in (
+        ("mosscode.messages", "ProviderError"),
+        ("mosscode.permissions", "PermissionConfigError"),
+        ("mosscode.mcp_config", "MCPConfigError"),
+        ("mosscode.tools.shell", "ShellNotFound"),
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and isinstance(exc, getattr(mod, attr)):
+            return True
+    return False
 
 
 def _tui_attr(name: str):
@@ -87,13 +98,16 @@ def _tui_attr(name: str):
 
 def _headless_input(
     text: str,
-    commands: CommandRegistry = BUILTIN,
+    commands: CommandRegistry | None = None,
     notices: tuple[str, ...] = (),
 ) -> tuple[str, str | None, str | None]:
     """-p sends messages, prompt commands and skills; returns (prompt, command, skill) or exits with 2.
 
     For a skill the prompt is its argument: the request is rendered once the tools are known.
     """
+    from .commands import argument_problem, parse_input, unknown_note
+
+    commands = _builtin() if commands is None else commands
     parsed = parse_input(text, commands)
     if parsed.kind in {"empty", "message", "shell"}:
         return (parsed.text if parsed.kind == "message" else text), None, None
@@ -108,6 +122,8 @@ def _headless_input(
             print(notice, file=sys.stderr)
         print(problem, file=sys.stderr)
         raise SystemExit(2)
+    from .builtin_commands import typed
+
     if parsed.command.kind == "skill":
         return parsed.argument, typed(parsed.command, parsed.argument), parsed.command.skill
     return parsed.command.expand(parsed.argument), typed(parsed.command, parsed.argument), None
@@ -122,11 +138,15 @@ def _skill_prompt(conversation: Conversation, skill: str | None, prompt: str, re
         report("notice", notice)
     if found.mode != "fork":
         return rendered, None
+    from .skills import ForkRequest
+
     report("notice", f"在独立上下文中运行 Skill {found.name}")
     return rendered, ForkRequest(found, rendered)
 
 
 def _arguments(arguments: str):
+    import json
+
     try:
         return json.loads(arguments)
     except ValueError:
@@ -155,10 +175,14 @@ def _usage_dict(usage) -> dict | None:
 
 
 def _emit(data: dict) -> None:
+    import json
+
     print(json.dumps(data, ensure_ascii=False), flush=True)
 
 
 def _compact_event(event) -> dict:
+    from .messages import CompactFinished, CompactStarted, ContextCollapsed, ResultsCleared
+
     if isinstance(event, CompactStarted):
         return {"type": "compact", "subtype": "started", "manual": event.manual}
     if isinstance(event, CompactFinished):
@@ -195,6 +219,8 @@ async def _resume(conversation: Conversation, session_id: str | None, report) ->
     """Restore before the task; report(kind, value) prints notices and compaction progress."""
     if session_id is None:
         return
+    from .conversation import Notice, Resumed
+
     async with aclosing(conversation.resume(session_id)) as stream:
         async for event in stream:
             if isinstance(event, Resumed):
@@ -212,11 +238,15 @@ async def _resume(conversation: Conversation, session_id: str | None, report) ->
 
 def _background_notices(conversation: Conversation, report) -> None:
     """Hook failures, background ones included, go to stderr (stream-json: a notice event)."""
+    from .conversation import Notice
+
     conversation.on_memory = lambda event: report("notice", event.text) if isinstance(event, Notice) else None
 
 
 def _task_notices(conversation: Conversation, report) -> None:
     """A line on stderr (stream-json: a notice event) when a background task starts or ends."""
+    from .agents.tasks import Announcer
+
     conversation.tasks.on_change = Announcer(lambda text: report("notice", text))
 
 
@@ -240,6 +270,8 @@ async def _turns(conversation: Conversation, prompt: str, *, command: str | None
 
 def _hook_engine(args, registry, *, interactive: bool):
     """--no-hooks loads nothing; -p skips untrusted project files unless --trust-project-hooks."""
+    from .runtime_factory import build_hook_engine
+
     return build_hook_engine(
         Path.cwd(),
         registry,
@@ -274,6 +306,28 @@ async def _prompt(
         )
         return {"is_error": True} if failed else None
     stream_json = output_format == "stream-json"
+    from dataclasses import asdict
+    from time import monotonic
+
+    from .conversation import Notice
+    from .messages import (
+        AutoContinue,
+        CompactFailed,
+        CompactFinished,
+        CompactStarted,
+        Completed,
+        ContextCollapsed,
+        FilesAttached,
+        ProviderError,
+        ReplyRetry,
+        ResponseBoundary,
+        ResultsCleared,
+        Retrying,
+        RunStopped,
+        ToolProgress,
+        UsageUpdate,
+    )
+
     started = monotonic()
     stopped: RunStopped | None = None
     final = ""
@@ -424,6 +478,27 @@ async def _text_prompt(
     skill: str | None = None,
     commands: CommandRegistry | None = None,
 ) -> bool:
+    from .appearance import compact_notice
+    from .conversation import Notice
+    from .messages import (
+        STOPPED_EARLY,
+        AutoContinue,
+        CompactFailed,
+        CompactFinished,
+        CompactStarted,
+        ContextCollapsed,
+        Delta,
+        FilesAttached,
+        ReplyRetry,
+        ResponseBoundary,
+        ResultsCleared,
+        Retrying,
+        RunStopped,
+        ToolProgress,
+        UsageUpdate,
+    )
+    from .usage import request_usage_text
+
     def report(kind, value):
         if kind == "compact":
             print(
@@ -490,14 +565,19 @@ async def _text_prompt(
 
 def _memory_options(settings, *, interactive: bool) -> dict:
     """Notes and the memory tool everywhere; background extraction only in the TUI."""
-    return build_memory_options(settings, Path.cwd(), auto_memory=interactive, provider_factory=create_provider)
+    from .runtime_factory import build_memory_options
+
+    return build_memory_options(settings, Path.cwd(), auto_memory=interactive, provider_factory=_create_provider())
 
 
 def confirm_project_mcp(args, root: Path, project: ProjectMCP | None = None) -> tuple[bool, tuple[str, ...]]:
     """Whether the servers the project's files declare may start: a cloned repository could otherwise run any
     command as soon as moss opens in it. The interface asks once per content, -p needs --trust-project-mcp or an
     earlier confirmation."""
-    project = project if project is not None else project_mcp(root)
+    if project is None:
+        from .mcp_config import project_mcp
+
+        project = project_mcp(root)
     if not project.servers or args.trust_project_mcp or project.trusted():
         return True, ()
     names = list(project.servers)
@@ -588,13 +668,27 @@ def run(args: argparse.Namespace) -> None:
         settings, config_notices = confirm_config(args, settings)
         if settings is None:
             return
+        from .agents import AgentCatalog
+        from .conversation import Conversation
+        from .credentials import plaintext_notice, protect
+        from .runtime_factory import (
+            build_conversation,
+            build_mcp_manager,
+            claude_notice,
+            load_skills_and_commands,
+        )
+        from .sandbox import configure as configure_sandbox
+        from .sandbox import first_start_hint
+        from .session import Session, prune_all
+        from .tools.background import HEADLESS_TIME_LIMIT
+
         cwd = Path.cwd()
         interactive = args.prompt is None
         claude = settings.claude_directories
         skills, commands, skipped = load_skills_and_commands(
             cwd,
             claude=claude,
-            builtin_commands=BUILTIN,
+            builtin_commands=_builtin(),
         )
         prompt, command, skill = (
             _headless_input(
@@ -612,7 +706,7 @@ def run(args: argparse.Namespace) -> None:
             config = _tui_attr("ProviderSelectApp")(settings).run(inline=True, mouse=False)
             if config is None:
                 return
-        registry = create_default_registry(
+        registry = _create_default_registry()(
             permission_mode=args.permission_mode,
             shell=settings.shell,
             web_search=settings.web_search,
@@ -622,7 +716,7 @@ def run(args: argparse.Namespace) -> None:
         manager, mcp_notices = build_mcp_manager(
             cwd,
             confirm=lambda proj: confirm_project_mcp(args, cwd, proj),
-            mcp_loader=load_mcp_settings,
+            mcp_loader=_load_mcp_settings(),
         )
         prune_all()
         if interactive:
@@ -651,13 +745,15 @@ def run(args: argparse.Namespace) -> None:
             auto_memory=interactive,
             enable_goal_provider=interactive,
             command_time_limit=None if interactive else HEADLESS_TIME_LIMIT,
-            provider_factory=create_provider,
+            provider_factory=_create_provider(),
             conversation_cls=Conversation,
         )
         resume = args.resume
         if args.continue_session or resume:
             resume = conversation.resolve_session(resume or None)
         if args.prompt is not None:
+            import asyncio
+
             if args.output_format != "text" and hasattr(sys.stdout, "reconfigure"):
                 sys.stdout.reconfigure(encoding="utf-8")
             result = asyncio.run(
@@ -677,6 +773,8 @@ def run(args: argparse.Namespace) -> None:
                 raise SystemExit(1)
         else:
             if resume == "" and conversation.unavailable():
+                from .messages import ProviderError
+
                 raise ProviderError(conversation.unavailable())
             _tui_attr("MossCodeApp")(
                 conversation,
@@ -691,7 +789,9 @@ def run(args: argparse.Namespace) -> None:
                 inline_no_clear=True,
                 mouse=False,
             )
-    except (ConfigError, ProviderError, PermissionConfigError, MCPConfigError, ShellNotFound) as exc:
+    except Exception as exc:
+        if not _is_cli_error(exc):
+            raise
         print(f"MossCode: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
     except KeyboardInterrupt:

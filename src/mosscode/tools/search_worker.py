@@ -12,9 +12,7 @@ import sys
 from collections import deque
 from pathlib import Path
 
-from pathspec import GitIgnoreSpec
-
-SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__"})
 FOLD = os.name == "nt"
 
 
@@ -77,6 +75,18 @@ def matches(path, pattern):
     return match(0, 0)
 
 
+def _compile_layer_regex(patterns) -> re.Pattern[str] | None:
+    try:
+        return re.compile("|".join(f"(?:{p.regex.pattern})" for p in patterns))
+    except re.error:
+        return None
+
+
+def _dir_prefix(directory: Path) -> str:
+    raw = directory.as_posix().rstrip("/") + "/"
+    return raw.casefold() if FOLD else raw
+
+
 class Ignore:
     """The .gitignore files from the outermost directory in; pathspec parses git's pattern syntax.
 
@@ -94,25 +104,44 @@ class Ignore:
             text = (directory / ".gitignore").read_text(encoding="utf-8", errors="replace")
         except OSError:
             return self
+        from pathspec import GitIgnoreSpec
+
         spec = GitIgnoreSpec.from_lines((text.casefold() if FOLD else text).splitlines())
         patterns = tuple(pattern for pattern in spec.patterns if pattern.include is not None)
-        return Ignore((*self.layers, (directory, patterns))) if patterns else self
+        if not patterns:
+            return self
+        has_negation = any(not p.include for p in patterns)
+        combined = _compile_layer_regex(patterns)
+        return Ignore((*self.layers, (_dir_prefix(directory), combined, has_negation, patterns)))
 
-    def ignored(self, path: Path, is_dir: bool) -> bool:
+    def ignored_posix(self, path_norm: str, is_dir: bool) -> bool:
+        if not self.layers:
+            return False
+        target = f"{path_norm}/" if is_dir else path_norm
         result = False
-        for base, patterns in self.layers:
-            try:
-                relative = path.relative_to(base).as_posix()
-            except ValueError:
+        for base_prefix, combined, has_negation, patterns in self.layers:
+            if not target.startswith(base_prefix):
                 continue
-            if FOLD:
-                relative = relative.casefold()
-            if is_dir:
-                relative += "/"
-            for pattern in patterns:
+            relative = target[len(base_prefix) :]
+            if not relative or relative == "/":
+                continue
+            if combined is not None:
+                if combined.fullmatch(relative) is None:
+                    continue
+                if not has_negation:
+                    result = True
+                    continue
+            for pattern in reversed(patterns):
                 if pattern.regex.fullmatch(relative):
                     result = pattern.include
+                    break
         return result
+
+    def ignored(self, path: Path, is_dir: bool) -> bool:
+        if not self.layers:
+            return False
+        raw = path.as_posix()
+        return self.ignored_posix(raw.casefold() if FOLD else raw, is_dir)
 
 
 def initial_ignore(root: Path, base: Path | None) -> Ignore:
@@ -133,34 +162,60 @@ def files(root: Path, base: Path | None):
     if not root.is_dir():
         raise FileNotFoundError()
     boundary = root.resolve()
-    ignores = {root: initial_ignore(root, base)}
-    for directory, folders, names in os.walk(root):
-        current = Path(directory)
-        ignore = ignores.pop(current, None) or Ignore()
-        kept = []
-        for name in folders:
-            path = current / name
-            if (
-                name in SKIP_DIRS
-                or (name == "worktrees" and current.name in {".mosscode", ".claude"})
-                or path.is_symlink()
-                or path.is_junction()
-                or not path.resolve().is_relative_to(boundary)
-                or ignore.ignored(path, True)
-            ):
-                continue
-            kept.append(name)
-            ignores[path] = ignore.extend(path)
-        folders[:] = kept
-        for name in names:
-            path = current / name
-            if ignore.ignored(path, False):
-                continue
+    root_posix = root.as_posix().rstrip("/")
+    root_norm = root_posix.casefold() if FOLD else root_posix
+    stack: list[tuple[Path, str, str, Ignore, bool]] = [(root, root_posix, root_norm, initial_ignore(root, base), True)]
+    while stack:
+        current, cur_posix, cur_norm, ignore, ignore_loaded = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        if not ignore_loaded:
+            for entry in entries:
+                if entry.name == ".gitignore":
+                    ignore = ignore.extend(current)
+                    break
+        cur_is_tool_meta = current.name in {".mosscode", ".claude"}
+        sub_dirs: list[tuple[Path, str, str]] = []
+        for entry in entries:
+            name = entry.name
             try:
-                if path.resolve().is_relative_to(boundary):
-                    yield path
-            except (OSError, RuntimeError):
+                is_sym = entry.is_symlink()
+                is_junc = (not is_sym) and hasattr(entry, "is_junction") and entry.is_junction()
+                if is_junc:
+                    continue
+                if is_sym:
+                    if entry.is_dir(follow_symlinks=True):
+                        continue
+                    name_folded = name.casefold() if FOLD else name
+                    if ignore.ignored_posix(f"{cur_norm}/{name_folded}", False):
+                        continue
+                    path = Path(entry.path)
+                    try:
+                        if path.resolve().is_relative_to(boundary):
+                            yield path
+                    except (OSError, RuntimeError):
+                        continue
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if name in SKIP_DIRS or (cur_is_tool_meta and name == "worktrees"):
+                        continue
+                    name_folded = name.casefold() if FOLD else name
+                    sub_norm = f"{cur_norm}/{name_folded}"
+                    if ignore.ignored_posix(sub_norm, True):
+                        continue
+                    sub_dirs.append((Path(entry.path), f"{cur_posix}/{name}", sub_norm))
+                    continue
+            except OSError:
                 continue
+            name_folded = name.casefold() if FOLD else name
+            if ignore.ignored_posix(f"{cur_norm}/{name_folded}", False):
+                continue
+            yield Path(entry.path)
+        for sub_path, sub_posix, sub_norm in reversed(sub_dirs):
+            stack.append((sub_path, sub_posix, sub_norm, ignore, False))
 
 
 def grep_file(path, expression, context):

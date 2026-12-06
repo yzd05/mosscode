@@ -5,14 +5,11 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from rich.cells import cell_len
-
 from ..catalog import ModelInfo, catalog_models_for_vendor, load_catalog, lookup, providers_for, tokens_label
 from ..commands import CommandContext
 from ..config import catalog_window, provider_display_name
 from ..follow import SOURCES as FOLLOWED
 from ..messages import ProviderError
-from ..model_discovery import LiveModelCacheStore
 from ..permissions import MODE_BADGES, MODE_LABELS, MODES
 from ..reasoning import DEFAULT, LEVEL_LABELS, LEVELS, Unsupported, thinking_options
 from ..usage import cache_hit_rate, cost_text
@@ -90,6 +87,8 @@ def _sibling_models(
     """Clean selectable models for `config`, sharing live `/models` disk cache and catalog."""
     if config is None or config.follow:
         return []
+    from ..model_discovery import LiveModelCacheStore
+
     catalog = load_catalog(home)
     cached_live = LiveModelCacheStore(home).get_models(config.name, config.protocol, config.base_url)
     if cached_live:
@@ -630,6 +629,8 @@ def status_report(ctx: CommandContext) -> str:
         rows.append(("已激活 Skill", "、".join(conversation.active_skills)))
     if registry is not None and getattr(conversation, "agents_enabled", False):
         rows.append(("子 Agent", agents_line(conversation)))
+    from rich.cells import cell_len
+
     width = max(12, *(cell_len(label) + 2 for label, _ in rows))
     return "状态\n" + "\n".join(f"  {label}{' ' * (width - cell_len(label))}{value}" for label, value in rows)
 

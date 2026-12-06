@@ -874,3 +874,40 @@ async def test_fork_session_copies_transcript_and_sidecar_without_modifying_orig
     write_title(forked, "已验证分支")
     assert read_title(saved.transcript_path) == "主线方案"
     assert read_title(forked.transcript_path) == "已验证分支"
+
+
+def test_single_pass_session_metadata_cache_and_latest_session_id_invalidate_on_append(tmp_path):
+    from mosscode.session import (
+        TITLE_BYTES,
+        _clear_transcript_cache,
+        count_messages,
+        latest_session_id,
+        read_title,
+        write_title,
+    )
+
+    project, home = tmp_path / "project", tmp_path / "home"
+    noisy = ('contains "title": "not-a-title-record"\n') * 3000
+    assert len(noisy) > TITLE_BYTES
+    first = write_session(tmp_path, [user("首条消息"), assistant(noisy)])
+    second = write_session(tmp_path, [user("最新会话"), assistant("答复")])
+    older_stamp = (datetime.now() - timedelta(minutes=5)).timestamp()
+    os.utime(first.transcript_path, (older_stamp, older_stamp))
+
+    assert latest_session_id(project, home=home) == second.id
+    assert latest_session_id(project, home=home, exclude=second.id) == first.id
+
+    listed_cold = list_sessions(project, home=home)
+    assert [s.id for s in listed_cold] == [second.id, first.id]
+    assert listed_cold[1].title == "首条消息" and listed_cold[1].messages == 2
+
+    _clear_transcript_cache()
+    listed_disk = list_sessions(project, home=home)
+    assert listed_disk == listed_cold
+
+    write_title(first, "追加的新标题")
+    assert read_title(first.transcript_path) == "追加的新标题"
+    assert count_messages(first.transcript_path) == 2
+    refreshed = list_sessions(project, home=home)
+    by_id = {s.id: s for s in refreshed}
+    assert by_id[first.id].title == "追加的新标题"

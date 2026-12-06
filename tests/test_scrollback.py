@@ -612,3 +612,13 @@ async def test_ctrl_o_after_scrollback_commit_prints_last_turn_details_without_c
         await pilot.pause()
         assert not app._show_details
         assert "详情视图已收起（Ctrl+O 展开）" in str(app.query_one("#status", Static).render())
+
+
+def test_streaming_markdown_incremental_feed_handles_crlf_and_chunked_fences():
+    sample = "# 标题\r\n\r\n一段正文\r\n\r\n```python\r\ndef run(x):\r\n    return x + 1\r\n```\r\n\r\n- 项目一\r\n- 项目二\r\n"
+    streamed = StreamingMarkdown()
+    for ch in sample:
+        streamed.feed(ch)
+        assert drawn_rows(streamed, 40) == drawn_rows(TranscriptMarkdown(streamed.source), 40)
+    streamed.finish(sample)
+    assert drawn_rows(streamed, 40) == drawn_rows(TranscriptMarkdown(sample), 40)
