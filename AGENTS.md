@@ -52,7 +52,7 @@ MossCode 同时运行在 Windows、Linux 和 macOS 上：
 ## 文档
 
 - 改变用户可见的行为时，同步更新 `docs/reference/` 中对应的文档，必要时更新 README。
-- README 只有四个二级标题：安装、配置、使用、架构（`tests/test_docs.py` 会检查），文档中的相对链接必须能解析。
+- README 的二级标题保持固定结构：主要功能、功能演示、安装、配置、使用、架构（`tests/test_docs.py` 会检查），文档中的相对链接与本地图片路径必须能解析。
 - 用户可见的变化在 `CHANGELOG.md` 的 `[Unreleased]` 下记一条。
 
 ## 安全

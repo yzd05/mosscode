@@ -36,7 +36,17 @@ def anchors(path: Path) -> set[str]:
 
 def test_readme_has_install_configure_use_architecture():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert re.findall(r"^## (.+)$", text, re.M) == ["安装", "配置", "使用", "架构"]
+    assert re.findall(r"^## (.+)$", text, re.M) == ["主要功能", "功能演示", "安装", "配置", "使用", "架构"]
+
+
+@pytest.mark.parametrize("name", ["README.md", "README.en.md"])
+def test_readme_media_assets_exist(name):
+    path = ROOT / name
+    text = path.read_text(encoding="utf-8")
+    for target in re.findall(r'(?:src|srcset)="([^"]+)"', text):
+        if target.startswith(("http://", "https://")):
+            continue
+        assert (path.parent / target).resolve().exists(), target
 
 
 @pytest.mark.parametrize("path", DOCS, ids=lambda p: p.name)
