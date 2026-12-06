@@ -255,6 +255,7 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
     #command-help { height: 1; margin-bottom: 1; color: MUTED_COLOR !important; padding: 0 1; }
     #model-panel { width: 1fr; height: auto; padding: 0 1; border-top: solid PARAMETER_COLOR; border-bottom: solid PARAMETER_COLOR; }
     #model-title, #model-help { height: 1; }
+    #model-effort { height: 1; margin-top: 1; }
     #model-filter { height: 1; border: none; padding: 0; background: $background; margin: 0; }
     #model-filter:focus { border: none; background-tint: transparent; }
     #model-help, #approval-help, #question-help, #connect-help { color: MUTED_COLOR !important; }
@@ -309,6 +310,8 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
         Binding("ctrl+q", "quit", "退出", priority=True, show=False),
         Binding("up", "move_hint(-1)", priority=True, show=False),
         Binding("down", "move_hint(1)", priority=True, show=False),
+        Binding("left", "model_effort(-1)", priority=True, show=False),
+        Binding("right", "model_effort(1)", priority=True, show=False),
         Binding("tab", "complete_hint", priority=True, show=False),
         Binding("shift+tab", "cycle_mode", priority=True, show=False),
         Binding("ctrl+b", "background", priority=True, show=False),
@@ -753,7 +756,9 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
                 1 if self._todo_shown is None else min(6, len(str(todo_panel(self._todo_shown)).splitlines()))
             )
         if self.query_one("#model-panel").display:
-            extra = 1 if self.query_one("#model-filter").display else 0
+            extra = (1 if self.query_one("#model-filter").display else 0) + (
+                2 if self.query("#model-effort") and self.query_one("#model-effort").display else 0
+            )
             reserved += 4 + extra + min(8, self._panel_rows)
         if self.query_one("#connect-panel").display:
             opt_rows = (
@@ -1387,6 +1392,19 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
             self._refresh_queue()
         elif step.action == "continue" and not self.conversation.notifications:
             self.call_later(self._start_request, step.prompt, show_user=False, synthetic=GOAL)
+
+    def on_key(self, event: events.Key) -> None:
+        if (
+            self._approval_request is not None
+            and self.query("#approval-panel")
+            and self.query_one("#approval-panel").display
+            and event.character in {"1", "2", "3", "4", "5"}
+        ):
+            idx = int(event.character) - 1
+            if 0 <= idx < len(self._approval_request.choices):
+                event.stop()
+                event.prevent_default()
+                self._answer_approval(self._approval_request.choices[idx])
 
     def action_cycle_mode(self) -> None:
         registry = self.conversation.registry

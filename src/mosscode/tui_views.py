@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import os
 import re
@@ -26,10 +27,17 @@ from textual.widgets import Input, OptionList, Static, TextArea
 
 from .appearance import (
     BRAND_COLOR,
+    DIFF_ADD_BG,
+    DIFF_ADD_WORD_BG,
+    DIFF_ADD_WORD_FG,
+    DIFF_DEL_BG,
+    DIFF_DEL_WORD_BG,
+    DIFF_DEL_WORD_FG,
     ERROR_COLOR,
     MUTED_COLOR,
     OPERATION_COLOR,
     PARAMETER_COLOR,
+    RULE_COLOR,
     TERMINAL_CSS,
     TOOL_SUCCESS_COLOR,
     USER_MESSAGE_BACKGROUND,
@@ -150,30 +158,97 @@ def choice_label(request: ApprovalRequest, choice: str) -> str:
     return CHOICE_LABELS[choice]
 
 
-def choice_prompt(label: str) -> Text:
-    """An approval option as shown: its name at full strength, what it does in the supporting grey."""
+def choice_prompt(label: str, index: int | None = None) -> Text:
+    """An approval option as shown: optional index, its name at full strength, and explanation in muted grey."""
     name, _, explanation = label.partition(" · ")
-    text = Text(name)
+    text = Text()
+    if index is not None:
+        text.append(f"{index}. ", style=MUTED_COLOR)
+    text.append(name)
     if explanation:
         text.append("  " + explanation, style=MUTED_COLOR)
     return text
 
 
+_DIFF_TOKEN_RE = re.compile(r"\w+|\s+|[^\w\s]")
+
+
+def _append_word_diff(target: Text, text: str, peer: str | None, *, added: bool, prefix: str = "") -> None:
+    fg = TOOL_SUCCESS_COLOR if added else ERROR_COLOR
+    bg = DIFF_ADD_BG if added else DIFF_DEL_BG
+    w_fg = DIFF_ADD_WORD_FG if added else DIFF_DEL_WORD_FG
+    w_bg = DIFF_ADD_WORD_BG if added else DIFF_DEL_WORD_BG
+    base_style = f"{fg} on {bg}"
+    word_style = f"bold {w_fg} on {w_bg}"
+    if prefix:
+        target.append(prefix, style=base_style)
+    if peer is None or not text:
+        if text:
+            target.append(text, style=base_style)
+        return
+    a_tokens = _DIFF_TOKEN_RE.findall(peer if added else text)
+    b_tokens = _DIFF_TOKEN_RE.findall(text if added else peer)
+    matcher = difflib.SequenceMatcher(None, a_tokens, b_tokens, autojunk=False)
+    if matcher.ratio() < 0.35:
+        target.append(text, style=base_style)
+        return
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        chunk = "".join(b_tokens[j1:j2] if added else a_tokens[i1:i2])
+        if not chunk:
+            continue
+        target.append(chunk, style=base_style if tag == "equal" else word_style)
+
+
+def _pair_changed_lines(items: list[tuple[str, str]]) -> dict[int, str]:
+    """Pair adjacent removed and added diff lines so changed tokens receive subtle word-level highlights."""
+    peers: dict[int, str] = {}
+    i, n = 0, len(items)
+    while i < n:
+        if items[i][0] != "-":
+            i += 1
+            continue
+        del_start = i
+        while i < n and items[i][0] == "-":
+            i += 1
+        add_start = i
+        while i < n and items[i][0] == "+":
+            i += 1
+        dels = range(del_start, add_start)
+        adds = range(add_start, i)
+        if dels and adds:
+            for d_idx, a_idx in zip(dels, adds):
+                peers[d_idx] = items[a_idx][1]
+                peers[a_idx] = items[d_idx][1]
+    return peers
+
+
 def preview_text(preview: str) -> Text:
-    """Approval preview; diffs are colored line by line."""
+    """Approval preview; unified diffs render with soft tinted line backgrounds and word-level highlights."""
     text = Text()
-    diff = any(line.startswith(("@@", "--- a/", "+++ b/")) for line in preview.splitlines()[:3]) or preview.startswith(
-        "新建文件 "
-    )
-    for index, line in enumerate(preview.splitlines()):
-        style = None
-        if diff and line.startswith("+") and not line.startswith("+++"):
-            style = TOOL_SUCCESS_COLOR
-        elif diff and line.startswith("-") and not line.startswith("---"):
-            style = ERROR_COLOR
-        elif diff and line.startswith(("@@", "---", "+++", "…")):
-            style = MUTED_COLOR
-        text.append(("\n" if index else "") + line, style=style)
+    lines = preview.splitlines()
+    is_diff = any(line.startswith(("@@", "--- a/", "+++ b/")) for line in lines[:3]) or preview.startswith("新建文件 ")
+    if not is_diff:
+        return Text(preview)
+    kinds: list[tuple[str, str]] = []
+    for line in lines:
+        if line.startswith("+") and not line.startswith("+++"):
+            kinds.append(("+", line[1:]))
+        elif line.startswith("-") and not line.startswith("---"):
+            kinds.append(("-", line[1:]))
+        else:
+            kinds.append((" ", line))
+    peers = _pair_changed_lines(kinds)
+    for index, (kind, body) in enumerate(kinds):
+        if index:
+            text.append("\n")
+        if kind == "+":
+            _append_word_diff(text, body, peers.get(index), added=True, prefix="+")
+        elif kind == "-":
+            _append_word_diff(text, body, peers.get(index), added=False, prefix="-")
+        elif body.startswith(("@@", "---", "+++", "…")):
+            text.append(body, style=MUTED_COLOR)
+        else:
+            text.append(body)
     return text
 
 
@@ -238,8 +313,8 @@ DETAIL_ROWS = 200
 
 
 def diff_rows(diff: str, limit: int = DIFF_ROWS) -> Text:
-    """Unified diff as numbered, colored rows; hunks are separated by ⋯."""
-    rows: list[tuple[str, str, str | None]] = []
+    """Unified diff as numbered, soft-tinted rows with word-level highlights; hunks are separated by ⋯."""
+    rows: list[tuple[str, str, str]] = []
     old = new = 0
     notes = []
     for line in diff.splitlines():
@@ -253,23 +328,34 @@ def diff_rows(diff: str, limit: int = DIFF_ROWS) -> Text:
             except (IndexError, ValueError):
                 continue
             if rows:
-                rows.append(("     ⋯", "", None))
+                rows.append(("     ⋯", "sep", ""))
         elif line.startswith("-"):
-            rows.append((f"{old:>5}", f" - {line[1:]}", ERROR_COLOR))
+            rows.append((f"{old:>5}", "-", line[1:]))
             old += 1
         elif line.startswith("+"):
-            rows.append((f"{new:>5}", f" + {line[1:]}", TOOL_SUCCESS_COLOR))
+            rows.append((f"{new:>5}", "+", line[1:]))
             new += 1
         elif line.startswith(" "):
-            rows.append((f"{new:>5}", f"   {line[1:]}", None))
+            rows.append((f"{new:>5}", " ", line[1:]))
             old, new = old + 1, new + 1
         elif line.strip():
             notes.append(line)
+    shown = rows[:limit]
+    peers = _pair_changed_lines([(kind, body) for _, kind, body in shown])
     text = Text()
     width = 300 if limit > DIFF_ROWS else 160
-    for number, row, style in rows[:limit]:
+    for idx, (number, kind, body) in enumerate(shown):
         text.append("\n    " + number, style=MUTED_COLOR)
-        text.append(row[: width - len(number)], style=style)
+        cap = max(0, width - len(number) - 3)
+        trimmed = body[:cap]
+        if kind == "-":
+            peer = peers.get(idx)
+            _append_word_diff(text, trimmed, peer[:cap] if peer is not None else None, added=False, prefix=" - ")
+        elif kind == "+":
+            peer = peers.get(idx)
+            _append_word_diff(text, trimmed, peer[:cap] if peer is not None else None, added=True, prefix=" + ")
+        elif kind == " ":
+            text.append("   " + trimmed)
     if len(rows) > limit:
         text.append(f"\n    … 还有 {len(rows) - limit} 行 diff 未显示", style=MUTED_COLOR)
     for note in notes:
@@ -477,13 +563,34 @@ class PromptArea(TextArea):
         self.value = self.input_history[index]
 
 
+class _PlanRail:
+    """Render a continuous vertical accent rail beside every line of a Markdown plan."""
+
+    def __init__(self, body, color: str = RULE_COLOR) -> None:
+        self.body = body
+        self.color = color
+
+    def __rich_console__(self, console, options):
+        from rich.segment import Segment
+
+        inner_width = max(8, options.max_width - 2)
+        lines = console.render_lines(self.body, options.update(width=inner_width, height=None), pad=False)
+        rail = Segment("│ ", console.get_style(self.color))
+        newline = Segment.line()
+        for line in lines:
+            yield rail
+            yield from line
+            yield newline
+
+
 class PlanEntry(Static):
     """The submitted plan, committed to scrollback before approval so it can be read in full."""
 
     def __init__(self, plan: str):
         super().__init__(classes="entry plan-entry")
         self.transcript = Group(
-            Text("计划", style=f"bold {OPERATION_COLOR}"), message_row("│", TranscriptMarkdown(plan))
+            Text("◆ 计划", style=f"bold {OPERATION_COLOR}"),
+            _PlanRail(TranscriptMarkdown(plan)),
         )
         self.update(self.transcript)
 
@@ -587,6 +694,9 @@ class ModelPanel(Vertical):
         search.display = False
         yield search
         yield KeyboardOptions(id="models")
+        effort = Static("", id="model-effort", markup=False)
+        effort.display = False
+        yield effort
         yield Static("↑↓ 选择 · Enter 确认 · Esc 关闭", id="model-help")
 
 

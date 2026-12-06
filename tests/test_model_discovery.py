@@ -1531,7 +1531,7 @@ async def test_gemini_prefix_dedup_clean_labels_and_enter_default_persistence(is
         await pilot.pause()
         choices = app._model_picker_filtered
         neon_rows = [c for c in choices if c.provider_name == "gemini" and "neon" in c.model]
-        assert len(neon_rows) == 1 and neon_rows[0].display_name == "Gemini/gemini-4-neon"
+        assert len(neon_rows) == 1 and neon_rows[0].display_name == "gemini-4-neon"
         assert all("openai-chat-completions" not in c.detail for c in choices)
 
         models = app.query_one("#models", OptionList)

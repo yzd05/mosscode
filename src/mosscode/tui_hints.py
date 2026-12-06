@@ -223,6 +223,17 @@ class _PromptInputMixin:
                 and self.query("#model-panel")
                 and self.query_one("#model-panel").display
             )
+        if action == "model_effort":
+            if not (
+                getattr(self, "_model_picker_active", False)
+                and self.query("#model-panel")
+                and self.query_one("#model-panel").display
+                and self.query("#model-effort")
+                and self.query_one("#model-effort").display
+            ):
+                return False
+            field = self.focused
+            return not (isinstance(field, Input) and field.id == "model-filter" and field.value)
         if action == "move_hint":
             field = self.focused
             if (

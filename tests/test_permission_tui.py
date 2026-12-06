@@ -142,3 +142,19 @@ async def test_narrow_approval_keeps_choices_and_status_visible(tmp_path):
         await pilot.press("enter")
         await asyncio.wait_for(app._reply_task, 3)
         assert (tmp_path / "hello.txt").exists() and not policy.pending
+
+
+async def test_approval_numbered_digit_key_confirms_immediately(tmp_path):
+    provider = SequenceProvider(
+        response(calls=[call("write_file", path="quick.txt", content="ok")]),
+        response("完成"),
+    )
+    app, policy = make_app(tmp_path, provider)
+    async with app.run_test(size=(90, 28)) as pilot:
+        await send(app, pilot, "创建 quick.txt")
+        await wait_approval(app, pilot)
+        first_prompt = str(app.query_one("#approval-options", OptionList).get_option_at_index(0).prompt)
+        assert first_prompt.startswith("1. ")
+        await pilot.press("1")
+        await asyncio.wait_for(app._reply_task, 3)
+        assert (tmp_path / "quick.txt").read_text() == "ok" and not policy.pending

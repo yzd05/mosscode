@@ -13,10 +13,9 @@ from filelock import Timeout as FileLockTimeout
 from rich.text import Text
 from textual.widgets import Input, OptionList, Static
 
-from .appearance import MUTED_COLOR
+from .appearance import MUTED_COLOR, PARAMETER_COLOR
 from .builtin_cmds.common import choice_row
 from .builtin_cmds.runtime import _sibling_models
-from .catalog import tokens_label
 from .config import (
     ConfigError,
     ProviderConfig,
@@ -24,7 +23,6 @@ from .config import (
     is_project_file,
     load_settings,
     provider_display_name,
-    provider_source_label,
 )
 from .credentials import protect_providers
 from .follow import SOURCES as FOLLOWED
@@ -38,9 +36,11 @@ from .model_discovery import (
     probe_configured_provider_models,
     set_default_model,
 )
+from .reasoning import LEVELS as THINKING_LEVELS
+from .reasoning import Unsupported, supports_thinking, thinking_options
 from .runtime_factory import with_model
 
-MODEL_PICKER_HELP = "↑↓ 选择 · Enter 切换 · Ctrl+F 收藏 · Ctrl+D 默认 · Ctrl+R 刷新 · Ctrl+N 新增 · Esc 关闭"
+MODEL_PICKER_HELP = "Enter 切换 · Ctrl+F 收藏 · Ctrl+D 默认 · Ctrl+R 刷新 · Ctrl+N 新增 · Esc 关闭"
 DEFAULT_PANEL_HELP = "↑↓ 选择 · Enter 确认 · Esc 关闭"
 
 
@@ -288,8 +288,8 @@ class _ModelPickerMixin:
             )
             for item in providers
         }
-        expand_siblings = any(siblings_by_provider.values())
 
+        multi_provider = len(providers) > 1
         for item in providers:
             disp_name = provider_display_name(item)
             shown_model = item.model
@@ -300,22 +300,12 @@ class _ModelPickerMixin:
             recent_rank = recent_order.get(key)
 
             detail_parts: list[str] = []
-            if not expand_siblings:
-                detail_parts.append(f"{provider_source_label(item)} / {shown_model}")
-            if item.context_window:
-                detail_parts.append(f"{tokens_label(item.context_window)} 窗口")
-            if item.accepts_images:
-                detail_parts.append("视觉")
-            if item.catalog is not None and item.catalog.reasoning:
-                detail_parts.append("推理")
-            if item.follow:
-                detail_parts.append(f"跟随 {FOLLOWED[item.follow]}")
+            if multi_provider:
+                detail_parts.append(disp_name)
             if is_default:
                 detail_parts.append("默认")
-            if recent_rank is not None and not is_current:
-                detail_parts.append("最近")
 
-            label = disp_name if not expand_siblings else f"{disp_name}/{shown_model}"
+            label = shown_model or disp_name
             primary_choices.append(
                 ModelChoice(
                     provider_name=item.name,
@@ -338,14 +328,13 @@ class _ModelPickerMixin:
                 override_key = model_key(item.name, active_model)
                 if override_key not in seen_keys:
                     seen_keys.add(override_key)
-                    override_parts = ["当前覆盖"]
                     primary_choices.append(
                         ModelChoice(
                             provider_name=item.name,
                             model=active_model,
                             override=active_model,
-                            display_name=f"{disp_name}/{active_model}",
-                            detail=" · ".join(override_parts),
+                            display_name=active_model,
+                            detail=disp_name if multi_provider else "",
                             search_text=f"{disp_name} {item.name} {active_model} {item.preset or ''}",
                             is_current=True,
                             is_default=False,
@@ -356,30 +345,19 @@ class _ModelPickerMixin:
                         )
                     )
 
-            for mid, info in siblings_by_provider.get(item.name, ()):
+            for mid, _info in siblings_by_provider.get(item.name, ()):
                 sib_key = model_key(item.name, mid)
                 if sib_key in seen_keys:
                     continue
                 seen_keys.add(sib_key)
                 sib_current = item.name == active_provider and mid == active_model
-                sib_parts = []
-                if info.context_window:
-                    sib_parts.append(f"{tokens_label(info.context_window)} 窗口")
-                if info.max_output_tokens:
-                    sib_parts.append(f"输出 {tokens_label(info.max_output_tokens)}")
-                if info.vision:
-                    sib_parts.append("视觉")
-                if info.reasoning:
-                    sib_parts.append("推理")
-                if sib_key in recent_order and not sib_current:
-                    sib_parts.append("最近")
                 sibling_choices.append(
                     ModelChoice(
                         provider_name=item.name,
                         model=mid,
                         override=mid,
-                        display_name=f"{disp_name}/{mid}",
-                        detail=" · ".join(sib_parts) or mid,
+                        display_name=mid,
+                        detail=disp_name if multi_provider else "",
                         search_text=f"{disp_name} {item.name} {mid} {item.preset or ''}",
                         is_current=sib_current,
                         is_default=False,
@@ -406,10 +384,93 @@ class _ModelPickerMixin:
         choices.sort(key=_sort_key)
         return choices
 
-    def _format_choice_row(self, choice: ModelChoice) -> Text:
+    def _format_choice_row(self, choice: ModelChoice, *, pad_width: int = 0) -> Text:
         prefix = "★ " if choice.is_favorite else ""
         suffix = "  ✓" if choice.is_current else ""
-        return choice_row(f"{prefix}{choice.display_name}{suffix}", choice.detail, muted_color=self.muted_color)
+        primary = f"{prefix}{choice.display_name}{suffix}"
+        if not choice.detail:
+            return Text(primary)
+        if pad_width > len(primary):
+            primary = primary + " " * (pad_width - len(primary))
+        return choice_row(primary, choice.detail, muted_color=self.muted_color)
+
+    def _picker_choice_config(self, choice: ModelChoice | None) -> ProviderConfig | None:
+        if choice is None:
+            return None
+        providers: tuple[ProviderConfig, ...] = self._configured_providers or (
+            self.settings.providers if self.settings is not None else ()
+        )
+        base = next((item for item in providers if item.name == choice.provider_name), None)
+        if base is None:
+            return None
+        if choice.override is None or choice.override == base.model:
+            return base
+        try:
+            return with_model(base, choice.override)
+        except ConfigError:
+            return base
+
+    def _picker_effort_levels(self, config: ProviderConfig | None) -> tuple[str | None, ...]:
+        if not supports_thinking(config):
+            return ()
+        assert config is not None
+        levels: list[str | None] = [None]
+        for level in THINKING_LEVELS:
+            try:
+                thinking_options(config, level)
+            except Unsupported:
+                continue
+            levels.append(level)
+        return tuple(levels) if len(levels) > 1 else ()
+
+    def _render_model_effort(self) -> None:
+        if not self.query("#model-effort"):
+            return
+        bar = self.query_one("#model-effort", Static)
+        if not getattr(self, "_model_picker_active", False):
+            bar.display = False
+            return
+        choice = self._current_picker_choice()
+        cfg = self._picker_choice_config(choice)
+        levels = self._picker_effort_levels(cfg)
+        if not levels:
+            bar.display = False
+            self.call_later(self._fit_chat)
+            return
+        selected = getattr(self, "_picker_effort", None)
+        if selected not in levels:
+            selected = None
+            self._picker_effort = None
+        dots_map = {
+            None: ("◐", "默认", MUTED_COLOR),
+            "off": ("○ ○ ○", "off", MUTED_COLOR),
+            "low": ("● ○ ○", "low", PARAMETER_COLOR),
+            "medium": ("● ● ○", "medium", PARAMETER_COLOR),
+            "high": ("● ● ●", "high", PARAMETER_COLOR),
+        }
+        dots, label, color = dots_map.get(selected, ("◐", str(selected), PARAMETER_COLOR))
+        line = Text()
+        line.append("思考强度  ", style=MUTED_COLOR)
+        for ch in dots:
+            line.append(ch, style=color if ch in ("●", "◐") else MUTED_COLOR)
+        line.append(f"  {label}", style=f"bold {color}" if selected not in (None, "off") else MUTED_COLOR)
+        line.append("   ← / → 调节", style=MUTED_COLOR)
+        bar.update(line)
+        bar.display = True
+        self.call_later(self._fit_chat)
+
+    def action_model_effort(self, direction: int) -> None:
+        """Left / Right inside /model: adjust session thinking effort for the highlighted model."""
+        if not getattr(self, "_model_picker_active", False):
+            return
+        cfg = self._picker_choice_config(self._current_picker_choice())
+        levels = self._picker_effort_levels(cfg)
+        if not levels:
+            return
+        current = getattr(self, "_picker_effort", None)
+        idx = levels.index(current) if current in levels else 0
+        self._picker_effort = levels[(idx + direction) % len(levels)]
+        self._render_model_effort()
 
     def open_model_picker(self) -> None:
         """Open the unified searchable /model picker inside #model-panel."""
@@ -423,6 +484,7 @@ class _ModelPickerMixin:
             self.open_connect()
             return
         self._model_picker_active = True
+        self._picker_effort = getattr(self.conversation, "thinking", None)
         self._pick = None
         self._on_cancel = None
         search = self.query_one("#model-filter", Input)
@@ -431,6 +493,7 @@ class _ModelPickerMixin:
         self.query_one("#model-help", Static).update(MODEL_PICKER_HELP)
         self._render_model_picker("")
         self._show_panel("切换模型 · 保留当前对话", len(self._model_picker_filtered))
+        self._render_model_effort()
         search.focus()
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             self.run_worker(
@@ -455,7 +518,14 @@ class _ModelPickerMixin:
         picker = self.query_one("#models", OptionList)
         picker.clear_options()
         if filtered:
-            picker.add_options([self._format_choice_row(c) for c in filtered])
+            pad_width = min(
+                36,
+                max(
+                    len(("★ " if c.is_favorite else "") + c.display_name + ("  ✓" if c.is_current else ""))
+                    for c in filtered
+                ),
+            )
+            picker.add_options([self._format_choice_row(c, pad_width=pad_width) for c in filtered])
             target_idx = None
             if preserve_target is not None:
                 target_idx = next(
@@ -470,6 +540,7 @@ class _ModelPickerMixin:
             picker.highlighted = 0
         self._panel_rows = max(1, len(filtered))
         picker.styles.height = min(8, self._panel_rows)
+        self._render_model_effort()
         self.call_later(self._fit_chat)
 
     def _current_picker_choice(self) -> ModelChoice | None:
@@ -549,12 +620,23 @@ class _ModelPickerMixin:
         persist_default: bool = False,
         silent_persist: bool = False,
     ) -> None:
+        picked_effort = getattr(self, "_picker_effort", getattr(self.conversation, "thinking", None))
+        effort_changed = picked_effort != getattr(self.conversation, "thinking", None)
         self._close_model_panel()
         async with self._model_switch_lock:
             if choice.override is None:
                 switched = await self._switch_model_unlocked(choice.provider_name)
             else:
                 switched = await self._switch_model_unlocked(choice.provider_name, choice.override)
+            if effort_changed:
+                try:
+                    self.conversation.set_thinking(picked_effort)
+                except ProviderError:
+                    pass
+                else:
+                    self._status("")
+                    label = picked_effort or "默认"
+                    await self._local_note(f"└ 思考强度已设为 {label}。")
             if not switched or not persist_default:
                 return
             source = getattr(self.settings, "source", None) if self.settings is not None else None

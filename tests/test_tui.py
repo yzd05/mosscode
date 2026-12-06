@@ -220,7 +220,10 @@ async def test_model_picker_is_keyboard_only_and_escape_returns_to_input():
         from mosscode.appearance import COMMAND_HIGHLIGHT_COLOR, MUTED_COLOR
 
         strips = app.screen._compositor.render_strips()[models.region.y : models.region.y + 2]
-        colors = [{s.style.color.name for s in strip if s.text.strip() and "/" in s.text} for strip in strips]
+        colors = [
+            {s.style.color.name for s in strip if s.text.strip() in {"test", "other", "test · 默认"}}
+            for strip in strips
+        ]
         assert colors[models.highlighted] == {COMMAND_HIGHLIGHT_COLOR} and colors[1 - models.highlighted] == {
             MUTED_COLOR
         }

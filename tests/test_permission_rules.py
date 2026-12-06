@@ -279,9 +279,12 @@ async def test_prompt_rules_take_the_color_of_the_permission_mode(tmp_path, monk
 
 
 def test_diff_lines_are_colored():
+    from mosscode.appearance import DIFF_ADD_BG, DIFF_DEL_BG, MUTED_COLOR
+
     text = preview_text("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n context")
-    styles = {span.style for span in text.spans}
-    assert len(styles) == 3
+    styles = {str(span.style) for span in text.spans}
+    assert MUTED_COLOR in styles
+    assert any(DIFF_DEL_BG in s for s in styles) and any(DIFF_ADD_BG in s for s in styles)
     plain = preview_text("原文：\n-not a diff")
     assert not plain.spans
 

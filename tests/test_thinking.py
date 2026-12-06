@@ -249,6 +249,51 @@ async def test_status_bar_reflects_configured_thinking_and_hides_for_non_reasoni
     await conv.close()
 
 
+async def test_model_picker_shows_clean_names_and_adjusts_effort_with_arrows():
+    from textual.widgets import OptionList, Static
+
+    from mosscode.tui import MossCodeApp
+
+    sonnet = replace(config("anthropic-messages", SONNET_46), name="Claude", model=SONNET_46.name)
+    gpt41 = replace(config("openai-responses", GPT41), name="OpenAI", model=GPT41.name)
+    configs = (sonnet, gpt41)
+    conv = Conversation(ConfiguredProvider(sonnet))
+    app = MossCodeApp(
+        conv,
+        "Claude",
+        settings=Settings(configs, "Claude"),
+        model=SONNET_46.name,
+        provider_factory=ConfiguredProvider,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.open_model_picker()
+        await pilot.pause()
+        picker = app.query_one("#models", OptionList)
+        first_row = str(picker.get_option_at_index(0).prompt)
+        assert SONNET_46.name in first_row
+        assert all(noise not in first_row for noise in ("窗口", "输出", "视觉", "推理"))
+        effort = app.query_one("#model-effort", Static)
+        assert effort.display and "默认" in str(effort.render())
+        await pilot.press("right")
+        await pilot.pause()
+        assert "off" in str(effort.render())
+        await pilot.press("right", "right", "right")
+        await pilot.pause()
+        assert "high" in str(effort.render())
+        await pilot.press("down")
+        await pilot.pause()
+        assert not effort.display
+        await pilot.press("up")
+        await pilot.pause()
+        assert effort.display and "high" in str(effort.render())
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert conv.thinking == "high"
+        assert " · 思考 high" in str(app.query_one("#status", Static).render())
+    await conv.close()
+
+
 async def test_status_bar_colors_cache_hit_rate_by_health(tmp_path):
     import asyncio
 

@@ -270,6 +270,8 @@ async def test_ctrl_c_cancels_at_once_and_returns_the_queue(tmp_path):
 
 
 def test_diff_rows_number_color_separate_hunks_and_truncate():
+    from mosscode.appearance import DIFF_ADD_BG, DIFF_ADD_WORD_BG, DIFF_DEL_BG, DIFF_DEL_WORD_BG
+
     before = "".join(f"line {i}\n" for i in range(1, 41))
     after = before.replace("line 3\n", "line three\n").replace("line 30\n", "line thirty\n")
     text = diff_rows(unified_diff(before, after, "f.txt"))
@@ -278,8 +280,14 @@ def test_diff_rows_number_color_separate_hunks_and_truncate():
     assert "   30 - line 30" in plain and "   30 + line thirty" in plain
     assert "⋯" in plain and "---" not in plain and "@@" not in plain
     styles = {text.plain[s.start : s.end].strip(): str(s.style) for s in text.spans}
-    assert styles["- line 3"] == ERROR_COLOR and styles["+ line three"] == TOOL_SUCCESS_COLOR
-    assert styles["3"] == styles["30"] == MUTED_COLOR and "line 2" not in styles
+    assert f"{ERROR_COLOR} on {DIFF_DEL_BG}" in styles.values()
+    assert f"{TOOL_SUCCESS_COLOR} on {DIFF_ADD_BG}" in styles.values()
+    assert DIFF_DEL_WORD_BG in styles["3"] or any(
+        DIFF_DEL_WORD_BG in str(s.style) and text.plain[s.start : s.end] == "3" for s in text.spans
+    )
+    assert any(DIFF_ADD_WORD_BG in str(s.style) and text.plain[s.start : s.end] == "three" for s in text.spans)
+    assert any(str(s.style) == MUTED_COLOR and text.plain[s.start : s.end].strip() == "30" for s in text.spans)
+    assert "line 2" not in styles
     big = diff_rows(unified_diff("".join(f"{i}\n" for i in range(30)), "".join(f"x{i}\n" for i in range(30)), "g"))
     rows = [line for line in big.plain.splitlines() if line.strip()]
     assert len(rows) == DIFF_ROWS + 1 and rows[-1].strip() == f"… 还有 {60 - DIFF_ROWS} 行 diff 未显示"

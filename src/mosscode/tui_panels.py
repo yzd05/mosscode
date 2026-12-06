@@ -296,6 +296,8 @@ class _CommandUIMixin:
             search = self.query_one("#model-filter", Input)
             search.display = False
             search.value = ""
+        if self.query("#model-effort"):
+            self.query_one("#model-effort", Static).display = False
         self.query_one("#model-help", Static).update(DEFAULT_PANEL_HELP)
         picker = self.query_one("#models", OptionList)
         picker.clear_options()
@@ -488,6 +490,8 @@ class _CommandUIMixin:
             search = self.query_one("#model-filter", Input)
             search.display = False
             search.value = ""
+        if self.query("#model-effort"):
+            self.query_one("#model-effort", Static).display = False
         self.query_one("#model-panel").display = False
         self._place_prompt()
         if not self._approval_request and not self._question:
@@ -505,6 +509,10 @@ class _CommandUIMixin:
                 await self._apply_model_choice(choice, persist_default=True, silent_persist=True)
         elif event.input.id == "connect-input":
             await self._handle_connect_input(event.value)
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_list.id == "models" and getattr(self, "_model_picker_active", False):
+            self._render_model_effort()
 
     async def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_list.id == "models":
@@ -597,10 +605,16 @@ class _CommandUIMixin:
         self._place_prompt()
         options = self.query_one("#approval-options", OptionList)
         options.clear_options()
-        options.add_options([choice_prompt(choice_label(request, choice)) for choice in request.choices])
+        options.add_options(
+            [choice_prompt(choice_label(request, choice), index=i + 1) for i, choice in enumerate(request.choices)]
+        )
         options.styles.height = len(request.choices)
         options.highlighted = 0
         options.focus()
+        if self.query("#approval-help"):
+            self.query_one("#approval-help", Static).update(
+                f"1–{len(request.choices)} 快捷选择 · ↑↓ 移动 · Enter 确认 · Esc 拒绝 · Ctrl+C 取消"
+            )
         if not self._generating:
             self._status("等待确认 · Esc 拒绝")
         else:
