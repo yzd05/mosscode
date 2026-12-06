@@ -362,21 +362,24 @@ async def test_user_messages_sit_on_a_grey_bar_live_and_in_scrollback():
         await pilot.press("enter")
         await asyncio.wait_for(app._reply_task, 5)
         await pilot.pause()
-    bar = "48;2;74;74;74m"
+    rgb = ";".join(str(int(USER_MESSAGE_BACKGROUND[i : i + 2], 16)) for i in (1, 3, 5))
+    bar = f"48;2;{rgb}m"
     rows = "".join(output).split("\r\n")
     user_rows = [row for row in rows if "第一行" in row or "第二行" in row]
     assert len(user_rows) == 2 and all(bar in row for row in user_rows)
     assert not any(bar in row for row in rows if "ANSWER" in row)
-    assert USER_MESSAGE_BACKGROUND == "#4a4a4a"
+    assert USER_MESSAGE_BACKGROUND == "#232833"
 
 
 async def test_live_user_entry_uses_the_bar_colors():
+    from mosscode.appearance import USER_MESSAGE_BACKGROUND, USER_MESSAGE_COLOR
+
     app = MossCodeApp(Conversation(SequenceProvider()), "test")
     async with app.run_test(size=(40, 18)):
         entry = ChatEntry("You", "排队中的消息")
         await app.query_one("#chat").mount(entry)
-        assert entry.query_one(".message-row").styles.background.hex == "#4A4A4A"
-        assert entry.query_one(".user-message").styles.color.hex == "#F2F2F2"
+        assert entry.query_one(".message-row").styles.background.hex.lower() == USER_MESSAGE_BACKGROUND.lower()
+        assert entry.query_one(".user-message").styles.color.hex.lower() == USER_MESSAGE_COLOR.lower()
 
 
 STREAMED_REPLY = """# 计划
@@ -622,3 +625,19 @@ def test_streaming_markdown_incremental_feed_handles_crlf_and_chunked_fences():
         assert drawn_rows(streamed, 40) == drawn_rows(TranscriptMarkdown(streamed.source), 40)
     streamed.finish(sample)
     assert drawn_rows(streamed, 40) == drawn_rows(TranscriptMarkdown(sample), 40)
+
+
+def test_transcript_markdown_inline_code_has_no_background_fill():
+    from rich.console import Console
+
+    from mosscode.appearance import PARAMETER_COLOR
+
+    console = Console(width=80, color_system="truecolor", force_terminal=True)
+    segments = list(console.render(TranscriptMarkdown("在 `src/pricing.py` 中校验 `0 <= discount <= 1`。")))
+    code_segments = [s for s in segments if s.text in ("src/pricing.py", "0 <= discount <= 1")]
+    assert len(code_segments) == 2
+    for seg in code_segments:
+        assert seg.style is not None
+        assert seg.style.bgcolor is None
+        assert seg.style.color is not None
+        assert seg.style.color.name.lower() == PARAMETER_COLOR.lower()

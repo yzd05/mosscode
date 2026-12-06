@@ -33,6 +33,7 @@ class _PromptInputMixin:
             if prefix.has_class("shell") != shell:
                 prefix.set_class(shell, "shell")
                 prefix.update("!" if shell else "❯")
+                self.query_one("#input-row").set_class(shell, "mode-shell")
 
     def _workspace_root(self) -> Path:
         registry = getattr(self.conversation, "registry", None)
@@ -150,7 +151,7 @@ class _PromptInputMixin:
         help_line.display = hints.display
         if self._hint_choices:
             hints.highlighted = next((i for i, choice in enumerate(self._hint_choices) if choice[0] == previous), 0)
-            help_line.update("↑ / ↓ 选择 · Tab 补全 · Enter 确认 · Esc 收起")
+            help_line.update("↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 收起")
         self.call_later(self._fit_chat)
 
     def _mention_hints(self, value: str) -> tuple[list[Hint], list[int]]:

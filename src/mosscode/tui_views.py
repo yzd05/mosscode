@@ -98,18 +98,18 @@ class TerminalApp(App[Result]):
 
 
 CHOICE_LABELS = {
-    "once": "本次允许 · 仅执行当前调用",
-    "session": "本会话允许 · 同工具与目标，退出后失效",
-    "permanent": "永久允许 · 保存到本项目本地配置",
-    "deny": "拒绝 · 让模型调整策略",
-    "execute": "批准计划并执行 · 恢复为进入计划前的权限",
-    "accept_edits": "批准并自动接受编辑 · 切换为接受编辑档位",
+    "once": "允许本次 · 仅执行这一次",
+    "session": "本会话始终允许 · 同类操作不再询问",
+    "permanent": "本项目永久允许 · 写入本地权限规则",
+    "deny": "暂不执行 · 告诉助手如何调整",
+    "execute": "批准并开始执行 · 保持原有权限设置",
+    "accept_edits": "批准并自动接受编辑 · 后续改文件免确认",
 }
 
 
 def choice_label(request: ApprovalRequest, choice: str) -> str:
     if request.operation.tool == "exit_plan_mode" and choice == "deny":
-        return "继续规划 · 拒绝并让模型修改计划"
+        return "继续规划 · 留在计划模式修改方案"
     if request.operation.unsandboxed and choice == "once":
         return "本次在沙箱外运行 · 以你的完整权限执行这一条"
     if request.operation.unsandboxed and choice == "session":
@@ -117,13 +117,13 @@ def choice_label(request: ApprovalRequest, choice: str) -> str:
         what = f"以 {prefix} 开头的命令" if prefix else "这条命令"
         return f"本会话允许{what}在沙箱外运行 · 退出后失效"
     if request.operation.unsandboxed and choice == "deny":
-        return "拒绝 · 命令留在沙箱中，让模型调整策略"
+        return "暂不执行 · 留在沙箱内，让助手调整方式"
     if request.operation.risk and choice == "once":
-        return "本次允许 · 仅执行当前命令"
+        return "允许本次 · 仅执行当前命令"
     if choice == "prefix":
         return f"永久允许以 {request.operation.prefix} 开头的命令 · 保存到本项目本地配置"
     if choice == "accept_edits" and request.operation.tool in EDIT_TOOLS:
-        return "本会话自动接受编辑 · 切换为接受编辑档位，命令仍需确认"
+        return "本会话自动接受编辑 · 改文件免确认，命令仍询问"
     if request.operation.network:
         host = request.operation.target
         if choice == "once":
@@ -582,14 +582,12 @@ class ModelPanel(Vertical):
     """The choice list taking the prompt's place, shared by /model, /resume, /rewind and /thinking."""
 
     def compose(self) -> ComposeResult:
-        yield Static("切换模型 · 对话历史保留", id="model-title", markup=False)
-        search = Input(
-            placeholder="输入关键词筛选模型或服务商（如 sonnet / deepseek / gemini / ollama）…", id="model-filter"
-        )
+        yield Static("切换模型 · 保留当前对话", id="model-title", markup=False)
+        search = Input(placeholder="搜索模型或服务商（如 sonnet / deepseek / gpt / ollama）…", id="model-filter")
         search.display = False
         yield search
         yield KeyboardOptions(id="models")
-        yield Static("↑ / ↓ 选择 · Enter 确认 · Esc 收起", id="model-help")
+        yield Static("↑↓ 选择 · Enter 确认 · Esc 关闭", id="model-help")
 
 
 class ConnectPanel(Vertical):

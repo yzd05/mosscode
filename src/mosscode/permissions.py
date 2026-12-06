@@ -618,7 +618,7 @@ class PermissionPolicy:
             return Decision("allow")
         if self.mode == "plan" and operation.tool == "memory":
             return Decision("ask", reason="计划模式下修改用户级记忆笔记（跨项目生效）需要确认。")
-        return Decision("ask", reason="此操作没有明确的放行规则。")
+        return Decision("ask", reason="需确认后执行")
 
     async def authorize(self, call_id: str, tool, params, *, gate=None, notify=None) -> Decision:
         """gate(operation) runs pre_tool_use hooks after the hard checks and deny rules, before approval
@@ -766,7 +766,7 @@ class PermissionPolicy:
             return Decision("deny", "approval_required", "计划需要用户批准；无界面模式不会自动批准，仍处于计划模式。")
         async with self._approval_lock:
             operation = Operation(EXIT_PLAN, "提交计划", preview=safe_display(params.plan, 4000))
-            request = ApprovalRequest(uuid4().hex, call_id, operation, "请审阅计划，决定是否开始执行。", PLAN_CHOICES)
+            request = ApprovalRequest(uuid4().hex, call_id, operation, "方案已整理好，确认后开始执行。", PLAN_CHOICES)
             try:
                 if notify is not None:
                     await notify(request)

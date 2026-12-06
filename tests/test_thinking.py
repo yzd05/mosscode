@@ -211,10 +211,82 @@ async def test_the_status_bar_and_model_switch_name_the_level():
     app = MossCodeApp(conv, "test", settings=Settings(configs, "p"), model="m", provider_factory=ConfiguredProvider)
     app.provider_name = "p"
     async with app.run_test(size=(120, 30)) as pilot:
+        assert " · 思考 默认" in str(app.query_one("#status", Static).render())
         await send(app, pilot, "/thinking off")
         assert " · 思考 off" in str(app.query_one("#status", Static).render())
         await send(app, pilot, "/model opus")
         notes = [str(note.render()) for note in app.query(".local-note")]
         assert any("思考强度 off：opus 不支持" in note for note in notes)
         assert " · 思考 off（不支持）" in str(app.query_one("#status", Static).render())
+    await conv.close()
+
+
+async def test_status_bar_reflects_configured_thinking_and_hides_for_non_reasoning_models():
+    from textual.widgets import Static
+
+    from mosscode.tui import MossCodeApp
+    from test_interaction import send
+
+    sonnet_high = replace(
+        config("anthropic-messages", SONNET_46),
+        name="sonnet",
+        thinking={"type": "adaptive", "effort": "high"},
+    )
+    gpt41 = replace(config("openai-responses", GPT41), name="gpt41")
+    configs = (sonnet_high, gpt41)
+    conv = Conversation(ConfiguredProvider(sonnet_high))
+    app = MossCodeApp(
+        conv,
+        "sonnet",
+        settings=Settings(configs, "sonnet"),
+        model=SONNET_46.name,
+        provider_factory=ConfiguredProvider,
+    )
+    async with app.run_test(size=(120, 30)) as pilot:
+        assert " · 思考 high" in str(app.query_one("#status", Static).render())
+        await send(app, pilot, "/model gpt41")
+        assert " · 思考 " not in str(app.query_one("#status", Static).render())
+    await conv.close()
+
+
+async def test_status_bar_colors_cache_hit_rate_by_health(tmp_path):
+    import asyncio
+
+    from textual.widgets import Static
+
+    from mosscode.appearance import MUTED_COLOR, OPERATION_COLOR, TOOL_SUCCESS_COLOR
+    from mosscode.context import ContextBudget
+    from mosscode.messages import Usage
+    from mosscode.tui import MossCodeApp
+    from test_interaction import SequenceProvider, bypass, response, send
+
+    provider = SequenceProvider(
+        response("一", usage=Usage(10_000, 100, 0, 0)),
+        response("二", usage=Usage(12_000, 120, 11_400, 0)),
+        response("三", usage=Usage(14_000, 120, 2_800, 0)),
+    )
+    conv = Conversation(
+        provider, registry=bypass(tmp_path, "default"), budget=ContextBudget.for_provider(200_000, 8192)
+    )
+    app = MossCodeApp(conv, "test", model="model-a")
+
+    def span_color(label: str) -> str | None:
+        rendered = app.query_one("#status", Static).render()
+        text = str(rendered)
+        idx = text.index(label)
+        for span in rendered.spans:
+            if span.start <= idx < span.end and span.style and span.style.foreground:
+                return span.style.foreground.hex.lower()
+        return None
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await send(app, pilot, "first")
+        await asyncio.wait_for(app._reply_task, 5)
+        assert span_color("缓存预热") == MUTED_COLOR.lower()
+        await send(app, pilot, "second")
+        await asyncio.wait_for(app._reply_task, 5)
+        assert span_color("缓存命中 95%") == TOOL_SUCCESS_COLOR.lower()
+        await send(app, pilot, "third")
+        await asyncio.wait_for(app._reply_task, 5)
+        assert span_color("缓存命中 20%") == OPERATION_COLOR.lower()
     await conv.close()

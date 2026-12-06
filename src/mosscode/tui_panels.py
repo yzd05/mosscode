@@ -560,28 +560,37 @@ class _CommandUIMixin:
             "execute_command": shell_name(shell_label(self.conversation.registry)),
         }
         text = Text()
-        text.append(
-            "需要授权 · "
-            + ("沙箱中的命令联网" if operation.network else labels.get(operation.tool, operation.tool))
-            + (" · 在沙箱外运行" if operation.unsandboxed else "")
-            + (" · 沙箱只限制写入" if _writes_only(operation) else "")
-            + (f" · {request.source}" if request.source else "")
-            + "\n",
-            style=f"bold {OPERATION_COLOR}",
-        )
-        text.append(safe_display(operation.target), style=PARAMETER_COLOR)
-        if operation.cwd is not None:
-            text.append("\n工作目录：" + operation.cwd)
-        has_full_risk_preview = bool(
-            operation.risk and operation.preview and operation.preview.startswith("高风险命令：")
-        )
-        if request.reason and not has_full_risk_preview:
-            text.append("\n" + request.reason, style=MUTED_COLOR)
         if operation.tool == "exit_plan_mode":
-            text.append("\n完整计划显示在上方对话中。")
-        elif operation.preview:
-            text.append("\n")
-            text.append_text(preview_text(operation.preview))
+            text.append(
+                "审阅方案" + (f" · {request.source}" if request.source else ""), style=f"bold {OPERATION_COLOR}"
+            )
+            if request.reason:
+                text.append("\n" + request.reason, style=MUTED_COLOR)
+        else:
+            text.append(
+                "需要授权 · "
+                + ("沙箱中的命令联网" if operation.network else labels.get(operation.tool, operation.tool))
+                + (" · 在沙箱外运行" if operation.unsandboxed else "")
+                + (" · 沙箱只限制写入" if _writes_only(operation) else "")
+                + (f" · {request.source}" if request.source else "")
+                + "\n",
+                style=f"bold {OPERATION_COLOR}",
+            )
+            text.append(safe_display(operation.target), style=PARAMETER_COLOR)
+            if operation.cwd is not None:
+                text.append("\n工作目录：" + operation.cwd)
+            has_full_risk_preview = bool(
+                operation.risk and operation.preview and operation.preview.startswith("高风险命令：")
+            )
+            if (
+                request.reason
+                and not has_full_risk_preview
+                and not (operation.preview and request.reason == "需确认后执行")
+            ):
+                text.append("\n" + request.reason, style=MUTED_COLOR)
+            if operation.preview:
+                text.append("\n")
+                text.append_text(preview_text(operation.preview))
         self._approval_text = text
         self.query_one("#approval-detail", Static).update(text)
         self.query_one("#approval-panel").display = True
@@ -593,7 +602,7 @@ class _CommandUIMixin:
         options.highlighted = 0
         options.focus()
         if not self._generating:
-            self._status("等待授权 · Esc 拒绝本次")
+            self._status("等待确认 · Esc 拒绝")
         else:
             self._status(self._status_note)
         self._tick()
@@ -641,9 +650,9 @@ class _CommandUIMixin:
         options.add_options(self._question_labels())
         options.highlighted = highlighted
         self.query_one("#question-help", Static).update(
-            "↑ / ↓ 选择 · 空格勾选 · Enter 确认 · Esc 不回答"
+            "↑↓ 选择 · 空格勾选 · Enter 确认 · Esc 跳过"
             if question.multi_select
-            else "↑ / ↓ 选择 · Enter 确认 · Esc 不回答 · Ctrl+C 取消任务"
+            else "↑↓ 选择 · Enter 确认 · Esc 跳过 · Ctrl+C 取消"
         )
         self.query_one("#question-panel").display = True
         self._place_prompt()

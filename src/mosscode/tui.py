@@ -65,6 +65,7 @@ from .messages import (
     UserInput,
 )
 from .permissions import CHOICES, MODE_BADGES, Answer, ApprovalRequest, QuestionRequest
+from .reasoning import status_thinking_label
 from .sandbox import badge as sandbox_badge
 from .scrollback import StreamingMarkdown, TranscriptMarkdown, commit_transcript, message_row, redraw_transcript
 from .todo import completed as todos_completed
@@ -240,6 +241,7 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
     #activity.idle { height: 0; margin-bottom: 0; }
     #input-row { height: auto; padding: 0 1; border-top: solid RULE_COLOR; border-bottom: solid RULE_COLOR; }
     #input-row.mode-plan { border-top: solid OPERATION_COLOR; border-bottom: solid OPERATION_COLOR; }
+    #input-row.mode-shell { border-top: solid OPERATION_COLOR; border-bottom: solid OPERATION_COLOR; }
     #input-row.mode-acceptEdits { border-top: solid TOOL_SUCCESS_COLOR; border-bottom: solid TOOL_SUCCESS_COLOR; }
     #input-row.mode-bypassPermissions { border-top: solid ERROR_COLOR; border-bottom: solid ERROR_COLOR; }
     #input-prefix { width: 2; height: 1; color: BRAND_COLOR !important; text-style: bold; }
@@ -251,7 +253,7 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
     #command-hints > .option-list--option-highlighted { color: COMMAND_HIGHLIGHT_COLOR !important; text-style: bold; }
     /* Grey like the status line below it; a blank row keeps the two apart. */
     #command-help { height: 1; margin-bottom: 1; color: MUTED_COLOR !important; padding: 0 1; }
-    #model-panel { width: 1fr; height: auto; padding: 0 1; border-top: solid RULE_COLOR; border-bottom: solid RULE_COLOR; }
+    #model-panel { width: 1fr; height: auto; padding: 0 1; border-top: solid PARAMETER_COLOR; border-bottom: solid PARAMETER_COLOR; }
     #model-title, #model-help { height: 1; }
     #model-filter { height: 1; border: none; padding: 0; background: $background; margin: 0; }
     #model-filter:focus { border: none; background-tint: transparent; }
@@ -451,7 +453,7 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
         yield attachments
         with Horizontal(id="input-row"):
             yield Static("❯", id="input-prefix")
-            prompt = PromptArea(placeholder="输入消息，或 / 查看命令；Shift+Enter 换行", id="prompt")
+            prompt = PromptArea(placeholder="想做些什么？输入 / 查看命令，@ 引用文件，! 执行命令", id="prompt")
             prompt.take_queued = self._take_back_queued
             prompt.root = self._workspace_root
             yield prompt
@@ -465,7 +467,7 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
             approval.display = False
             yield Static("", id="approval-detail", markup=False)
             yield KeyboardOptions(*(choice_prompt(CHOICE_LABELS[choice]) for choice in CHOICES), id="approval-options")
-            yield Static("↑ / ↓ 选择 · Enter 确认 · Esc 拒绝本次 · Ctrl+C 取消任务", id="approval-help", markup=False)
+            yield Static("↑↓ 选择 · Enter 确认 · Esc 拒绝 · Ctrl+C 取消", id="approval-help", markup=False)
         with Vertical(id="question-panel") as question:
             question.display = False
             yield Static("", id="question-detail", markup=False)
@@ -898,9 +900,21 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
         )
         if self.provider_name != self._banner_provider or active_model != self._banner_model:
             text.append(" · " + self._banner_label(), style=muted)
-        if (thinking := getattr(self.conversation, "thinking", None)) is not None:
-            unsupported = self.conversation.thinking_problem() is not None
-            text.append(f" · 思考 {thinking}" + ("（不支持）" if unsupported else ""), style=muted)
+        thinking_override = getattr(self.conversation, "thinking", None)
+        thinking_cfg = self.conversation.provider_config or self._installed_provider_config
+        thinking_display = status_thinking_label(thinking_cfg, thinking_override)
+        if thinking_display is not None:
+            level_label, unsupported = thinking_display
+            if thinking_override is not None and self.conversation.thinking_problem() is not None:
+                unsupported = True
+            thinking_style = (
+                OPERATION_COLOR if unsupported else PARAMETER_COLOR if level_label not in ("默认", "off") else muted
+            )
+            text.append(" · ", style=muted)
+            text.append(
+                f"思考 {level_label}" + ("（不支持）" if unsupported else ""),
+                style=thinking_style,
+            )
         if (goal := getattr(self.conversation, "goal", None)) is not None:
             if goal.paused:
                 text.append(" · ◎ 目标已暂停", style=OPERATION_COLOR)
@@ -945,8 +959,20 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
                 conv_requests = (
                     active_reqs if active_reqs is not None else (self._usage.requests - self._usage.side_requests)
                 )
-                cache_label = "缓存预热" if (conv_requests == 1 and rate == 0) else f"缓存命中 {rate}%"
-                usage.append((" · " if usage else "") + cache_label, style=muted)
+                warming = conv_requests == 1 and rate == 0
+                cache_label = "缓存预热" if warming else f"缓存命中 {rate}%"
+                cache_style = (
+                    muted
+                    if warming
+                    else TOOL_SUCCESS_COLOR
+                    if rate >= 80
+                    else OPERATION_COLOR
+                    if rate < 50 and conv_requests > 1
+                    else muted
+                )
+                if usage:
+                    usage.append(" · ", style=muted)
+                usage.append(cache_label, style=cache_style)
         if usage:
             gap = self.size.width - self.screen.styles.gutter.width - text.cell_len - usage.cell_len
             text.append(" " * gap if gap >= 2 else " · ", style=muted)
@@ -993,7 +1019,7 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
         if self._generating and self._shell_row is not None:
             self._shell_row.tick()
             if self._approval_request is not None:
-                self._stage("等待授权 · Esc 拒绝本次 · Ctrl+C 取消任务")
+                self._stage("等待确认 · Esc 拒绝 · Ctrl+C 取消")
                 return
             self._stage(f"执行命令中 · {monotonic() - self._shell_row.started:.1f}s · Esc 取消")
             return
@@ -1007,7 +1033,7 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
             return
         if self._generating and self._active_reply is not None:
             if self._approval_request is not None:
-                self._stage("等待授权 · Esc 拒绝本次 · Ctrl+C 取消任务")
+                self._stage("等待确认 · Esc 拒绝 · Ctrl+C 取消")
                 return
             if self._question is not None:
                 self._stage(

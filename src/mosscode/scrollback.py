@@ -152,6 +152,10 @@ class TranscriptMarkdown(Markdown):
         self.inline_code_lexer = inline_code_lexer
         self.inline_code_theme = inline_code_theme or code_theme
 
+    def __rich_console__(self, console, options):
+        with console.use_theme(MARKDOWN_THEME):
+            yield from super().__rich_console__(console, options)
+
 
 MARKDOWN_STYLES = {
     name: "none"

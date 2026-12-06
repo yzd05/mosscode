@@ -6,6 +6,7 @@
 
 ### 新增
 
+- **状态栏思考强度自动展示与缓存命中分级着色**：当所选模型支持思考强度调节（`/thinking`）时，状态栏自动显示当前生效的思考强度（如 `思考 high` 或 `思考 默认`），不支持思考强度的模型保持隐藏；主对话实时缓存命中率按健康度着色（`≥ 80%` 绿色、首轮 0% 提示 `缓存预热`、次轮后 `< 50%` 琥珀色提醒）。见 [终端界面](docs/reference/interface.md#运行状态行与状态栏)。
 - **标准环境变量零配置启动与提示缓存优化**：无 `config.yaml` 时自动按优先级识别 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`GEMINI_API_KEY`、`OPENROUTER_API_KEY` 等标准环境变量直接启动（支持 `MOSSCODE_MODEL` 指定默认模型，`moss config`、`moss doctor`、`moss acp` 同步生效）；OpenAI Responses 与 OpenRouter / OpenAI Chat Completions 自动传递稳定的会话级 `prompt_cache_key` 以提升多轮缓存命中率。见 [模型提供商](docs/reference/providers.md#协议与兼容服务)、[命令行](docs/reference/cli.md#配置查找)。
 
 ### 变更
@@ -15,6 +16,7 @@
 
 ### 修复
 
+- 修复 `PlanEntry` 与恢复会话消息中的 Markdown 行内代码未应用 `MARKDOWN_THEME`，导致浅色与深色终端背景上均出现纯黑底色块的问题。
 - 修复终端缩放或设置外部 `COLUMNS` 环境变量时历史滚动区重排宽度失真，以及工具与思考混合轮次历史转录偶发漏渲染的问题。
 - 修复 Linux `bubblewrap` 与 macOS `Seatbelt` 沙箱在嵌套 `deny_read` 与符号链接路径下的遮蔽顺序问题，以及凭据管理器后端运行期异常时的前置健康检测。
 

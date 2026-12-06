@@ -130,3 +130,50 @@ def thinking_options(config: ReasoningConfig, level: str) -> ThinkingOptions:
     if config.protocol == "openai-responses":
         return ThinkingOptions({"reasoning": {"effort": effort}}, f"reasoning.effort {effort}", note)
     return ThinkingOptions({"reasoning_effort": effort}, f"reasoning_effort {effort}", note)
+
+
+def supports_thinking(config: ReasoningConfig | None) -> bool:
+    """Whether the configured model exposes selectable /thinking levels."""
+    if config is None or config.reasoning is False:
+        return False
+    if config.reasoning is True or config.thinking is not None:
+        return True
+    info = config.catalog
+    return bool(info is not None and info.reasoning)
+
+
+def configured_thinking_label(config: ReasoningConfig | None) -> str | None:
+    """Short status-bar label for the provider's configured thinking setting, or None when unsupported."""
+    if not supports_thinking(config):
+        return None
+    assert config is not None
+    thinking = config.thinking
+    if isinstance(thinking, Mapping):
+        kind = thinking.get("type")
+        if kind == "disabled":
+            return "off"
+        if kind == "adaptive":
+            effort = thinking.get("effort")
+            return str(effort) if isinstance(effort, str) and effort else "默认"
+        if kind == "enabled":
+            budget = thinking.get("budget_tokens")
+            if isinstance(budget, int):
+                for level, tokens in BUDGETS.items():
+                    if budget == tokens:
+                        return level
+                return f"{budget // 1024}K" if budget >= 1024 and budget % 1024 == 0 else str(budget)
+    return "默认"
+
+
+def status_thinking_label(config: ReasoningConfig | None, override: str | None) -> tuple[str, bool] | None:
+    """Status-bar `(label, unsupported)` for session override or model-supported thinking, else None."""
+    if override is not None:
+        if config is None:
+            return (override, True)
+        try:
+            thinking_options(config, override)
+        except Unsupported:
+            return (override, True)
+        return (override, False)
+    configured = configured_thinking_label(config)
+    return (configured, False) if configured is not None else None

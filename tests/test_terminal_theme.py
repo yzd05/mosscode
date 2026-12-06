@@ -101,13 +101,22 @@ def palette(theme: str) -> dict[str, str]:
     script = (
         "from mosscode import appearance\n"
         f"print(appearance.LIGHT_BACKGROUND, appearance.BACKGROUND, *(getattr(appearance, n) for n in {PALETTE!r}),"
-        " *appearance.LOGO_COLORS, appearance.USER_MESSAGE_BACKGROUND)\n"
+        " *appearance.LOGO_COLORS, appearance.USER_MESSAGE_BACKGROUND, appearance.USER_MESSAGE_COLOR)\n"
     )
     environment = {**os.environ, terminal_theme.ENVIRONMENT: theme}
     words = subprocess.run(
         [sys.executable, "-c", script], env=environment, capture_output=True, text=True, check=True
     ).stdout.split()
-    names = ("LIGHT", "BACKGROUND", *PALETTE, "LOGO_TAIL", "LOGO_MIDDLE", "LOGO_HEAD", "USER_MESSAGE_BACKGROUND")
+    names = (
+        "LIGHT",
+        "BACKGROUND",
+        *PALETTE,
+        "LOGO_TAIL",
+        "LOGO_MIDDLE",
+        "LOGO_HEAD",
+        "USER_MESSAGE_BACKGROUND",
+        "USER_MESSAGE_COLOR",
+    )
     return dict(zip(names, words, strict=True))
 
 
@@ -120,7 +129,8 @@ def test_every_accent_and_the_grey_stay_readable_on_their_background(theme):
     for name in PALETTE:
         assert contrast(colors[name], background) >= 4.5, name
     assert contrast(colors["LOGO_HEAD"], background) > contrast(colors["LOGO_TAIL"], background)
-    assert colors["USER_MESSAGE_BACKGROUND"] == "#4a4a4a"
+    assert colors["USER_MESSAGE_BACKGROUND"] == ("#eef2f7" if theme == "light" else "#232833")
+    assert contrast(colors["USER_MESSAGE_COLOR"], colors["USER_MESSAGE_BACKGROUND"]) >= 7.0
 
 
 def test_a_slow_link_gets_longer_to_answer(monkeypatch):

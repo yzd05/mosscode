@@ -40,10 +40,8 @@ from .model_discovery import (
 )
 from .runtime_factory import with_model
 
-MODEL_PICKER_HELP = (
-    "↑ / ↓ 选择 · Enter 切换 · Ctrl+R 刷新模型 · Ctrl+D 设为默认 · Ctrl+F 收藏 · Ctrl+N 添加服务 · Esc 收起"
-)
-DEFAULT_PANEL_HELP = "↑ / ↓ 选择 · Enter 确认 · Esc 收起"
+MODEL_PICKER_HELP = "↑↓ 选择 · Enter 切换 · Ctrl+F 收藏 · Ctrl+D 默认 · Ctrl+R 刷新 · Ctrl+N 新增 · Esc 关闭"
+DEFAULT_PANEL_HELP = "↑↓ 选择 · Enter 确认 · Esc 关闭"
 
 
 class _UnconfiguredProvider:
@@ -432,7 +430,7 @@ class _ModelPickerMixin:
         search.display = True
         self.query_one("#model-help", Static).update(MODEL_PICKER_HELP)
         self._render_model_picker("")
-        self._show_panel("切换模型 · 对话历史保留（输入关键词筛选）", len(self._model_picker_filtered))
+        self._show_panel("切换模型 · 保留当前对话", len(self._model_picker_filtered))
         search.focus()
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             self.run_worker(
