@@ -304,6 +304,9 @@ def _sandbox(raw: Any) -> SandboxConfig:
     if not isinstance(raw, dict) or set(raw) - keys:
         raise ConfigError("sandbox 只能包含 " + "、".join(sorted(keys)) + "。")
     mode = raw.get("mode", "off")
+    if type(mode) is bool:
+        # PyYAML parses unquoted YAML 1.1 on/off literals as bool.
+        mode = "on" if mode else "off"
     if mode not in {"off", "on"}:
         raise ConfigError("sandbox.mode 需为 off 或 on。")
     unsandboxed = raw.get("allow_unsandboxed", "ask")

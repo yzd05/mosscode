@@ -39,6 +39,20 @@ def _python(root: Path) -> dict | None:
     if (root / "tests").is_dir():
         evidence.append("tests/ 目录")
     if not evidence:
+        try:
+            root_tests = sorted(
+                p.name
+                for p in root.iterdir()
+                if p.is_file() and p.suffix == ".py" and (p.name.startswith("test_") or p.name.endswith("_test.py"))
+            )
+        except OSError:
+            root_tests = []
+        if root_tests:
+            sample = "、".join(root_tests[:3])
+            if len(root_tests) > 3:
+                sample += " 等"
+            evidence.append(f"根目录测试文件（{sample}）")
+    if not evidence:
         return None
     python = "python"
     for candidate in (".venv/Scripts/python.exe", ".venv/bin/python"):

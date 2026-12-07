@@ -21,6 +21,7 @@
 - 修复 `PlanEntry` 与恢复会话消息中的 Markdown 行内代码未应用 `MARKDOWN_THEME`，导致浅色与深色终端背景上均出现纯黑底色块的问题。
 - 修复终端缩放或设置外部 `COLUMNS` 环境变量时历史滚动区重排宽度失真，以及工具与思考混合轮次历史转录偶发漏渲染的问题。
 - 修复 Linux `bubblewrap` 与 macOS `Seatbelt` 沙箱在嵌套 `deny_read` 与符号链接路径下的遮蔽顺序问题，以及凭据管理器后端运行期异常时的前置健康检测。
+- 修复 `config.yaml` 中未加引号的 `sandbox.mode: on` / `off` 被 YAML 解析为布尔值导致启动报错的问题，以及内置 `/test` 探测脚本对根目录裸 `test_*.py` / `*_test.py` 文件未识别的问题。
 
 ## [0.3.2] - 2026-11-20
 

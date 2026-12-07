@@ -87,7 +87,7 @@ MossCode 自己放进去的链接和复制的文件不算改动。检查失败�
 新建的工作树只有仓库中跟踪的文件。创建后依次做三件事，每一步失败都只给出警告，工作树仍然可用：
 
 1. **复制本地配置**：`.mosscode/permissions.local.yaml`、`.mosscode/hooks.local.yaml`（相对项目目录）。
-2. **链接目录**：配置项 `worktree_links` 中列出的路径（相对仓库根），在工作树中建成指向主目录的链接，例如 `node_modules`、`.venv`，免得每个工作树重新安装。先尝试符号链接；Windows 上没有创建符号链接的权限时，目录改用 junction；文件无法链接时给出警告。
+2. **链接目录**：配置项 `worktree_links` 中列出的路径（相对仓库根），在工作树中建成指向主目录的链接，例如 `node_modules`、`.venv`，免得每个工作树重新安装。先尝试符号链接；Windows 上没有创建符号链接的权限时，目录改用 junction；文件无法链接时给出警告。链接 Python 可编辑安装的 `.venv` 时，其中的 `.pth` 仍指向主目录源码，在工作树内测试本工作树改动时建议附带 `PYTHONPATH=.`（或对应 `src` 路径）或使用独立环境。
 3. **复制被忽略的文件**：仓库根的 `.worktreeinclude` 用 `.gitignore` 的语法列出要复制的文件，例如：
 
    ```

@@ -79,10 +79,34 @@ def test_sandbox_configuration(tmp_path):
     assert settings(tmp_path, backend="token").sandbox.backend == "token"
 
 
+def test_sandbox_mode_accepts_unquoted_yaml_on_off(tmp_path):
+    home, repo = tmp_path / "home", tmp_path / "repo"
+    user_file = home / ".mosscode" / "config.yaml"
+    project_file = repo / ".mosscode" / "config.yaml"
+    user_file.parent.mkdir(parents=True)
+    project_file.parent.mkdir(parents=True)
+    header = (
+        "providers:\n  - name: p\n    protocol: anthropic-messages\n    model: m\n    api_key_env: MOSS_TEST_PROVIDER\n"
+    )
+    user_file.write_text(header + "sandbox:\n  mode: on\n", encoding="utf-8")
+    project_file.write_text(header + "sandbox:\n  mode: off\n", encoding="utf-8")
+
+    assert load_settings(user_file, home).sandbox.mode == "on"
+    tightened = load_settings(project_file, home)
+    assert tightened.sandbox.mode == "on"
+    assert tightened.ignored == ("sandbox.mode",)
+
+    off_file = tmp_path / "off.yaml"
+    off_file.write_text(header + "sandbox:\n  mode: off\n", encoding="utf-8")
+    assert load_settings(off_file, home).sandbox.mode == "off"
+
+
 @pytest.mark.parametrize(
     "block",
     [
         {"mode": "partial"},
+        {"mode": 1},
+        {"mode": None},
         {"allow_unsandboxed": "always"},
         {"allow_write": "/tmp"},
         {"network": "all"},
