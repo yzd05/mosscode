@@ -473,3 +473,23 @@ def test_page_end_chunk_algorithm_matches_character_scan():
         for start in (0, min(5, len(sample)), len(sample)):
             for budget in (0, 1, 2, 3, 4, 15, 50, 200):
                 assert page_end(sample, start, budget) == reference_page_end(sample, start, budget)
+
+
+def test_web_fetch_guidelines_mention_web_search_only_when_enabled(tmp_path, monkeypatch):
+    from mosscode.config import WebSearchConfig
+    from mosscode.tools import create_default_registry
+
+    without_search = create_default_registry(tmp_path, load_permissions=False)
+    fetch_only = without_search.get("web_fetch")
+    assert fetch_only is not None and without_search.get("web_search") is None
+    assert not any("web_search" in line for line in fetch_only.prompt_guidelines)
+
+    monkeypatch.setenv("MOSS_TEST_TAVILY_KEY", "tvly-test-key")
+    with_search = create_default_registry(
+        tmp_path,
+        load_permissions=False,
+        web_search=WebSearchConfig(provider="tavily", api_key_env="MOSS_TEST_TAVILY_KEY"),
+    )
+    fetch_with_search = with_search.get("web_fetch")
+    assert fetch_with_search is not None and with_search.get("web_search") is not None
+    assert any("web_search" in line for line in fetch_with_search.prompt_guidelines)

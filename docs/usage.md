@@ -61,7 +61,7 @@ providers:
 | `memory` | `true` | 记忆笔记：索引注入系统提示、`memory` 工具和后台提取，见 [记忆笔记](reference/memory.md) |
 | `auto_memory` | `true` | 任务完成后在后台提取值得记住的内容；`false` 时只保留 `memory` 工具 |
 | `memory_provider` | 当前 Provider | 后台提取使用的 Provider 名称，可以指定较便宜的模型 |
-| `command_auto_background` | `30` | 主对话前台命令运行超过多少秒自动转入后台，0–600；`0` 关闭 |
+| `command_auto_background` | `60` | 主对话省略 `timeout` 的前台命令运行超过多少秒自动转入后台，0–600；`0` 关闭 |
 | `run_budget` | 关闭 | 本次运行共享的模型调用预算（`requests`、`tokens`），见 [模型提供商](reference/providers.md#本次运行的共享调用预算) |
 | `worktree_links` | `[]` | 链接进每个 git 工作树的路径（相对仓库根），如 `node_modules`、`.venv`，见 [Git 工作树](reference/worktree.md#初始化) |
 | `worktree_stale_hours` | `24` | 子 Agent 留下的无改动工作树多少小时后自动清理；`0` 关闭 |

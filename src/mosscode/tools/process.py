@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from time import monotonic
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 from ..command_env import command_environment
 from ..credentials import child_environment
@@ -290,9 +290,11 @@ class BackgroundCommandParams(CommandParams):
     timeout: float | None = Field(default=None, gt=0, le=TIMEOUT_LIMIT, allow_inf_nan=False)
     run_in_background: bool = False
     description: str | None = Field(default=None, max_length=60)
+    _explicit_timeout: bool = PrivateAttr(default=False)
 
     @model_validator(mode="after")
     def _foreground_timeout(self):
+        self._explicit_timeout = self.timeout is not None
         if not self.run_in_background:
             if self.timeout is None:
                 self.timeout = DEFAULT_TIMEOUT
@@ -391,7 +393,8 @@ class ExecuteCommand(Tool):
         )
         if auto:
             self.description += (
-                f"前台命令运行超过 {auto:g} 秒会自动转入后台并返回任务 id，命令继续运行，timeout 仍是它的时间限制。"
+                f"省略 timeout 的前台命令运行超过 {auto:g} 秒会自动转入后台并返回任务 id；"
+                "显式指定 timeout 时会留在前台等待直到完成或超时。"
             )
         self.prompt_guidelines = (*self._guidelines, BACKGROUND_GUIDELINE)
 
@@ -439,7 +442,8 @@ class ExecuteCommand(Tool):
             return started(task), {"task": task.id, "background": True, "log": str(task.command.log.path)}
         process = asyncio.create_task(self._spawn(params.command, cwd, inside, proxy, output))
         detach = commands.foreground() if commands is not None and not owner else None
-        auto = commands.auto_background if detach is not None and proxy is None else 0.0
+        explicit_timeout = getattr(params, "_explicit_timeout", False)
+        auto = commands.auto_background if detach is not None and proxy is None and not explicit_timeout else 0.0
         begun = monotonic()
         try:
             details = await self._wait(process, detach, auto)

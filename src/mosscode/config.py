@@ -251,7 +251,7 @@ class Settings:
     agent_auto_background: float = 120.0
     agent_max_background: int = 4
     command_max_background: int = 8
-    command_auto_background: float = 30.0
+    command_auto_background: float = 60.0
     todo_tool: bool = True
     goal_max_turns: int = 30
     goal_provider: str | None = None

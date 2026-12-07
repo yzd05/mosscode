@@ -173,18 +173,25 @@ class WebFetch(Tool):
     )
     prompt_summary = "读取网页正文"
     prompt_guidelines = (
-        "需要文档、发布说明或报错资料的原文时使用；不要猜测 URL，不确定时先用 web_search 找到地址。",
+        "需要文档、发布说明或报错资料的原文时使用；不要猜测 URL。",
         UNTRUSTED,
     )
     params_model = FetchParams
     timeout = FETCH_SECONDS + 15
     plan_allowed = True
 
-    def __init__(self, root, *, transport: httpx.AsyncBaseTransport | None = None, resolver=None):
+    def __init__(
+        self, root, *, transport: httpx.AsyncBaseTransport | None = None, resolver=None, has_search: bool = False
+    ):
         super().__init__(root)
         self.transport = transport
         self.resolver = resolver or system_resolver
         self.cache: dict[str, tuple[float, Page]] = {}
+        if has_search:
+            self.prompt_guidelines = (
+                "需要文档、发布说明或报错资料的原文时使用；不要猜测 URL，不确定时先用 web_search 找到地址。",
+                UNTRUSTED,
+            )
 
     async def execute(self, params: FetchParams):
         try:

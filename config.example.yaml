@@ -33,8 +33,8 @@
 # memory_provider: deepseek
 # 同时运行的后台命令上限（execute_command 的 run_in_background，默认 8，最多 64）；0 关闭后台命令。
 # command_max_background: 8
-# 前台命令运行超过这么多秒就自动转入后台，模型不必干等（默认 30，最多 600）；0 表示一直在前台等它结束。
-# command_auto_background: 30
+# 省略 timeout 的前台命令运行超过这么多秒就自动转入后台，模型不必干等（默认 60，最多 600）；显式指定 timeout 时留在前台，0 表示不自动转。
+# command_auto_background: 60
 # 网络搜索（web_search 工具）。未配置或环境变量为空时不提供搜索；读取网页（web_fetch）不需要配置。
 # 目前支持 tavily；api_key_env 填环境变量名称，api_key_keyring 填 moss key set 保存的名称，直接填密钥请改用 api_key。
 # web_search:

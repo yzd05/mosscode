@@ -34,6 +34,13 @@ def create_default_registry(
     root = Path.cwd() if root is None else root
     policy = permissions or PermissionPolicy(root, mode=permission_mode, load=load_permissions)
     state = FileState()
+    search_tool = None
+    if web_search is not None:
+        from ..web_search import create_backend
+
+        backend = create_backend(web_search)
+        if backend is not None:
+            search_tool = WebSearch(root, backend)
     tools = (
         ReadFile(root, state),
         WriteFile(root, state),
@@ -43,18 +50,14 @@ def create_default_registry(
         Grep(root),
         RepoMap(root, permissions=policy),
         ExitPlanMode(root),
-        WebFetch(root),
+        WebFetch(root, has_search=search_tool is not None),
     )
     if todo:
         tools += (TodoWrite(root),)
     if ask:
         tools += (AskUser(root),)
-    if web_search is not None:
-        from ..web_search import create_backend
-
-        backend = create_backend(web_search)
-        if backend is not None:
-            tools += (WebSearch(root, backend),)
+    if search_tool is not None:
+        tools += (search_tool,)
     return ToolRegistry(tools, permissions=policy, todos_factory=TodoList)
 
 

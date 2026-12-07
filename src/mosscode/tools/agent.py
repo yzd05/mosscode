@@ -74,7 +74,8 @@ class TaskOutput(Tool):
     timeout = WAIT_LIMIT + 10
     description = (
         "查看后台任务（子 Agent 或命令）的状态与结果；命令任务给出退出码、输出文件路径和最后 50 行输出。"
-        "wait 为等待完成的秒数（最多 300），0 表示立即返回；任务完成时你也会自动收到 <task-notification>，一般不需要轮询。"
+        "wait 为等待完成的秒数（最多 300），0 表示立即返回；主对话中后台任务完成时会自动送达 <task-notification>，"
+        "没有其他工作时直接结束本轮即可，不要用 task_output 反复轮询。"
     )
     prompt_summary = "查看后台任务的状态与结果"
     params_model = TaskOutputParams

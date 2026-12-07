@@ -186,8 +186,9 @@ def started(task: Task, *, moved: bool = False, auto: float | None = None) -> st
     if moved and auto is not None:
         return (
             f"命令运行超过 {auto:g} 秒，已自动转入后台：任务 {task.id}，命令继续运行，输出（包括已收到的部分）写入 "
-            f"{info.log.path}（用 read_file 读取）。{limit}有不依赖它结果的工作就先做，命令结束时你会收到 "
-            "<task-notification>；需要它的结果才能继续时，用 task_output 的 wait 等它结束，不要用 sleep。"
+            f"{info.log.path}（用 read_file 读取）。{limit}有不依赖它结果的工作就先做；"
+            "若只需等它结束才能继续，直接结束本轮即可，命令结束时会自动收到 <task-notification>"
+            "（不要用 sleep 或反复调用 task_output 轮询；仅在需要中途查看进度或短暂等待时用 task_output）。"
         )
     if moved:
         return (
@@ -195,9 +196,15 @@ def started(task: Task, *, moved: bool = False, auto: float | None = None) -> st
             f"{info.log.path}（用 read_file 读取）。{limit}用户不想等它结束：先继续其他工作，没有其他工作就结束本轮，"
             "不要用 sleep 或 task_output 的 wait 等它；命令结束时你会收到 <task-notification>。"
         )
+    if info.owner:
+        return (
+            f"已在后台启动命令：任务 {task.id}，输出写入 {info.log.path}（用 read_file 读取）。{limit}"
+            "子 Agent 结束时会一并停止它启动的后台命令，需要结果时用 task_output 的 wait 等待，不要用 sleep 轮询。"
+        )
     return (
         f"已在后台启动命令：任务 {task.id}，输出写入 {info.log.path}（用 read_file 读取）。{limit}"
-        "命令结束时你会收到 <task-notification>；不要用 sleep 轮询。"
+        "有不依赖它结果的工作就先做；没有其他工作时直接结束本轮，命令结束时会自动收到 <task-notification>，"
+        "不要用 sleep 或反复调用 task_output 轮询。"
     )
 
 

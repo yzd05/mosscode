@@ -469,15 +469,44 @@ async def test_tui_ctrl_b_moves_a_foreground_command(tmp_path):
 async def test_a_long_foreground_command_moves_to_the_background_by_itself(tmp_path):
     registry, tasks, commands = setup(tmp_path)
     commands.auto_background = 0.5
-    result = await asyncio.wait_for(registry.execute(run(command=python_command(SLEEPER), timeout=60)), 20)
+    result = await asyncio.wait_for(registry.execute(run(command=python_command(SLEEPER))), 20)
     assert not result.is_error and result.details["moved"] and result.details["auto"]
     assert "命令运行超过 0.5 秒，已自动转入后台：任务 t1" in result.output
-    assert "task_output 的 wait" in result.output and "Ctrl+B" not in result.output
+    assert "直接结束本轮" in result.output and "<task-notification>" in result.output and "Ctrl+B" not in result.output
     task = tasks.get("t1")
-    assert task.status == "running" and 50 < task.command.time_limit < 60
+    assert task.status == "running" and 110 < task.command.time_limit < 120
     await until(lambda: "ready" in task.command.log.path.read_text(encoding="utf-8"))
     assert commands.foreground_count() == 0
     await tasks.stop("t1")
+
+
+async def test_explicit_foreground_timeout_stays_in_foreground_past_auto_background(tmp_path):
+    registry, tasks, commands = setup(tmp_path)
+    commands.auto_background = 0.2
+    script = "import time; time.sleep(0.6); print('sync-ok')"
+    result = await asyncio.wait_for(registry.execute(run(command=python_command(script), timeout=10)), 20)
+    assert not result.is_error and result.output.strip() == "sync-ok" and "task" not in result.details
+    assert not tasks.tasks
+
+    running = asyncio.create_task(registry.execute(run(command=python_command(SLEEPER), timeout=60)))
+    await until(lambda: commands.foreground_count() == 1)
+    assert commands.detach_foreground() == 1
+    detached = await asyncio.wait_for(running, 20)
+    assert not detached.is_error and detached.details["moved"] and not detached.details["auto"]
+    assert "用户按 Ctrl+B" in detached.output
+    await tasks.stop(detached.details["task"])
+
+
+async def test_background_started_guidance_distinguishes_main_and_subagent(tmp_path):
+    registry, tasks, commands = setup(tmp_path)
+    main_res = await registry.execute(run(command=python_command(SLEEPER), run_in_background=True))
+    assert not main_res.is_error and "直接结束本轮" in main_res.output and "<task-notification>" in main_res.output
+    await tasks.stop(main_res.details["task"])
+
+    registry.task_id = "t9"
+    sub_res = await registry.execute(run(command=python_command(SLEEPER), run_in_background=True))
+    assert not sub_res.is_error and "子 Agent 结束时会一并停止" in sub_res.output and "task_output" in sub_res.output
+    await commands.stop_owned("t9")
 
 
 async def test_a_quick_command_stays_in_the_foreground(tmp_path):
@@ -498,7 +527,7 @@ async def test_task_output_takes_the_result_and_its_notification_is_not_sent_aga
         if last.role == "user" and last.synthetic == NOTIFICATION:
             return response("重复的通知")
         if last.role == "user":
-            return response(calls=[call("execute_command", "c1", command=command, timeout=60)])
+            return response(calls=[call("execute_command", "c1", command=command)])
         result = last.tool_results[0]
         if result.name == "execute_command":
             assert result.details["auto"]
@@ -513,7 +542,7 @@ async def test_task_output_takes_the_result_and_its_notification_is_not_sent_aga
     assert len(provider.requests) == 3 and conv.history[-1].text == "测试通过"
     assert not conv.notifications and conv.tasks.get("t1").status == "completed"
     tool = conv.registry.get("execute_command")
-    assert "前台命令运行超过 0.3 秒会自动转入后台" in tool.description
+    assert "省略 timeout 的前台命令运行超过 0.3 秒会自动转入后台" in tool.description
     await conv.close()
 
 
@@ -559,7 +588,7 @@ def test_config_auto_background_default_and_zero(tmp_path):
     from test_config import write_config
 
     path = write_config(tmp_path)
-    assert load_settings(path).command_auto_background == 30
+    assert load_settings(path).command_auto_background == 60
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     path.write_text(yaml.safe_dump({**data, "command_auto_background": 0}), encoding="utf-8")
     assert load_settings(path).command_auto_background == 0
