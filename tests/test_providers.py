@@ -518,3 +518,34 @@ async def test_images_are_encoded_once_and_a_lost_file_becomes_text(tmp_path):
     turns = (await request(AnthropicProvider, "anthropic-messages", history, provider=provider))["messages"]
     content = turns[2]["content"][0]["content"]
     assert content[0]["text"] == "a.png\n[图片已丢失：b.png]" and content[1]["source"]["data"] == data_of(ref)
+
+
+async def test_images_exceeding_cumulative_byte_budget_omit_older_ones(monkeypatch):
+    import mosscode.providers as providers_mod
+
+    refs = [picture((i * 40, i * 20, i * 10), f"{i}.png") for i in range(4)]
+    single_encoded = len(data_of(refs[-1]))
+    # Allow only two images' worth of base64 bytes, plus a tiny margin.
+    monkeypatch.setattr(providers_mod, "IMAGE_BYTES_LIMIT", single_encoded * 2 + 16)
+    results = tuple(ToolResult(f"c{i}", "read_file", f"{i}.png", images=(ref,)) for i, ref in enumerate(refs))
+    turns = (await request(AnthropicProvider, "anthropic-messages", image_history(*results)))["messages"]
+    body = json.dumps(turns, ensure_ascii=False)
+    assert body.count('"type": "image"') == 2
+    assert "[图片 #1]（较早的图片已省略）" in body
+    assert "0.png\\n0.png（较早的图片已省略）" in body
+    assert "1.png\\n1.png（较早的图片已省略）" in body
+    assert "2.png（较早的图片已省略）" not in body and data_of(refs[2]) in body
+    assert "3.png（较早的图片已省略）" not in body and data_of(refs[3]) in body
+
+
+async def test_newest_image_is_kept_even_when_above_byte_budget(monkeypatch):
+    import mosscode.providers as providers_mod
+
+    refs = [picture("red", "old.png"), picture("blue", "new.png")]
+    monkeypatch.setattr(providers_mod, "IMAGE_BYTES_LIMIT", 1)
+    results = tuple(ToolResult(f"c{i}", "read_file", ref.alt, images=(ref,)) for i, ref in enumerate(refs))
+    turns = (await request(AnthropicProvider, "anthropic-messages", image_history(*results)))["messages"]
+    body = json.dumps(turns, ensure_ascii=False)
+    assert body.count('"type": "image"') == 1
+    assert "old.png\\nold.png（较早的图片已省略）" in body
+    assert "new.png（较早的图片已省略）" not in body and data_of(refs[1]) in body

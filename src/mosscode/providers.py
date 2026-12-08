@@ -14,7 +14,7 @@ from dataclasses import replace
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
-from .images import ImageRef
+from .images import ImageRef, encoded_size
 from .messages import (
     PREFIX_KINDS,
     Completed,
@@ -78,6 +78,7 @@ class ProviderSettings(ReasoningConfig, Protocol):
 
 
 IMAGE_LIMIT = 20
+IMAGE_BYTES_LIMIT = 8 * 1024 * 1024
 ENCODED_CACHE = 32
 UNSUPPORTED = "当前模型不支持图片，已省略"
 EARLIER = "较早的图片已省略"
@@ -133,39 +134,70 @@ def _parts(message: Message, protocol: str, encode: Encode) -> list[dict[str, An
 
 def _with_images(messages: Sequence[Message], accepts: bool, encode: Encode) -> list[Message]:
     """Images the request carries, already encoded; the rest become their alt text with the reason."""
-    total = sum(1 for m in messages for b in m.content if b.image is not None)
-    total += sum(len(r.images) for m in messages for r in m.tool_results)
-    dropped = max(total - IMAGE_LIMIT, 0) if accepts else total
-    seen = 0
+    refs = [
+        ref
+        for m in messages
+        for ref in (
+            *(b.image for b in m.content if b.image is not None),
+            *(img for r in m.tool_results for img in r.images),
+        )
+    ]
+    notes: list[str | None]
+    if not accepts:
+        notes = [ref.placeholder(UNSUPPORTED) for ref in refs]
+    else:
+        notes = [None] * len(refs)
+        kept_count = 0
+        used_bytes = 0
+        budget_exhausted = False
+        for idx in range(len(refs) - 1, -1, -1):
+            ref = refs[idx]
+            if budget_exhausted or kept_count >= IMAGE_LIMIT:
+                notes[idx] = ref.placeholder(EARLIER)
+                continue
+            # Keep a contiguous suffix of recent images within both count and encoded-byte caps.
+            if kept_count > 0 and ref.size > 0 and used_bytes + encoded_size(ref.size) > IMAGE_BYTES_LIMIT:
+                budget_exhausted = True
+                notes[idx] = ref.placeholder(EARLIER)
+                continue
+            try:
+                encoded = encode(ref)
+            except OSError:
+                notes[idx] = f"[图片已丢失：{ref.alt}]"
+                continue
+            size = len(encoded)
+            if kept_count > 0 and used_bytes + size > IMAGE_BYTES_LIMIT:
+                budget_exhausted = True
+                notes[idx] = ref.placeholder(EARLIER)
+                continue
+            kept_count += 1
+            used_bytes += size
 
-    def note(ref: ImageRef) -> str | None:
-        nonlocal seen
-        seen += 1
-        if seen <= dropped:
-            return ref.placeholder(EARLIER if accepts else UNSUPPORTED)
-        try:
-            encode(ref)
-        except OSError:
-            return f"[图片已丢失：{ref.alt}]"
-        return None
+    cursor = 0
+
+    def next_note() -> str | None:
+        nonlocal cursor
+        text = notes[cursor]
+        cursor += 1
+        return text
 
     prepared = []
     for message in messages:
         content = []
         for block in message.content:
-            text = None if block.image is None else note(block.image)
+            text = None if block.image is None else next_note()
             content.append(block if text is None else ContentBlock("text", text))
         results = []
         for result in message.tool_results:
-            kept, notes = [], []
+            kept, omitted = [], []
             for ref in result.images:
-                text = note(ref)
+                text = next_note()
                 if text is None:
                     kept.append(ref)
                 else:
-                    notes.append(text)
-            if notes:
-                output = "\n".join([result.output, *notes] if result.output else notes)
+                    omitted.append(text)
+            if omitted:
+                output = "\n".join([result.output, *omitted] if result.output else omitted)
                 result = replace(result, output=output, images=tuple(kept))
             results.append(result)
         prepared.append(replace(message, content=tuple(content), tool_results=tuple(results)))
