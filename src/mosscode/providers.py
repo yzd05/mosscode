@@ -999,7 +999,10 @@ class ChatCompletionsProvider(SDKProvider):
                 if getattr(choice.delta, "refusal", None):
                     text.append(choice.delta.refusal)
                     yield Delta("text", choice.delta.refusal)
+                # OpenAI-compatible gateways use either reasoning_content (DeepSeek/DashScope) or reasoning (OpenRouter/vLLM).
                 reasoning = getattr(choice.delta, "reasoning_content", None)
+                if not isinstance(reasoning, str) or not reasoning:
+                    reasoning = getattr(choice.delta, "reasoning", None)
                 if isinstance(reasoning, str) and reasoning:
                     thinking.append(reasoning)
                     yield Delta("thinking", reasoning)

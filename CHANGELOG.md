@@ -24,6 +24,7 @@
 - 修复 Linux `bubblewrap` 与 macOS `Seatbelt` 沙箱在嵌套 `deny_read` 与符号链接路径下的遮蔽顺序问题，以及凭据管理器后端运行期异常时的前置健康检测。
 - 修复 `config.yaml` 中未加引号的 `sandbox.mode: on` / `off` 被 YAML 解析为布尔值导致启动报错的问题，以及内置 `/test` 探测脚本对根目录裸 `test_*.py` / `*_test.py` 文件未识别的问题。
 - 修复长对话中连续读取多张较大图片时，单次请求图片 Base64 总大小超过上游 API 请求体限制导致连接中断的问题（增加单次请求 8 MiB 图片编码总量上限，保留最新连续图片并将更早图片转为文本占位符）。
+- 修复 OpenAI 兼容网关（如 OpenRouter、vLLM 等）通过 `delta.reasoning` 返回流式思考内容时，Chat Completions 适配器未捕获思考文本且多轮工具调用丢失推理上下文的问题。
 
 ## [0.3.2] - 2026-11-20
 

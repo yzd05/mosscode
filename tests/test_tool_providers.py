@@ -4,9 +4,10 @@ import json
 import pytest
 
 from mosscode.conversation import Conversation
-from mosscode.messages import ProviderError
+from mosscode.messages import Delta, ProviderError
+from mosscode.providers import ChatCompletionsProvider
 from mosscode.tools import create_default_registry
-from test_providers import CASES, SSEBody, adapter, frame
+from test_providers import CASES, SSEBody, adapter, chat_frames, frame
 from waiting import until
 
 
@@ -259,5 +260,52 @@ async def test_incomplete_tool_response_has_no_side_effects(tmp_path, protocol, 
         assert conv.history == ()
         assert not list(tmp_path.iterdir())
         assert bodies[0].closed
+    finally:
+        await provider.close()
+
+
+async def test_chat_completions_delta_reasoning_fallback_and_replay(tmp_path):
+    def chunk(delta, reason=None):
+        return frame(
+            None,
+            {
+                "id": "chat-reasoning",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "custom-model",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+            },
+        )
+
+    tool_call = {
+        "index": 0,
+        "id": "write-id",
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "arguments": json.dumps({"path": "note.txt", "content": "ok\n"}),
+        },
+    }
+    first_round = [
+        chunk({"reasoning": "先想一步"}),
+        chunk({"reasoning_content": "再落盘", "reasoning": "重复文本不应拼接"}),
+        chunk({"tool_calls": [tool_call]}),
+        chunk({}, "tool_calls"),
+        b"data: [DONE]\n\n",
+    ]
+    batches = iter([first_round, chat_frames()])
+    provider, requests, _ = adapter("openai-chat-completions", ChatCompletionsProvider, lambda: SSEBody(next(batches)))
+    try:
+        conv = Conversation(
+            provider,
+            registry=create_default_registry(tmp_path, permission_mode="bypassPermissions", load_permissions=False),
+        )
+        events = [event async for event in conv.reply("write note")]
+        thinking_deltas = [e.text for e in events if isinstance(e, Delta) and e.kind == "thinking"]
+        assert "".join(thinking_deltas) == "先想一步再落盘"
+        assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "ok\n"
+        assert len(requests) == 2
+        assistant = next(item for item in requests[1][1]["messages"] if item["role"] == "assistant")
+        assert assistant["reasoning_content"] == "先想一步再落盘"
     finally:
         await provider.close()
