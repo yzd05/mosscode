@@ -19,6 +19,25 @@ from .shell import Shell, resolve_shell
 
 OUTPUT_LIMIT = 32768
 COMMAND_HEAD, COMMAND_TAIL = 1024 * 1024, 1024 * 1024
+PIPE_DRAIN_GRACE = 0.5
+PIPE_DRAIN_MAX = 2.0
+
+
+def _close_pipes(process: asyncio.subprocess.Process) -> None:
+    """Close our read ends of stdout/stderr on POSIX so detached daemons cannot block exit.
+
+    Skipped on Windows: WindowsJob terminates the full process tree so pipes hit EOF naturally,
+    and forcibly closing a Proactor read pipe while overlapped ReadFile is pending logs warnings.
+    """
+    if os.name == "nt":
+        return
+    transport = getattr(process, "_transport", None)
+    if transport is None:
+        return
+    for fd in (1, 2):
+        pipe = transport.get_pipe_transport(fd)
+        if pipe is not None:
+            pipe.close()
 
 
 async def terminate_tree(process: asyncio.subprocess.Process) -> None:
@@ -240,15 +259,32 @@ async def _run(args, cwd, *, check, limit, tail, env, input, ui_limits, gate_pyt
     if piped:
         feeder = asyncio.create_task(_feed(process.stdin, (b"\n" if os.name == "nt" else b"") + (input or b"")))
 
+    last_io = monotonic()
+
     async def drain(name, stream):
+        nonlocal last_io
         while chunk := await stream.read(8192):
+            last_io = monotonic()
             output.write(name, chunk)
 
     stdout_task = asyncio.create_task(drain("stdout", process.stdout))
     stderr_task = asyncio.create_task(drain("stderr", process.stderr))
     try:
         await process.wait()
-        await asyncio.gather(stdout_task, stderr_task)
+        # Drain buffered pipe output after exit, but stop waiting if a detached daemon keeps stdout/stderr open.
+        deadline = monotonic() + PIPE_DRAIN_MAX
+        pending = {stdout_task, stderr_task}
+        while pending:
+            now = monotonic()
+            remaining = min(deadline - now, PIPE_DRAIN_GRACE - (now - last_io))
+            if remaining <= 0:
+                break
+            _, pending = await asyncio.wait(pending, timeout=remaining)
+        if pending:
+            for task in pending:
+                task.cancel()
+            _close_pipes(process)
+            await asyncio.gather(*pending, return_exceptions=True)
         stdout, stderr = output.windows["stdout"].text(), output.windows["stderr"].text()
         details = {
             "stdout": stdout[0],
@@ -261,6 +297,11 @@ async def _run(args, cwd, *, check, limit, tail, env, input, ui_limits, gate_pyt
         return details
     finally:
         await terminate_tree(process)
+        # Cancel readers and close our pipe ends first so a setsid() daemon cannot deadlock cleanup on EOF.
+        for task in (stdout_task, stderr_task, feeder):
+            if task is not None and not task.done():
+                task.cancel()
+        _close_pipes(process)
         await asyncio.gather(stdout_task, stderr_task, *(task for task in (feeder,) if task), return_exceptions=True)
         output.end("stdout")
         output.end("stderr")
@@ -313,6 +354,13 @@ BACKGROUND_GUIDELINE = (
     "开发服务器、监视进程（vite、tsc --watch 等）和预计超过几分钟的命令用 run_in_background: true 启动；"
     "不要用 &、nohup、setsid、Start-Process 把进程放到后台，命令结束时它们会被一起结束。"
     "后台命令的输出用 read_file 读取输出文件，运行中也可以读；它结束时你会收到 <task-notification>，不要用 sleep 轮询。"
+)
+HEADLESS_BACKGROUND_GUIDELINE = (
+    "预计超过几分钟且需要在本次运行内等待完成的构建、测试或训练命令用 run_in_background: true 启动；"
+    "后台命令的输出用 read_file 读取输出文件，运行中也可以读；它结束时你会收到 <task-notification>，不要用 sleep 轮询。"
+    "注意：无界面模式会等待所有 run_in_background 任务结束后才退出，并在退出时停止未结束的后台任务——"
+    "因此临时测试服务完成后请用 task_stop 停止；若任务要求部署在本次会话结束后仍保持运行的常驻服务/守护进程，"
+    "请用 setsid … </dev/null >/path/to/log 2>&1 &（或程序自带的 daemonize 选项）脱离会话启动，不要用 run_in_background: true。"
 )
 NETWORK_NAMES = {"proxy": "经代理", "none": "断开", "open": "不受限制"}
 
@@ -396,7 +444,8 @@ class ExecuteCommand(Tool):
                 f"省略 timeout 的前台命令运行超过 {auto:g} 秒会自动转入后台并返回任务 id；"
                 "显式指定 timeout 时会留在前台等待直到完成或超时。"
             )
-        self.prompt_guidelines = (*self._guidelines, BACKGROUND_GUIDELINE)
+        guideline = HEADLESS_BACKGROUND_GUIDELINE if time_limit is not None else BACKGROUND_GUIDELINE
+        self.prompt_guidelines = (*self._guidelines, guideline)
 
     async def execute(self, params: CommandParams):
         from ..sandbox import UNAVAILABLE_HINT, current

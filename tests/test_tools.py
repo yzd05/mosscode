@@ -391,6 +391,50 @@ async def test_command_cancel_or_timeout_kills_own_child(tmp_path, cancel):
                 pass
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX setsid detached daemons")
+async def test_detached_daemon_holding_stdio_does_not_hang_exit_or_timeout(tmp_path):
+    import signal
+
+    registry = create_default_registry(tmp_path, permission_mode="bypassPermissions", load_permissions=False)
+    daemon_pids = []
+    try:
+        # Case 1: parent exits cleanly while a setsid() child inherits stdout/stderr without closing them.
+        pid_file = tmp_path / "daemon_exit.pid"
+        script_exit = (
+            "import subprocess,sys; from pathlib import Path; "
+            "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'], start_new_session=True); "
+            f"Path({str(pid_file)!r}).write_text(str(p.pid)); print('daemon started', flush=True)"
+        )
+        res = await asyncio.wait_for(
+            registry.execute(call("execute_command", command=python_command(script_exit), timeout=15)),
+            timeout=6,
+        )
+        assert not res.is_error, res
+        assert "daemon started" in res.output
+        daemon_pids.append(int(pid_file.read_text()))
+
+        # Case 2: parent hangs and hits timeout while a setsid() child inherits stdout/stderr.
+        pid_file2 = tmp_path / "daemon_timeout.pid"
+        script_timeout = (
+            "import subprocess,sys,time; from pathlib import Path; "
+            "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'], start_new_session=True); "
+            f"Path({str(pid_file2)!r}).write_text(str(p.pid)); time.sleep(60)"
+        )
+        timed = await asyncio.wait_for(
+            registry.execute(call("execute_command", command=python_command(script_timeout), timeout=0.5)),
+            timeout=6,
+        )
+        assert timed.code == "timeout"
+        if pid_file2.exists():
+            daemon_pids.append(int(pid_file2.read_text()))
+    finally:
+        for pid in daemon_pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 async def test_edit_file_mixed_line_endings_preserve_untouched_lines_and_dominant_newline(tmp_path):
     registry = create_default_registry(tmp_path, permission_mode="bypassPermissions", load_permissions=False)
     mostly_crlf = tmp_path / "mixed_crlf.txt"

@@ -621,3 +621,13 @@ async def test_failed_long_background_command_includes_non_overlapping_head_and_
     ok = await finished(tasks, "t3")
     assert ok.status == "completed"
     assert "开头" not in notification(ok) and "开头" not in report(ok)
+
+
+def test_headless_background_guideline_distinguishes_persistent_daemons(tmp_path):
+    interactive = conversation(tmp_path, background_script("x"), command_time_limit=None)
+    headless = conversation(tmp_path, background_script("x"), command_time_limit=600.0)
+    interactive_text = "\n".join(interactive.registry.get("execute_command").prompt_guidelines)
+    headless_text = "\n".join(headless.registry.get("execute_command").prompt_guidelines)
+    assert "不要用 &、nohup、setsid" in interactive_text
+    assert "无界面模式会等待所有 run_in_background 任务结束后才退出" in headless_text
+    assert "setsid" in headless_text and "task_stop" in headless_text

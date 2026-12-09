@@ -25,6 +25,7 @@
 - 修复 `config.yaml` 中未加引号的 `sandbox.mode: on` / `off` 被 YAML 解析为布尔值导致启动报错的问题，以及内置 `/test` 探测脚本对根目录裸 `test_*.py` / `*_test.py` 文件未识别的问题。
 - 修复长对话中连续读取多张较大图片时，单次请求图片 Base64 总大小超过上游 API 请求体限制导致连接中断的问题（增加单次请求 8 MiB 图片编码总量上限，保留最新连续图片并将更早图片转为文本占位符）。
 - 修复 OpenAI 兼容网关（如 OpenRouter、vLLM 等）通过 `delta.reasoning` 返回流式思考内容时，Chat Completions 适配器未捕获思考文本且多轮工具调用丢失推理上下文的问题。
+- 修复 `execute_command` 在 Linux/macOS 下启动脱离进程组的守护进程（如 `nginx`、`setsid`、`-daemonize`）且子进程仍持有 stdout/stderr 管道时，主进程退出后无限等待 EOF 以及超时/取消清理死锁的问题；同步区分无界面 `-p` 模式下的后台命令与常驻守护进程使用指引。
 
 ## [0.3.2] - 2026-11-20
 
