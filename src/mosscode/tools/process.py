@@ -23,8 +23,8 @@ PIPE_DRAIN_GRACE = 0.5
 PIPE_DRAIN_MAX = 2.0
 
 
-def _close_pipes(process: asyncio.subprocess.Process) -> None:
-    """Close our read ends of stdout/stderr on POSIX so detached daemons cannot block exit.
+def _close_pipes(process: asyncio.subprocess.Process, fds: tuple[int, ...] = (1, 2)) -> None:
+    """Close our stdio pipe transports on POSIX so detached daemons cannot block exit or wait().
 
     Skipped on Windows: WindowsJob terminates the full process tree so pipes hit EOF naturally,
     and forcibly closing a Proactor read pipe while overlapped ReadFile is pending logs warnings.
@@ -34,10 +34,41 @@ def _close_pipes(process: asyncio.subprocess.Process) -> None:
     transport = getattr(process, "_transport", None)
     if transport is None:
         return
-    for fd in (1, 2):
+    for fd in fds:
         pipe = transport.get_pipe_transport(fd)
         if pipe is not None:
             pipe.close()
+
+
+async def _wait_for_exit(process: asyncio.subprocess.Process) -> int | None:
+    """Wait for the child process itself to exit without blocking on stdio pipes held by detached daemons."""
+    if process.returncode is not None:
+        return process.returncode
+    if os.name == "nt":
+        return await process.wait()
+    # CPython's Process.wait() waits for all stdio pipes to disconnect (BaseSubprocessTransport._try_finish),
+    # which hangs if a setsid() child inherited stdout/stderr. Hook protocol.process_exited to wake on exit.
+    protocol = getattr(process, "_protocol", None)
+    original = getattr(protocol, "process_exited", None) if protocol is not None else None
+    if original is None:
+        while process.returncode is None:
+            await asyncio.sleep(0.05)
+        return process.returncode
+    exited = asyncio.Event()
+
+    def _on_exit():
+        try:
+            original()
+        finally:
+            exited.set()
+
+    protocol.process_exited = _on_exit
+    try:
+        if process.returncode is None:
+            await exited.wait()
+    finally:
+        protocol.process_exited = original
+    return process.returncode
 
 
 async def terminate_tree(process: asyncio.subprocess.Process) -> None:
@@ -67,7 +98,15 @@ async def terminate_tree(process: asyncio.subprocess.Process) -> None:
             process.kill()
         except ProcessLookupError:
             pass
-    await process.wait()
+    if os.name == "nt":
+        await process.wait()
+        return
+    await _wait_for_exit(process)
+    _close_pipes(process, (0, 1, 2))
+    try:
+        await asyncio.wait_for(process.wait(), timeout=2.0)
+    except TimeoutError:
+        pass
 
 
 class Window:
@@ -270,7 +309,7 @@ async def _run(args, cwd, *, check, limit, tail, env, input, ui_limits, gate_pyt
     stdout_task = asyncio.create_task(drain("stdout", process.stdout))
     stderr_task = asyncio.create_task(drain("stderr", process.stderr))
     try:
-        await process.wait()
+        await _wait_for_exit(process)
         # Drain buffered pipe output after exit, but stop waiting if a detached daemon keeps stdout/stderr open.
         deadline = monotonic() + PIPE_DRAIN_MAX
         pending = {stdout_task, stderr_task}
@@ -301,7 +340,7 @@ async def _run(args, cwd, *, check, limit, tail, env, input, ui_limits, gate_pyt
         for task in (stdout_task, stderr_task, feeder):
             if task is not None and not task.done():
                 task.cancel()
-        _close_pipes(process)
+        _close_pipes(process, (0, 1, 2))
         await asyncio.gather(stdout_task, stderr_task, *(task for task in (feeder,) if task), return_exceptions=True)
         output.end("stdout")
         output.end("stderr")
