@@ -10,6 +10,7 @@
 - **双层柔底词级 Diff、计划导轨与数字键快捷审批**：改前审批预览与改后行内 Diff 均升级为深浅主题自适应柔和行底 + 词级变更高亮；`PlanEntry` 采用连续左侧导轨排版；审批卡片为各选项增加 `1`–`5` 编号并支持直接按数字键一键确认。
 - **状态栏思考强度自动展示与缓存命中分级着色**：当所选模型支持思考强度调节（`/thinking`）时，状态栏自动显示当前生效的思考强度（如 `思考 high` 或 `思考 默认`），不支持思考强度的模型保持隐藏；主对话实时缓存命中率按健康度着色（`≥ 80%` 绿色、首轮 0% 提示 `缓存预热`、次轮后 `< 50%` 琥珀色提醒）。见 [终端界面](docs/reference/interface.md#运行状态行与状态栏)。
 - **标准环境变量零配置启动与提示缓存优化**：无 `config.yaml` 时自动按优先级识别 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`GEMINI_API_KEY`、`OPENROUTER_API_KEY` 等标准环境变量直接启动（支持 `MOSSCODE_MODEL` 指定默认模型，`moss config`、`moss doctor`、`moss acp` 同步生效）；OpenAI Responses 与 OpenRouter / OpenAI Chat Completions 自动传递稳定的会话级 `prompt_cache_key` 以提升多轮缓存命中率。见 [模型提供商](docs/reference/providers.md#协议与兼容服务)、[命令行](docs/reference/cli.md#配置查找)。
+- **Terminal-Bench 2.1 全量 89 题评测与闭环归因文档**：在 [评估与版本对照](docs/reference/evaluations.md#全量-89-题评测与闭环归因) 中补充两轮全量 89 题（v1 / v2）端到端数据、8 题定向根因闭环验收、16 类任务分布与透明边界披露。
 
 ### 变更
 

@@ -163,7 +163,14 @@ See [keys and commands](docs/usage.en.md#keys-and-commands) for the full list.
 
 ## Architecture
 
-On the frozen 12-task Terminal-Bench 2.1 development baseline (single run, shared `deepseek-flash` configuration), MossCode scored **9/12 (75.0%)** compared to **7/12 (58.3%)** for Harbor's built-in Terminus 2 (including 3 pre-model environment failures; single-run dev sample, not an official full leaderboard score — see [evaluations](docs/reference/evaluations.md) for full details, in Chinese).
+On the frozen **Terminal-Bench 2.1** benchmark (Harbor 0.26.0, official `deepseek-flash` / `DeepSeek-V4.1-Flash-1017`, standard 1× timeouts, `repeat=1`, `max_retries=0`, full 89-task denominator), MossCode completed two end-to-end full-suite runs with closed-loop root-cause fixes:
+
+| Run | Full-89 Pass Rate | Unseen Holdout-77 | MossCode Harness/Runtime Failures | Mean Setup Time | KV Cache Hit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Full v1** (`1b3e4c0` · 16K) | **66 / 89 (74.2%)** | 57 / 77 (74.0%) | 8 / 89 (6 errors + 2 daemon hangs) | 29.4s | 97.3% |
+| **Full v2** (`a2c29fa` · 64K + POSIX fix) | **65 / 89 (73.0%)** | **58 / 77 (75.3%)** (strict +2.6pp) | **0 / 89 (0.0%)** | **9.9s (-66.3%)** | **97.5%** |
+
+- Union coverage across both single-trial runs is **76 / 89 (85.4%)** at ~`$0.03`/task estimated off-peak cost; v2 resolved all 4 `16K` thinking-truncation failures (`4/4` pass) and eliminated POSIX detached-daemon stdio pipe deadlocks (**5.8×–7.8×** faster, zero-exception pass on the 2 affected tasks). On the earlier frozen 12-task dev baseline under shared configuration, MossCode scored **9/12 (75.0%)** vs **7/12 (58.3%)** for Terminus 2. See [evaluations](docs/reference/evaluations.md#全量-89-题评测与闭环归因) (in Chinese) for full methodology, 16-category breakdown, and transparent notes on upstream Debian 11 verifier 404s and single-trial variance.
 
 <details>
 <summary><strong>Layered architecture & running from source (click to expand)</strong></summary>
