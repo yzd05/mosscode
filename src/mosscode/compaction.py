@@ -364,6 +364,12 @@ async def _summarize(
     return parse_summary(response)
 
 
+def quote_budget(budget: ContextBudget) -> int:
+    if budget.compact_mode:
+        return min(QUOTE_TOKENS, max(1_000, budget.auto_threshold // 6))
+    return QUOTE_TOKENS
+
+
 async def compact_history(
     provider,
     history: Sequence[Message],
@@ -380,7 +386,7 @@ async def compact_history(
         raise CompactionError(NOTHING, "nothing")
     removed, tail = list(history[:cut]), list(history[cut:])
     summary = await _summarize(provider, removed, budget.manual_limit, instructions, on_usage, limits)
-    quotes, omitted = fit_quotes(collect_quotes(removed))
+    quotes, omitted = fit_quotes(collect_quotes(removed), budget=quote_budget(budget))
     record = _keep_record(session, record_text(removed), "compact")
     return Compacted([boundary(summary, quotes, omitted, record)] + tail, cut, estimate_text(summary), record)
 
@@ -396,7 +402,13 @@ TURN_STARTS = (None, "goal", "loop", NOTIFICATION)
 
 
 def collapse_end(
-    history: Sequence[Message], collapses: Sequence[Collapse], cut: int, estimate: int, target: int
+    history: Sequence[Message],
+    collapses: Sequence[Collapse],
+    cut: int,
+    estimate: int,
+    target: int,
+    *,
+    quote_limit: int = QUOTE_TOKENS,
 ) -> int | None:
     """Where a new collapse would end: the fewest whole turns after the last collapse that bring the estimate to
     target. None when that reaches into the kept tail (cut, an index into the projection) or the limit is reached.
@@ -413,7 +425,7 @@ def collapse_end(
         turn_start = history[end].role == "user" and history[end].synthetic in TURN_STARTS
         if not turn_start or _only_boundary(history[start:end]) or estimate - freed + COLLAPSE_SUMMARY > target:
             continue
-        quotes, _ = fit_quotes(collect_quotes(history[start:end]))
+        quotes, _ = fit_quotes(collect_quotes(history[start:end]), budget=quote_limit)
         if estimate - freed + COLLAPSE_SUMMARY + sum(map(estimate_text, quotes)) <= target:
             return end
     return None
@@ -443,7 +455,7 @@ async def collapse_segment(
     start = collapses[-1].end if collapses else 0
     removed = list(history[start:end])
     summary = await _summarize(provider, removed, budget.manual_limit, on_usage=on_usage, limits=limits)
-    quotes, omitted = fit_quotes(collect_quotes(removed))
+    quotes, omitted = fit_quotes(collect_quotes(removed), budget=quote_budget(budget))
     record = _keep_record(session, record_text(removed, "折叠"), "collapse")
     message = boundary(summary, quotes, omitted, record, COLLAPSE)
     return Collapse(end, message, str(record) if record else None)

@@ -24,6 +24,7 @@ from .compaction import (
     compact_history,
     cut_point,
     project,
+    quote_budget,
     released_reads,
 )
 from .context import ContextBudget, ContextMeter, ContextSnapshot, estimate_message, estimate_messages, estimate_text
@@ -388,7 +389,8 @@ class AgentLoop:
         self.pending_images: dict[str, ImageRef] = {}
         self.notifications: list[str] = []
         self.on_usage = None
-        self.budget = ContextBudget.for_provider(None, 0)
+        self._budget = ContextBudget.for_provider(None, 0)
+        self.budget = self._budget
         self.session = None
         self.auto_compact = True
         self.meter = ContextMeter()
@@ -418,6 +420,22 @@ class AgentLoop:
         self.goal_note: Supplement | None = None
         if registry is not None:
             registry.todos.on_change = lambda items, mark: self._emit(self.policies.records.todo, items, mark)
+
+    @property
+    def budget(self) -> ContextBudget:
+        return self._budget
+
+    @budget.setter
+    def budget(self, value: ContextBudget) -> None:
+        self._budget = value
+        if self.registry is None:
+            return
+        if value.compact_mode:
+            self.registry.result_tokens = max(2_500, int(value.auto_threshold * 0.25))
+            self.registry.message_tokens = max(4_000, int(value.auto_threshold * 0.45))
+        else:
+            self.registry.result_tokens = None
+            self.registry.message_tokens = None
 
     def _today(self) -> str:
         return date.today().isoformat() if date is not _REAL_DATE else self.policies.today()
@@ -746,7 +764,12 @@ class AgentLoop:
         in the same attempt has its own breaker.
         """
         end = collapse_end(
-            self.history, self.collapses, cut, estimate, int(self.budget.auto_threshold * COLLAPSE_TARGET)
+            self.history,
+            self.collapses,
+            cut,
+            estimate,
+            int(self.budget.auto_threshold * COLLAPSE_TARGET),
+            quote_limit=quote_budget(self.budget),
         )
         if end is None:
             return None

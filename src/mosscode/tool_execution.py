@@ -120,4 +120,7 @@ async def execute_batch(
                     calls[index].id, calls[index].name, "本轮已停止；此调用未执行。", True, "not_executed"
                 )
         save()
-        history[position] = bound_message(history[position], registry.session)
+        if registry.message_tokens is not None:
+            history[position] = bound_message(history[position], registry.session, limit=registry.message_tokens)
+        else:
+            history[position] = bound_message(history[position], registry.session)

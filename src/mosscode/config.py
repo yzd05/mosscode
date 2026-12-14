@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .catalog import Catalog, ModelInfo, load_catalog, lookup, tokens_label
-from .context import ContextBudget
+from .context import STANDARD_MIN_WINDOW, ContextBudget
 from .prompts import DEFAULT_SYSTEM_PROMPT, stable_prompt
 from .redaction import (
     CLEARTEXT_CREDENTIAL_URL_ERROR,
@@ -166,7 +166,12 @@ class ProviderConfig:
         )
 
     def budget(self) -> ContextBudget:
-        return ContextBudget.for_provider(self.context_window, self.max_output_tokens, self.compact_threshold)
+        return ContextBudget.for_provider(
+            self.context_window,
+            self.max_output_tokens,
+            self.compact_threshold,
+            local=is_loopback_url(self.base_url),
+        )
 
     def credential(self) -> str:
         if self.auth_type == "none":
@@ -611,11 +616,11 @@ def refreshed(config: ProviderConfig, home: Path | None = None) -> ProviderConfi
     return _provider(dict(config.entry), home) if config.follow else config
 
 
-def catalog_window(info: ModelInfo, output: int | None = None) -> int | None:
+def catalog_window(info: ModelInfo, output: int | None = None, *, local: bool = False) -> int | None:
     """The catalog's window, when the agent fits in it with this output limit (default: the catalog's)."""
     if output is None:
         output = min(info.max_output_tokens, OUTPUT_CAP) if info.max_output_tokens else ProviderConfig.max_output_tokens
-    if info.context_window and ContextBudget.for_provider(info.context_window, output).problem() is None:
+    if info.context_window and ContextBudget.for_provider(info.context_window, output, local=local).problem() is None:
         return info.context_window
     return None
 
@@ -631,18 +636,27 @@ def _catalog_defaults(data: dict, *, catalog: Catalog | None = None) -> None:
         raise ConfigError(
             f"Provider {data['name']}：模型目录中没有 catalog_model {alias}（moss models <关键词> 查找）。"
         )
+    explicit_output = "max_output_tokens" in data
+    local = is_loopback_url(data.get("base_url"))
     filled = []
     if info is not None:
-        if "max_output_tokens" not in data and info.max_output_tokens:
+        if not explicit_output and info.max_output_tokens:
             data["max_output_tokens"] = min(info.max_output_tokens, OUTPUT_CAP)
             filled.append("max_output_tokens")
         output = data.get("max_output_tokens", ProviderConfig.max_output_tokens)
-        if data.get("context_window") is None and (window := catalog_window(info, output)):
+        if local and not explicit_output and info.context_window and info.context_window < STANDARD_MIN_WINDOW:
+            output = min(output, max(1_024, info.context_window // 8))
+        if data.get("context_window") is None and (window := catalog_window(info, output, local=local)):
             data["context_window"] = window
             filled.append("context_window")
         if data.get("images") is None and info.vision is not None:
             data["images"] = info.vision
             filled.append("images")
+    if local and not explicit_output and data.get("context_window") and data["context_window"] < STANDARD_MIN_WINDOW:
+        data["max_output_tokens"] = min(
+            data.get("max_output_tokens", ProviderConfig.max_output_tokens),
+            max(1_024, data["context_window"] // 8),
+        )
     data.setdefault("max_output_tokens", ProviderConfig.max_output_tokens)
     data["catalog"], data["from_catalog"] = info, tuple(filled)
 

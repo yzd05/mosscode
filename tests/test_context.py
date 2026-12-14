@@ -1111,3 +1111,66 @@ def test_estimate_text_parity_and_message_token_cache_invalidation():
     assert estimate_message(updated) == 54
     assert "_cached_tokens" not in asdict(msg)
     assert msg == Message("user", (ContentBlock("text", "abcd" * 10),))
+
+
+async def test_local_small_window_16k_and_32k_budgets_tool_caps_and_compaction(tmp_path):
+    def write_local_config(url: str, window: int):
+        cfg_path = tmp_path / f"local_{window}.yaml"
+        cfg_path.write_text(
+            yaml.safe_dump(
+                {
+                    "providers": [
+                        {
+                            "name": "local",
+                            "protocol": "openai-chat-completions",
+                            "model": "qwen3-4b",
+                            "base_url": url,
+                            "auth_type": "none",
+                            "context_window": window,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        return cfg_path
+
+    cfg_16k = load_settings(write_local_config("http://127.0.0.1:8080/v1", 16_384)).select()
+    assert cfg_16k.max_output_tokens == 2_048
+    budget_16k = cfg_16k.budget()
+    assert budget_16k.compact_mode and budget_16k.problem() is None
+    assert budget_16k.effective == 14_336 and budget_16k.auto_threshold == 12_698
+
+    cfg_32k = load_settings(write_local_config("http://localhost:11434/v1", 32_768)).select()
+    assert cfg_32k.max_output_tokens == 4_096 and cfg_32k.budget().compact_mode
+
+    with pytest.raises(ConfigError, match="不足"):
+        load_settings(write_local_config("http://127.0.0.1:8080/v1", 8_192))
+
+    # Single huge read_file and oversized tool output are automatically bounded for 16K local models,
+    # and switching mid-session to a standard 200K model restores standard tool limits.
+    project = tmp_path / "project"
+    project.mkdir()
+    reg = dump_registry(tmp_path)
+    read_call = long_file(project, "big.py", lines=3000)
+    conv = Conversation(SequenceProvider(), registry=reg, budget=budget_16k)
+    assert reg.result_tokens == int(12_698 * 0.25) and reg.message_tokens == int(12_698 * 0.45)
+
+    read_msg = await batch(reg, [read_call])
+    assert tokens(read_msg.tool_results) <= reg.message_tokens + 100
+    assert read_msg.tool_results[0].details["truncated"] and read_msg.tool_results[0].details["next_offset"] > 1
+
+    dump_msg = await batch(reg, [dump("verbose-pytest", 20_000)])
+    assert dump_msg.tool_results[0].details.get("persisted")
+
+    conv._agent.set_provider(SequenceProvider(), ContextBudget.for_provider(200_000, 8_000))
+    assert reg.result_tokens is None and reg.message_tokens is None
+
+    # Compaction on a 16K local budget bounds carried user quotes so post-compact history fits in window.
+    noisy_history = []
+    for idx in range(10):
+        noisy_history.append(text("user", f"第 {idx} 轮排查说明：" + ("测试报错上下文" * 180)))
+        noisy_history.append(text("assistant", f"第 {idx} 轮处理回复"))
+    compacted = await compact_history(SequenceProvider(summary_reply()), noisy_history, budget_16k)
+    assert sum(estimate_message(m) for m in compacted.history) < budget_16k.auto_threshold
+    await conv.close()

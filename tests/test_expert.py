@@ -446,3 +446,61 @@ async def test_multi_file_atomic_apply_and_toctou_guards(tmp_path):
     await rollback_patch(registry, applied)
     assert file_a.read_text(encoding="utf-8") == "def a():\n    return 1\n"
     assert file_b.read_text(encoding="utf-8") == "def b():\n    return 2\n"
+
+
+async def test_ctrl_g_failure_draft_and_mention_argument_stay_explicit_and_redacted(wire, tmp_path):
+    from mosscode.messages import ToolResult
+
+    calc = tmp_path / "calc.py"
+    calc.write_text("def add(a, b):\n    return a - b\n\ndef mul(a, b):\n    return a * b\n", encoding="utf-8")
+    blocked = tmp_path / "blocked.py"
+    blocked.write_text("TOP_SECRET_MARKER = 42\n", encoding="utf-8")
+
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    registry.permissions.session.append(parse_rule("Read(blocked.py)", "deny"))
+    app = app_for(registry=registry)
+
+    # Seed a realistic failed local turn in conversation history.
+    call = ToolCall("c1", "execute_command", json.dumps({"command": "pytest -q tests/test_calc.py"}))
+    err_out = "AssertionError: assert -1 == 5\nAuthorization: Bearer dummy_should_be_stripped\n1 failed"
+    app.conversation._agent.history.extend(
+        [
+            Message("user", (ContentBlock("text", "修复 calc.add 减法错误"),)),
+            Message("assistant", (), tool_calls=(call,)),
+            Message(
+                "tool",
+                (),
+                tool_results=(ToolResult("c1", "execute_command", err_out, details={"exit_code": 1}),),
+            ),
+        ]
+    )
+
+    async with app.run_test(size=(105, 34)) as pilot:
+        # 1. Plain /expert opens empty (never silently attaches session history), Ctrl+G fills sanitized draft.
+        screen = await enter_expert(app, pilot)
+        assert screen.query_one(TextArea).text == ""
+        await pilot.press("ctrl+g")
+        await pilot.pause()
+        draft_text = screen.query_one(TextArea).text
+        assert "修复 calc.add 减法错误" in draft_text
+        assert "pytest -q tests/test_calc.py" in draft_text
+        assert "AssertionError: assert -1 == 5" in draft_text
+        assert "dummy_should_be_stripped" not in draft_text
+        assert screen.query_one("#expert-verify", Input).value == "pytest -q tests/test_calc.py"
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # 2. /expert with @file:start-end expands clean raw lines without line-number prefixes, while obeying deny rules.
+        await send(app, pilot, "/expert 检查加法 @calc.py:1-2 @blocked.py")
+        await pilot.press("enter")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, ExpertScreen)
+        screen2 = app.screen
+        expanded = screen2.query_one(TextArea).text
+        assert "def add(a, b):\n    return a - b" in expanded
+        assert "\tdef add" not in expanded
+        assert "TOP_SECRET_MARKER" not in expanded
+        await pilot.press("escape")
+        await pilot.pause()
+
+    assert not wire[0]

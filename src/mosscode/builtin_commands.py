@@ -328,8 +328,10 @@ BUILTIN = CommandRegistry(
         Command(
             "expert",
             "单次咨询另一模型，预览并确认后发送，本机继续执行",
-            "/expert",
+            "/expert [问题或 @路径]",
             "local",
+            argument="optional",
+            argument_hint="[问题或 @路径]",
             handler=_expert,
         ),
     )

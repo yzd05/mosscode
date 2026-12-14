@@ -338,7 +338,7 @@ async def _expert(ctx: CommandContext, argument: str) -> None:
     if opener is None:
         await ctx.ui.note("专家咨询需要在交互终端中逐次确认，未发送。")
         return
-    await opener()
+    await opener(argument)
 
 
 async def _connect(ctx: CommandContext, argument: str) -> None:

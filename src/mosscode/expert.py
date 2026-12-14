@@ -19,7 +19,8 @@ from .context import estimate_text
 from .credentials import placeholder_problem
 from .limits import stream
 from .memory import find_secret
-from .messages import Completed, ContentBlock, Message, ProviderError, ToolResult, Usage
+from .mentions import find_mentions
+from .messages import SHELL, Completed, ContentBlock, Message, ProviderError, ToolResult, Usage
 from .paths import SecurityError
 from .providers import create_provider
 from .redaction import is_loopback_url, redact
@@ -36,7 +37,12 @@ INSTRUCTIONS = (
 )
 MAX_OUTPUT = 4096
 MAX_QUESTION_BYTES = 8192
+DRAFT_BUDGET_BYTES = 6000
 TYPICAL_OUTPUT_TOKENS = 512
+_COLON_RANGE_RE = re.compile(r"(?<!\S)(@[^\s#\"']+):(\d+)(?:-(\d+))?")
+_SHELL_EXIT_RE = re.compile(r"退出码\s+(-?\d+)")
+_SHELL_CMD_RE = re.compile(r"<command>\n(.*?)\n</command>", re.DOTALL)
+_SHELL_OUT_RE = re.compile(r"<output>\n(.*?)\n</output>", re.DOTALL)
 
 _FENCE_RE = re.compile(r"^[ \t]*`{3,}")
 _SEARCH_RE = re.compile(r"^<{7}[ \t]+SEARCH[ \t]*$")
@@ -104,12 +110,200 @@ class Advice:
     patch: PatchPlan = PatchPlan(False, False)
 
 
+@dataclass(frozen=True)
+class ExpertDraft:
+    text: str
+    verify_command: str = ""
+    notice: str = ""
+
+
 def _sensitive(text: str) -> bool:
     return bool(
         redact(text) != text
         or find_secret(text)
         or re.search(r"(?i)\b(?:bearer\s+\S+|(?:authorization|cookie|x-api-key)\s*:)", text)
     )
+
+
+def _sanitize_draft_block(text: str) -> str:
+    """Redact credentials and drop individual lines that still trip secret heuristics."""
+    safe_lines = [line for line in redact(text).splitlines() if not _sensitive(line)]
+    return "\n".join(safe_lines).strip()
+
+
+def _clip_utf8(text: str, max_bytes: int, *, from_tail: bool = False) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    if max_bytes <= 40:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    if from_tail:
+        tail = encoded[-(max_bytes - 24) :].decode("utf-8", errors="ignore")
+        nl = tail.find("\n")
+        return "…（前文已省略）\n" + (tail[nl + 1 :] if nl >= 0 else tail)
+    head = encoded[: max_bytes - 24].decode("utf-8", errors="ignore")
+    nl = head.rfind("\n")
+    return (head[:nl] if nl > 0 else head) + "\n…（后文已省略）"
+
+
+def _strip_read_line_numbers(output: str) -> str:
+    raw_lines: list[str] = []
+    for line in output.splitlines():
+        if line.startswith("（共 ") and "继续读取）" in line:
+            continue
+        prefix, sep, rest = line.partition("\t")
+        if sep and prefix.strip().isdigit():
+            raw_lines.append(rest)
+        else:
+            raw_lines.append(line)
+    return "\n".join(raw_lines)
+
+
+def _normalize_colon_mentions(text: str) -> str:
+    def repl(match: re.Match[str]) -> str:
+        base, start, end = match.group(1), match.group(2), match.group(3)
+        return f"{base}#L{start}-L{end}" if end else f"{base}#L{start}"
+
+    return _COLON_RANGE_RE.sub(repl, text)
+
+
+async def expand_draft_mentions(
+    text: str,
+    registry: ToolRegistry | None,
+    *,
+    budget_bytes: int = DRAFT_BUDGET_BYTES,
+) -> ExpertDraft:
+    """Explicitly expand @file[#Lstart-Lend] or @file:start-end into editable raw code blocks during draft editing."""
+    if not text.strip() or registry is None:
+        return ExpertDraft(text)
+    normalized = _normalize_colon_mentions(text)
+    mentions = await asyncio.to_thread(find_mentions, normalized, registry.permissions.root)
+    files = [m for m in mentions if not m.directory]
+    if not files:
+        return ExpertDraft(text)
+
+    blocks: list[str] = [text.strip()]
+    used = len(blocks[0].encode("utf-8"))
+    notes: list[str] = []
+    for mention in files[:3]:
+        remaining = budget_bytes - used - 64
+        if remaining < 120:
+            notes.append("片段已达草稿预算上限，其余引用未展开。")
+            break
+        result = await registry.read_for_user(str(mention.path), mention.offset, mention.limit)
+        if result.is_error or result.images:
+            notes.append(f"{mention.name} 未展开：{result.output}")
+            continue
+        raw_code = _strip_read_line_numbers(result.output)
+        if _sensitive(raw_code):
+            notes.append(f"{mention.name} 疑似含敏感凭据，未自动插入。")
+            continue
+        clipped = _clip_utf8(raw_code, remaining)
+        header = mention.name
+        if mention.limit is not None:
+            header += f" (L{mention.offset}-L{mention.offset + mention.limit - 1})"
+        elif mention.offset > 1:
+            header += f" (L{mention.offset}+)"
+        snippet_block = f"{header}\n```\n{clipped}\n```"
+        blocks.append(snippet_block)
+        used += len(snippet_block.encode("utf-8")) + 2
+
+    notice = "；".join(notes) if notes else "已展开引用片段（尚未外发），请核对后再按 Ctrl+P 预览。"
+    return ExpertDraft("\n\n".join(blocks), notice=notice)
+
+
+def build_failure_draft(conversation, *, budget_bytes: int = DRAFT_BUDGET_BYTES) -> ExpertDraft:
+    """Extract a sanitized, bounded draft from recent local errors/diffs only when explicitly requested by the user."""
+    history: tuple[Message, ...] | list[Message] = getattr(conversation, "history", ())
+    if not history:
+        return ExpertDraft("", "", "当前会话暂无可提取的任务或报错记录。")
+
+    call_args: dict[str, str] = {}
+    for msg in history:
+        if msg.role == "assistant":
+            for call in msg.tool_calls:
+                call_args[call.id] = call.arguments
+
+    user_goal = ""
+    for msg in reversed(history):
+        if msg.role == "user" and msg.synthetic is None and msg.text.strip():
+            user_goal = _sanitize_draft_block(msg.text)
+            if user_goal:
+                break
+
+    failure_text = ""
+    verify_cmd = ""
+    for msg in reversed(history):
+        if msg.synthetic == SHELL:
+            exit_match = _SHELL_EXIT_RE.search(msg.text)
+            code = int(exit_match.group(1)) if exit_match else 0
+            if code != 0:
+                cmd_m = _SHELL_CMD_RE.search(msg.text)
+                out_m = _SHELL_OUT_RE.search(msg.text)
+                cmd = _sanitize_draft_block(cmd_m.group(1)) if cmd_m else ""
+                out = _sanitize_draft_block(out_m.group(1)) if out_m else ""
+                if cmd and not verify_cmd:
+                    verify_cmd = cmd
+                failure_text = f"命令：{cmd}（退出码 {code}）\n{_clip_utf8(out, 2000, from_tail=True)}".strip()
+                break
+        if msg.role == "tool":
+            for res in reversed(msg.tool_results):
+                exit_code = res.details.get("exit_code")
+                syntax_err = res.details.get("syntax_error")
+                if res.name == "execute_command" and (res.is_error or (exit_code is not None and exit_code != 0)):
+                    cmd = ""
+                    raw_arg = call_args.get(res.call_id, "")
+                    if raw_arg:
+                        try:
+                            parsed = json.loads(raw_arg)
+                            if isinstance(parsed, dict) and isinstance(parsed.get("command"), str):
+                                cmd = _sanitize_draft_block(parsed["command"])
+                        except ValueError:
+                            pass
+                    if cmd and not verify_cmd:
+                        verify_cmd = cmd
+                    out = _sanitize_draft_block(res.output)
+                    header = f"命令：{cmd}" if cmd else "命令执行失败"
+                    if exit_code is not None:
+                        header += f"（退出码 {exit_code}）"
+                    failure_text = f"{header}\n{_clip_utf8(out, 2000, from_tail=True)}".strip()
+                    break
+                if res.is_error or syntax_err:
+                    out = _sanitize_draft_block(res.model_text())
+                    failure_text = f"工具 {res.name} 报错：\n{_clip_utf8(out, 1400, from_tail=True)}".strip()
+                    break
+            if failure_text:
+                break
+
+    recent_diff = ""
+    for msg in reversed(history):
+        if msg.role == "tool":
+            for res in reversed(msg.tool_results):
+                diff_val = res.details.get("diff")
+                if isinstance(diff_val, str) and diff_val.strip():
+                    safe_diff = _sanitize_draft_block(diff_val)
+                    if safe_diff:
+                        recent_diff = _clip_utf8(safe_diff, 1600)
+                        break
+            if recent_diff:
+                break
+
+    sections: list[str] = []
+    if user_goal:
+        sections.append("问题描述：\n" + _clip_utf8(user_goal, 1200))
+    if failure_text:
+        sections.append("最近报错：\n```\n" + failure_text + "\n```")
+    if recent_diff:
+        sections.append("本机最近改动差异：\n```diff\n" + recent_diff + "\n```")
+
+    if not sections:
+        return ExpertDraft("", "", "当前会话暂无可提取的任务或报错记录。")
+
+    combined = _clip_utf8("\n\n".join(sections), budget_bytes)
+    note = "已提取最近报错草稿（尚未外发），请核对并补充相关目标源码片段后再按 Ctrl+P 预览。"
+    if verify_cmd:
+        note = "已提取最近报错草稿，并将失败命令填入本机复验框（不外发）；请核对草稿后再按 Ctrl+P 预览。"
+    return ExpertDraft(combined, verify_command=verify_cmd, notice=note)
 
 
 def _extract_path_header(line: str) -> str | None:

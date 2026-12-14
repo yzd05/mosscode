@@ -17,6 +17,8 @@ from .expert import (
     Consultation,
     apply_patch,
     ask_expert,
+    build_failure_draft,
+    expand_draft_mentions,
     prepare,
     rollback_patch,
     strip_patch_blocks,
@@ -55,6 +57,7 @@ class ExpertScreen(ModalScreen[str | None]):
     """
     BINDINGS = [
         Binding("escape", "leave", priority=True),
+        Binding("ctrl+g", "fill_draft", priority=True),
         Binding("ctrl+p", "preview", priority=True),
         Binding("ctrl+e", "edit", priority=True),
         Binding("ctrl+d", "toggle_detail", priority=True),
@@ -65,10 +68,11 @@ class ExpertScreen(ModalScreen[str | None]):
         Binding("ctrl+l", "use", priority=True),
     ]
 
-    def __init__(self, conversation, target):
+    def __init__(self, conversation, target, *, initial: str = ""):
         super().__init__()
         self.conversation = conversation
         self.target = target
+        self.initial = initial.strip()
         self.request: Consultation | None = None
         self.question_sent = ""
         self.advice: Advice | None = None
@@ -97,6 +101,7 @@ class ExpertScreen(ModalScreen[str | None]):
             yield Static("", id="expert-help", markup=False)
             with Horizontal():
                 yield Button("取消", id="expert-close")
+                yield Button("提取草稿", id="expert-draft")
                 yield Button("修改", id="expert-edit")
                 yield Button("预览", id="expert-preview", variant="primary")
                 yield Button("仅发送一次", id="expert-send", variant="warning")
@@ -106,9 +111,24 @@ class ExpertScreen(ModalScreen[str | None]):
                 yield Button("交给本机继续", id="expert-use", variant="primary")
 
     def on_mount(self) -> None:
+        if self.initial:
+            self.query_one(TextArea).load_text(self.initial)
+            self.run_worker(self._expand_initial())
         self._show("edit", self._edit_hint())
 
+    async def _expand_initial(self) -> None:
+        draft = await expand_draft_mentions(self.initial, self.conversation.registry)
+        if self.phase != "edit":
+            return
+        if draft.text != self.initial:
+            self.query_one(TextArea).load_text(draft.text)
+        if draft.notice:
+            self.query_one("#expert-info", Static).update(draft.notice)
+        self.query_one("#expert-help", Static).update(self._edit_hint())
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "fill_draft":
+            return self.phase == "edit"
         if action == "apply_patch":
             return self.phase == "result" and self.advice is not None and self.advice.patch.ok
         if action in {"verify_patch", "undo_patch"}:
@@ -123,12 +143,12 @@ class ExpertScreen(ModalScreen[str | None]):
         raw = self.query_one(TextArea).text
         used = len(raw.encode("utf-8"))
         if used == 0:
-            return f"已填 0 / {MAX_QUESTION_BYTES:,} 字节 · Ctrl+P 预览 · Esc 取消"
+            return f"已填 0 / {MAX_QUESTION_BYTES:,} 字节 · Ctrl+G 提取报错草稿 · Ctrl+P 预览 · Esc 取消"
         if used > MAX_QUESTION_BYTES:
             over = used - MAX_QUESTION_BYTES
             return f"已超出上限 {over:,} 字节（{used:,} / {MAX_QUESTION_BYTES:,} 字节，请删减片段） · Esc 取消"
         tokens = estimate_text(raw)
-        return f"已填 {used:,} / {MAX_QUESTION_BYTES:,} 字节（约 {tokens:,} Token） · Ctrl+P 预览 · Esc 取消"
+        return f"已填 {used:,} / {MAX_QUESTION_BYTES:,} 字节（约 {tokens:,} Token） · Ctrl+G 展开@/草稿 · Ctrl+P 预览"
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if self.phase == "edit" and event.text_area.id == "expert-body":
@@ -159,6 +179,7 @@ class ExpertScreen(ModalScreen[str | None]):
         self.query_one("#expert-title", Static).update(self._title_for(phase))
         self.query_one("#expert-help", Static).update(hint)
         self.query_one("#expert-diff-box", VerticalScroll).display = show_diff
+        self.query_one("#expert-draft").display = phase == "edit"
         self.query_one("#expert-preview").display = phase == "edit"
         self.query_one("#expert-edit").display = phase == "preview"
         self.query_one("#expert-send").display = phase == "preview"
@@ -182,6 +203,7 @@ class ExpertScreen(ModalScreen[str | None]):
         event.stop()
         actions = {
             "expert-close": self.action_leave,
+            "expert-draft": self.action_fill_draft,
             "expert-preview": self.action_preview,
             "expert-edit": self.action_edit,
             "expert-send": self.action_send_once,
@@ -191,6 +213,39 @@ class ExpertScreen(ModalScreen[str | None]):
             "expert-use": self.action_use,
         }
         actions[event.button.id]()
+
+    def action_fill_draft(self) -> None:
+        if self.phase != "edit":
+            return
+        self.run_worker(self._fill_draft())
+
+    async def _fill_draft(self) -> None:
+        if self.phase != "edit":
+            return
+        area = self.query_one(TextArea)
+        current = area.text.strip()
+        if current and "@" in current:
+            expanded = await expand_draft_mentions(current, self.conversation.registry)
+            if self.phase != "edit":
+                return
+            if expanded.text != current or expanded.notice:
+                area.load_text(expanded.text)
+                if expanded.notice:
+                    self.query_one("#expert-info", Static).update(expanded.notice)
+                self.query_one("#expert-help", Static).update(self._edit_hint())
+                return
+        draft = build_failure_draft(self.conversation)
+        if self.phase != "edit":
+            return
+        if draft.text:
+            merged = f"{current}\n\n{draft.text}" if current and current not in draft.text else draft.text
+            area.load_text(merged)
+        verify_input = self.query_one("#expert-verify", Input)
+        if draft.verify_command and not verify_input.value.strip():
+            verify_input.value = draft.verify_command
+        if draft.notice:
+            self.query_one("#expert-info", Static).update(draft.notice)
+        self.query_one("#expert-help", Static).update(self._edit_hint())
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "expert-verify" and self.phase == "applied":

@@ -264,7 +264,7 @@ class _CommandUIMixin:
     def _command_context(self) -> CommandContext:
         return CommandContext(self.conversation, self, self.commands, self.settings)
 
-    async def open_expert(self) -> None:
+    async def open_expert(self, initial: str = "") -> None:
         local = self.conversation.provider_config
         if not local or not is_loopback_url(local.base_url):
             await self.note("请先用 /model 切换到本机回环地址的模型，再使用 /expert。")
@@ -297,7 +297,7 @@ class _CommandUIMixin:
             if self._task_running or self.conversation.provider_config is not local:
                 await self.note("当前会话已变化，请重新执行 /expert。")
                 return
-            screen = ExpertScreen(self.conversation, targets[index])
+            screen = ExpertScreen(self.conversation, targets[index], initial=initial)
             screen_holder[:] = [screen]
             self.push_screen(screen, done)
 

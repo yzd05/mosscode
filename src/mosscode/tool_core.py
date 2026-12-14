@@ -321,6 +321,8 @@ class ToolRegistry:
         self.image_dir: Path | None = None
         self.commands = None
         self.task_id = ""
+        self.result_tokens: int | None = None
+        self.message_tokens: int | None = None
         self._todos_factory = todos_factory
         self.todos: TodoStore = todos_factory() if todos_factory is not None else _NullTodoStore()
         if any(tool.root != self.permissions.root for tool in self._tools.values()):
@@ -394,6 +396,7 @@ class ToolRegistry:
         view.session, view.hooks, view.agent, view.agent_type = self.session, self.hooks, agent, agent_type
         view.images = self.images
         view.commands, view.task_id = self.commands, self.task_id
+        view.result_tokens, view.message_tokens = self.result_tokens, self.message_tokens
         view.forbidden = frozenset(forbidden)
         for name, tool in self._tools.items():
             if keep is not None and not keep(name):
@@ -428,11 +431,12 @@ class ToolRegistry:
         return tool is not None and tool.read_only
 
     def _bound(self, call: ToolCall, output: str, details: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-        from .tool_budget import EXEMPT, bound_result
+        from .tool_budget import EXEMPT, RESULT_TOKENS, bound_result
 
         if call.name in EXEMPT:
             return bounded_output(output, details)
-        return bound_result(call.name, call.id, output, details, self.session)
+        limit = self.result_tokens if self.result_tokens is not None else RESULT_TOKENS
+        return bound_result(call.name, call.id, output, details, self.session, limit=limit)
 
     async def _invoke(self, call: ToolCall, tool: Tool, params: Params) -> ToolResult:
         CURRENT_CALL.set(call)

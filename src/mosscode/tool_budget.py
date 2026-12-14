@@ -57,10 +57,16 @@ def store(text: str, details: dict[str, Any], session: ResultStore | None, call_
 
 
 def bound_result(
-    name: str, call_id: str, text: str, details: dict[str, Any], session: ResultStore | None
+    name: str,
+    call_id: str,
+    text: str,
+    details: dict[str, Any],
+    session: ResultStore | None,
+    *,
+    limit: int = RESULT_TOKENS,
 ) -> tuple[str, dict[str, Any]]:
     """One result over the threshold is stored."""
-    if name in EXEMPT or estimate_text(text) <= RESULT_TOKENS:
+    if name in EXEMPT or estimate_text(text) <= limit:
         return text, details
     return store(text, details, session, call_id)
 
@@ -98,12 +104,12 @@ def shorten_read(result: ToolResult, tokens: int) -> ToolResult:
     return replace(result, output="\n".join([*lines[:kept], note]), details=details)
 
 
-def bound_message(message: Message, session: ResultStore | None) -> Message:
+def bound_message(message: Message, session: ResultStore | None, *, limit: int = MESSAGE_TOKENS) -> Message:
     """One batch over the combined budget: reads are cut to shorter pages, then other results stored, largest first."""
     results = list(message.tool_results)
     sizes = [estimate_text(r.model_text()) for r in results]
     total = sum(sizes)
-    if total <= MESSAGE_TOKENS:
+    if total <= limit:
         return message
     reads = [
         i
@@ -112,7 +118,7 @@ def bound_message(message: Message, session: ResultStore | None) -> Message:
     ]
     if reads:
         others = total - sum(sizes[i] for i in reads)
-        cap = max(share([sizes[i] for i in reads], MESSAGE_TOKENS - others), READ_FLOOR)
+        cap = max(share([sizes[i] for i in reads], limit - others), READ_FLOOR)
         for index in reads:
             if sizes[index] > cap:
                 results[index] = shorten_read(results[index], cap - NOTE_TOKENS)
@@ -125,7 +131,7 @@ def bound_message(message: Message, session: ResultStore | None) -> Message:
         reverse=True,
     )
     for index in candidates:
-        if total <= MESSAGE_TOKENS:
+        if total <= limit:
             break
         result = results[index]
         output, details = store(result.output, result.details, session, result.call_id)

@@ -11,6 +11,9 @@ SUMMARY_RESERVE = 20_000
 AUTO_MARGIN = 13_000
 MANUAL_MARGIN = 3_000
 MIN_THRESHOLD = 16_000
+STANDARD_MIN_WINDOW = SUMMARY_RESERVE + AUTO_MARGIN + MIN_THRESHOLD
+LOCAL_MIN_WINDOW = 16_000
+LOCAL_MIN_THRESHOLD = 6_000
 MESSAGE_OVERHEAD = 4
 
 
@@ -58,22 +61,56 @@ class ContextBudget:
     max_output_tokens: int
     compact_threshold: int | None = None
     configured: bool = True
+    compact_mode: bool = False
 
     @classmethod
     def for_provider(
-        cls, context_window: int | None, max_output_tokens: int, compact_threshold: int | None = None
+        cls,
+        context_window: int | None,
+        max_output_tokens: int,
+        compact_threshold: int | None = None,
+        *,
+        local: bool = False,
     ) -> "ContextBudget":
+        window = context_window or DEFAULT_CONTEXT_WINDOW
+        small_local = bool(local and context_window is not None and window < STANDARD_MIN_WINDOW)
         return cls(
-            context_window or DEFAULT_CONTEXT_WINDOW, max_output_tokens, compact_threshold, context_window is not None
+            window,
+            max_output_tokens,
+            compact_threshold,
+            context_window is not None,
+            small_local,
         )
 
     @property
+    def _summary_reserve(self) -> int:
+        if self.compact_mode:
+            return max(self.max_output_tokens, min(SUMMARY_RESERVE, max(2_048, self.window // 8)))
+        return max(self.max_output_tokens, SUMMARY_RESERVE)
+
+    @property
+    def _auto_margin(self) -> int:
+        if self.compact_mode:
+            return min(AUTO_MARGIN, max(1_536, self.window // 10))
+        return AUTO_MARGIN
+
+    @property
+    def _manual_margin(self) -> int:
+        if self.compact_mode:
+            return min(MANUAL_MARGIN, max(512, self.window // 16))
+        return MANUAL_MARGIN
+
+    @property
+    def min_threshold(self) -> int:
+        return LOCAL_MIN_THRESHOLD if self.compact_mode else MIN_THRESHOLD
+
+    @property
     def effective(self) -> int:
-        return self.window - max(self.max_output_tokens, SUMMARY_RESERVE)
+        return self.window - self._summary_reserve
 
     @property
     def window_threshold(self) -> int:
-        return self.effective - AUTO_MARGIN
+        return self.effective - self._auto_margin
 
     @property
     def auto_threshold(self) -> int:
@@ -82,16 +119,19 @@ class ContextBudget:
 
     @property
     def manual_limit(self) -> int:
-        return self.effective - MANUAL_MARGIN
+        return self.effective - self._manual_margin
 
     def problem(self) -> str | None:
-        if self.window_threshold < MIN_THRESHOLD:
+        floor = self.min_threshold
+        if self.compact_mode and self.window < LOCAL_MIN_WINDOW:
+            return f"本机模型 context_window（{self.window}）不足 {LOCAL_MIN_WINDOW}，请在推理服务端调大上下文窗口。"
+        if self.window_threshold < floor:
             return (
-                f"context_window（{self.window}）减去输出预留和安全余量后不足 {MIN_THRESHOLD}，"
+                f"context_window（{self.window}）减去输出预留和安全余量后不足 {floor}，"
                 "请调大 context_window 或调小 max_output_tokens。"
             )
-        if self.compact_threshold is not None and not MIN_THRESHOLD <= self.compact_threshold <= self.window_threshold:
-            return f"compact_threshold 需在 {MIN_THRESHOLD} 与 {self.window_threshold} 之间。"
+        if self.compact_threshold is not None and not floor <= self.compact_threshold <= self.window_threshold:
+            return f"compact_threshold 需在 {floor} 与 {self.window_threshold} 之间。"
         return None
 
 
