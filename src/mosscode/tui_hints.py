@@ -217,6 +217,8 @@ class _PromptInputMixin:
             self._refresh_hints(event.text_area.text)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if self.screen.is_modal and action != "quit":
+            return False
         if action in {"model_set_default", "model_toggle_favorite", "model_open_connect"}:
             return bool(
                 getattr(self, "_model_picker_active", False)

@@ -162,6 +162,7 @@ def test_builtin_registry_visible_commands():
         "goal",
         "worktree",
         "exit",
+        "expert",
     ]
     assert BUILTIN.get("/PERMISSION").name == "permissions" and BUILTIN.get("quit").name == "exit"
     assert BUILTIN.get("setup").name == "connect"

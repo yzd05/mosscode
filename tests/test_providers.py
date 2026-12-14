@@ -116,9 +116,9 @@ def response_frames(status="completed", stop=True):
     return [frame(kind, {"type": kind, "sequence_number": index, **data}) for index, (kind, data) in enumerate(events)]
 
 
-def chat_frames(reason="stop", stop=True):
+def chat_frames(reason="stop", stop=True, *, parts=("你", "好")):
     chunks = []
-    for text in ("你", "好"):
+    for text in parts:
         chunks.append(
             frame(
                 "message",

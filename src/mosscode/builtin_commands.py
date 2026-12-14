@@ -65,6 +65,7 @@ from .builtin_cmds.runtime import THINKING_HELP as THINKING_HELP
 from .builtin_cmds.runtime import _connect as _connect
 from .builtin_cmds.runtime import _context_line as _context_line
 from .builtin_cmds.runtime import _do as _do
+from .builtin_cmds.runtime import _expert as _expert
 from .builtin_cmds.runtime import _image_line as _image_line
 from .builtin_cmds.runtime import _mcp_line as _mcp_line
 from .builtin_cmds.runtime import _model as _model
@@ -324,5 +325,12 @@ BUILTIN = CommandRegistry(
             while_running=_worktree_reads,
         ),
         Command("exit", "退出 MossCode", "/exit", "local", aliases=("quit",), handler=_exit),
+        Command(
+            "expert",
+            "单次咨询另一模型，预览并确认后发送，本机继续执行",
+            "/expert",
+            "local",
+            handler=_expert,
+        ),
     )
 )

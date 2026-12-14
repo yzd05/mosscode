@@ -100,6 +100,7 @@ EXCLUDED_ACP_COMMANDS = frozenset(
     {
         "connect",
         "exit",
+        "expert",
         "fork",
         "resume",
         "rewind",

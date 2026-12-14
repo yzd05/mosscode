@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
-from .agent import DEFAULT_MAX_ITERATIONS, AgentLoop, Provider
+from .agent import DEFAULT_MAX_ITERATIONS, AgentLoop, Provider, add_usage
 from .agent_policies import coding_agent_policies
 from .agents import AgentCatalog
 from .agents.runtime import AUTO_BACKGROUND, MAX_BACKGROUND, SubAgents
@@ -186,6 +186,7 @@ class Conversation(_ConversationSkillsMixin):
             policies=coding_agent_policies(),
         )
         self._agent.run_budget = RunBudget(**(run_budget or {}))
+        self.expert_cost_unknown = False
         self.system = self._agent.system
         if budget is not None:
             self._agent.budget = budget
@@ -429,6 +430,11 @@ class Conversation(_ConversationSkillsMixin):
     @property
     def total_usage(self):
         return self._agent.total_usage
+
+    def record_expert_usage(self, usage, catalog) -> None:
+        """Price the consultation separately without changing the active model's context."""
+        self._agent.total_usage = add_usage(self.total_usage, usage, catalog, side=True)
+        self.expert_cost_unknown = usage.input_tokens is None or usage.output_tokens is None
 
     @property
     def run_budget(self):

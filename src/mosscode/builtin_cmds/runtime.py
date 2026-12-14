@@ -333,6 +333,14 @@ async def _model(ctx: CommandContext, argument: str) -> None:
     )
 
 
+async def _expert(ctx: CommandContext, argument: str) -> None:
+    opener = getattr(ctx.ui, "open_expert", None)
+    if opener is None:
+        await ctx.ui.note("专家咨询需要在交互终端中逐次确认，未发送。")
+        return
+    await opener()
+
+
 async def _connect(ctx: CommandContext, argument: str) -> None:
     opener = getattr(ctx.ui, "open_connect", None)
     if callable(opener):
@@ -569,7 +577,7 @@ def _usage_line(conversation) -> str:
         line += f" · 对话缓存命中率 {rate}%"
     if usage.side_requests:
         line += (
-            f"；其中摘要、目标判断和记忆整理 {usage.side_requests} 次，输入 {usage.side_input_tokens:,}"
+            f"；其中摘要、目标判断、记忆整理与专家咨询共 {usage.side_requests} 次，输入 {usage.side_input_tokens:,}"
             f"（缓存命中 {usage.side_cached_input_tokens:,}），不计入命中率"
         )
     return line

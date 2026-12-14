@@ -659,7 +659,7 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
             self.call_later(self._start_notify)
 
     async def _start_notify(self) -> None:
-        if self._closing or not self.conversation.notifications:
+        if self._closing or not self.conversation.notifications or self.screen.is_modal:
             return
         if self._task_running:
             self._schedule_notify()
@@ -1011,6 +1011,7 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
             not self._closing
             and not self._generating
             and not self._task_running
+            and not self.screen.is_modal
             and self._approval_request is None
             and self._question is None
             and (now - getattr(self, "_last_config_poll", 0.0)) >= 1.0

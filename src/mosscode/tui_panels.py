@@ -20,10 +20,12 @@ from .credentials import protect_providers
 from .follow import SOURCES as FOLLOWED
 from .messages import IMAGE_MARK, CompactFailed, CompactFinished, CompactStarted, Message, ProviderError
 from .permissions import Answer, ApprovalRequest, QuestionRequest, safe_display
+from .redaction import is_loopback_url, redact
 from .runtime_factory import with_model
 from .scrollback import redraw_transcript
 from .tools import shell_label
 from .tools.ask import OTHER as OTHER_ANSWER
+from .tui_expert import ExpertScreen
 from .tui_model_picker import DEFAULT_PANEL_HELP
 from .tui_views import (
     CANCELLED_COMPACT,
@@ -261,6 +263,46 @@ class _CommandUIMixin:
 
     def _command_context(self) -> CommandContext:
         return CommandContext(self.conversation, self, self.commands, self.settings)
+
+    async def open_expert(self) -> None:
+        local = self.conversation.provider_config
+        if not local or not is_loopback_url(local.base_url):
+            await self.note("请先用 /model 切换到本机回环地址的模型，再使用 /expert。")
+            return
+        if self.settings is None or self.settings.sandbox.network == "none":
+            await self.note("当前配置不允许专家咨询，未发送。")
+            return
+        if self.conversation.expert_cost_unknown:
+            await self.note("上一次咨询费用未知，已暂停咨询。请先核实费用与服务用量。")
+            return
+        targets = [item for item in self.settings.providers if item.name != local.name]
+        if not targets:
+            await self.note("请先用 /connect 添加另一个提供商，再用 /model 切回本机模型。")
+            return
+
+        screen_holder: list[ExpertScreen] = []
+
+        async def done(prompt):
+            self.refresh_status()
+            if prompt and self.conversation.provider_config is local and not self._task_running:
+                await self._start_request(prompt, show_user=False, command="/expert", synthetic="expert")
+            elif prompt:
+                await self.note("会话或模型已变化，未转交专家建议。")
+            elif screen_holder and screen_holder[0].applied_note:
+                await self.note(screen_holder[0].applied_note)
+            if self.conversation.notifications:
+                self._schedule_notify()
+
+        async def pick(index):
+            if self._task_running or self.conversation.provider_config is not local:
+                await self.note("当前会话已变化，请重新执行 /expert。")
+                return
+            screen = ExpertScreen(self.conversation, targets[index])
+            screen_holder[:] = [screen]
+            self.push_screen(screen, done)
+
+        options = [Text(safe_display(redact(f"{item.name} · {item.model}"))) for item in targets]
+        self.choose("选择专家 · 保持本机模型不变", options, 0, pick)
 
     async def note(self, text: str, style: str | None = None) -> None:
         await self._local_note(text, style)

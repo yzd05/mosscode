@@ -148,6 +148,7 @@ Type `/help` inside MossCode for all commands and keybindings. Common daily shor
 | :--- | :--- |
 | `/plan [task]` | Investigate read-only and submit a plan for approval before editing |
 | `/model` or `Alt+M` | Search and hot-switch models while keeping conversation history |
+| [`/expert`](docs/reference/commands.md#单次咨询专家) | Preview a one-time question for another provider and choose whether to continue locally with its advice |
 | `/thinking` | Adjust reasoning effort (`off` / `low` / `medium` / `high`) |
 | `/rewind` or `Esc Esc` | Pick an earlier turn and roll back files, chat, or both |
 | `/goal [condition]` | Define a completion check so MossCode keeps working until met |

@@ -444,10 +444,10 @@ def _safe_error(exc) -> ProviderError:
 
 
 class SDKProvider:
-    def __init__(self, config: ProviderSettings, client: Any = None) -> None:
+    def __init__(self, config: ProviderSettings, client: Any = None, *, http_client: Any = None) -> None:
         self.config = config
         self.thinking: str | None = None
-        self.client = client if client is not None else self._client()
+        self.client = client if client is not None else self._client(http_client)
         self._encoded: dict[str, str] = {}
         self._encoded_lock = threading.Lock()
 
@@ -471,7 +471,7 @@ class SDKProvider:
         except Unsupported:
             return {}
 
-    def _client(self) -> Any:
+    def _client(self, http_client: Any = None) -> Any:
         config = self.config
         env_var = "ANTHROPIC_BASE_URL" if config.protocol == "anthropic-messages" else "OPENAI_BASE_URL"
         effective_base_url = config.base_url or os.environ.get(env_var)
@@ -482,6 +482,8 @@ class SDKProvider:
         ):
             raise ProviderError(CLEARTEXT_CREDENTIAL_URL_ERROR)
         options: dict[str, Any] = {"timeout": config.timeout, "max_retries": 0}
+        if http_client is not None:
+            options["http_client"] = http_client
         if config.base_url:
             options["base_url"] = config.base_url
         if config.headers:
@@ -1046,10 +1048,10 @@ class ModelProvider(Protocol):
     async def close(self) -> None: ...
 
 
-def create_provider(config: ProviderSettings) -> ModelProvider:
+def create_provider(config: ProviderSettings, *, http_client: Any = None) -> ModelProvider:
     adapters = {
         "anthropic-messages": AnthropicProvider,
         "openai-responses": ResponsesProvider,
         "openai-chat-completions": ChatCompletionsProvider,
     }
-    return adapters[config.protocol](config)
+    return adapters[config.protocol](config, http_client=http_client)

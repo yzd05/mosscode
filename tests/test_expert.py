@@ -1,0 +1,448 @@
+"""Expert consultations use the actual SDK and UI, with a network-free transport."""
+
+import asyncio
+import json
+import sys
+from dataclasses import replace
+
+import httpx2
+import openai
+import pytest
+from textual.widgets import Input, Static, TextArea
+
+from mosscode.catalog import ModelInfo
+from mosscode.config import ProviderConfig, Settings
+from mosscode.conversation import Conversation
+from mosscode.expert import INSTRUCTIONS, apply_patch, ask_expert, inspect_patch, prepare, rollback_patch
+from mosscode.messages import Completed, ContentBlock, Message, ProviderError, ToolCall
+from mosscode.permissions import parse_rule
+from mosscode.tool_core import ToolFailure
+from mosscode.tools import create_default_registry
+from mosscode.tui import MossCodeApp
+from mosscode.tui_expert import ExpertScreen
+from test_conversation import FakeProvider
+from test_providers import CASES, SSEBody, chat_frames
+from test_tui import send
+
+LOCAL = ProviderConfig(
+    "local", "openai-chat-completions", "small", base_url="http://127.0.0.1:8000/v1", auth_type="none"
+)
+EXPERT = ProviderConfig(
+    "consultant",
+    "openai-chat-completions",
+    "large",
+    base_url="https://example.invalid/v1",
+    api_key="test-expert-placeholder",
+    catalog=ModelInfo("large", "example", 16384, 4096, 1e-6, 2e-6, None, None, False),
+)
+
+
+@pytest.fixture
+def wire(monkeypatch):
+    requests = []
+    replies = []
+    client = openai.DefaultAsyncHttpxClient
+
+    async def handler(request):
+        requests.append(request)
+        return replies.pop(0)
+
+    monkeypatch.setattr(
+        openai, "DefaultAsyncHttpxClient", lambda **kw: client(transport=httpx2.MockTransport(handler), **kw)
+    )
+    return requests, replies
+
+
+def response(frames):
+    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=SSEBody(frames))
+
+
+def app_for(local=LOCAL, provider=None, registry=None):
+    provider = provider or FakeProvider()
+    provider.config = local
+    return MossCodeApp(Conversation(provider, registry=registry), local.name, settings=Settings((local, EXPERT)))
+
+
+@pytest.mark.parametrize("protocol,cls,frames,path", CASES)
+async def test_only_approved_text_reaches_expert_and_usage_is_separate(wire, protocol, cls, frames, path):
+    requests, replies = wire
+    replies.append(response(frames()))
+    conversation = Conversation(FakeProvider(), "private project instructions")
+    _ = [event async for event in conversation.reply("private context")]
+    original = conversation.history
+    advice = await ask_expert(conversation, prepare(replace(EXPERT, protocol=protocol), "why @private.py?"))
+    assert len(requests) == 1
+    body = json.loads(requests[0].content)
+    assert "private context" not in str(body) and "private project" not in str(body)
+    assert "why @private.py?" in str(body) and INSTRUCTIONS in str(body)
+    assert "tools" not in body and "prompt_cache_key" not in body
+    assert advice.text == "你好"
+    assert advice.cost == pytest.approx(26e-6)
+    assert conversation.total_usage.cost_usd == advice.cost
+    assert conversation.total_usage.side_requests == 1
+    assert conversation.run_budget.used_requests == 2
+    assert conversation.history == original
+
+
+@pytest.mark.parametrize("status", [307, 429, 500])
+async def test_no_redirect_retry_or_leaked_server_error(wire, status):
+    requests, replies = wire
+    replies.append(
+        httpx2.Response(
+            status, headers={"location": "https://other.invalid/v1"}, json={"error": {"message": "private error"}}
+        )
+    )
+    conv = Conversation(FakeProvider())
+    request = prepare(EXPERT, "hello")
+    with pytest.raises(ProviderError, match="未自动重试") as error:
+        await ask_expert(conv, request)
+    assert "private error" not in str(error.value)
+    assert conv.expert_cost_unknown and conv.total_usage.missing_cost == 1
+    with pytest.raises(ProviderError, match="费用未知"):
+        await ask_expert(conv, request)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("text", [" ", "a" * 8193, "password=not_a_real_password", "Bearer dummy", "\u202etest"])
+def test_unshareable_question_is_rejected(text):
+    with pytest.raises(ValueError):
+        prepare(EXPERT, text)
+
+
+def test_no_unknown_pricing_or_cleartext():
+    for target in (
+        replace(EXPERT, catalog=None),
+        replace(EXPERT, base_url="http://example.invalid"),
+        replace(EXPERT, base_url="https://example.invalid/?key=unsafe"),
+    ):
+        with pytest.raises(ValueError):
+            prepare(target, "hello")
+
+
+async def enter_expert(app, pilot):
+    await send(app, pilot, "/expert")
+    await pilot.press("enter")
+    await pilot.pause()
+    assert isinstance(app.screen, ExpertScreen)
+    return app.screen
+
+
+async def test_preview_edit_and_escape_never_dispatch(wire):
+    app = app_for()
+    async with app.run_test(size=(105, 31)) as pilot:
+        screen = await enter_expert(app, pilot)
+        await pilot.press("h", "i", "ctrl+y", "ctrl+p")
+        assert screen.phase == "preview" and screen.request.question == "hi"
+        await pilot.click("#expert-edit")
+        await pilot.press("ctrl+y", "escape")
+        assert app.screen is app.default_screen
+        assert not app.conversation.history and not wire[0]
+
+
+async def test_one_approval_one_request_then_separate_local_continuation(wire):
+    requests, replies = wire
+    replies.append(response(chat_frames()))
+    app = app_for()
+    async with app.run_test(size=(105, 31)) as pilot:
+        screen = await enter_expert(app, pilot)
+        screen.query_one(TextArea).text = "explain @example.py"
+        await pilot.press("ctrl+p", "ctrl+y", "ctrl+y")
+        await pilot.pause()
+        assert screen.phase == "result" and len(requests) == 1
+        assert not app.conversation.history
+        await pilot.press("ctrl+l")
+        await pilot.pause()
+        assert app.conversation.provider_config is LOCAL
+        assert len(app.conversation.provider.requests) == 1
+        assert "你好" in app.conversation.provider.requests[0][0].text
+        assert len(requests) == 1
+
+
+async def test_unavailable_for_remote_sessions_or_offline_workspace(wire):
+    for local in (EXPERT, LOCAL):
+        app = app_for(local)
+        if local is LOCAL:
+            app.settings = replace(app.settings, sandbox=replace(app.settings.sandbox, network="none"))
+        async with app.run_test() as pilot:
+            await send(app, pilot, "/expert")
+            assert not app.query_one("#model-panel").display
+            assert not app.conversation.history
+    assert not wire[0]
+
+
+async def test_expert_budget_exhaustion_blocks_before_dispatch(wire):
+    conv = Conversation(FakeProvider(), run_budget={"requests": 1})
+    conv.run_budget.enter()
+    with pytest.raises(ProviderError, match="预算"):
+        await ask_expert(conv, prepare(EXPERT, "question"))
+    assert not wire[0] and conv.total_usage.requests == 0
+
+
+async def test_missing_usage_stops_additional_consultations(wire):
+    chunks = chat_frames()
+    wire[1].append(response(chunks[:-2] + chunks[-1:]))
+    conv = Conversation(FakeProvider())
+    result = await ask_expert(conv, prepare(EXPERT, "question"))
+    assert result.cost is None and conv.expert_cost_unknown
+    assert conv.run_budget.unknown and conv.total_usage.missing_cost == 1
+
+
+async def test_cancellation_closes_stream_and_records_unknown_cost(wire):
+    body = SSEBody([], hold=True)
+    wire[1].append(httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=body))
+    conv = Conversation(FakeProvider())
+    task = asyncio.create_task(ask_expert(conv, prepare(EXPERT, "question")))
+    await asyncio.wait_for(body.waiting.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert body.closed and conv.expert_cost_unknown
+    assert conv.total_usage.requests == 1 and len(wire[0]) == 1
+
+
+@pytest.mark.parametrize("mode", ["acceptEdits", "plan"])
+async def test_local_model_applies_advice_using_normal_file_tools(wire, tmp_path, mode):
+    path = tmp_path / "calc.py"
+    path.write_text("def add(a, b): return a - b\n", encoding="utf-8")
+    wire[1].append(response(chat_frames(parts=("Use a + b.",))))
+
+    class LocalRepair(FakeProvider):
+        async def stream(self, messages, system, tools=(), *, allow_tools=True):
+            self.requests.append(tuple(messages))
+            assert "Use a + b." in messages[0].text
+            step = len(self.requests)
+            if step == 3:
+                yield Completed(Message("assistant", (ContentBlock("text", "done"),)), "stop")
+                return
+            args = {"path": "calc.py"}
+            if step == 2:
+                assert "return a - b" in messages[-1].tool_results[0].output
+                args.update(old_text="a - b", new_text="a + b")
+            call = ToolCall(str(step), "read_file" if step == 1 else "edit_file", json.dumps(args))
+            yield Completed(Message("assistant", (), tool_calls=(call,)), "tool_calls")
+
+    registry = create_default_registry(tmp_path, permission_mode=mode, load_permissions=False)
+    app = app_for(provider=LocalRepair(), registry=registry)
+    async with app.run_test(size=(100, 30)) as pilot:
+        screen = await enter_expert(app, pilot)
+        screen.query_one(TextArea).text = "addition fails"
+        await pilot.press("ctrl+p", "ctrl+y")
+        await pilot.pause()
+        assert "a - b" in path.read_text(encoding="utf-8")
+        await pilot.press("ctrl+l")
+        await asyncio.wait_for(app._reply_task, timeout=5)
+        assert len(app.conversation.provider.requests) == 3
+        assert len(wire[0]) == 1 and registry.permissions.mode == mode
+        expected = "a + b" if mode == "acceptEdits" else "a - b"
+        assert path.read_text(encoding="utf-8") == f"def add(a, b): return {expected}\n"
+
+
+def _patch_block(path: str, old: str, new: str) -> str:
+    return f"{path}\n```python\n<<<<<<< SEARCH\n{old}\n=======\n{new}\n>>>>>>> REPLACE\n```"
+
+
+async def _wait_phase(screen: ExpertScreen, pilot, expected: str, *, attempts: int = 80) -> None:
+    for _ in range(attempts):
+        if screen.phase == expected:
+            return
+        await pilot.pause(0.05)
+    assert screen.phase == expected
+
+
+async def test_structured_patch_preview_apply_verify_and_rollback_in_tui(wire, tmp_path):
+    target = tmp_path / "calc.py"
+    original = "def add(a, b):\n    return a - b\n"
+    target.write_text(original, encoding="utf-8")
+    (tmp_path / "test_calc.py").write_text(
+        "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    reply = "运算符写反了，按以下块替换：\n\n" + _patch_block("calc.py", "    return a - b", "    return a + b")
+    wire[1].append(response(chat_frames(parts=(reply,))))
+
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    app = app_for(registry=registry)
+    py_exe = sys.executable.replace("\\", "/")
+    verify_cmd = f'"{py_exe}" -c "import calc; assert calc.add(2, 3) == 5; print(\'VERIFY_OK\')"'
+
+    async with app.run_test(size=(105, 34)) as pilot:
+        screen = await enter_expert(app, pilot)
+        assert "已填 0 / 8,192 字节" in str(screen.query_one("#expert-help", Static).render())
+        screen.query_one(TextArea).text = "calc.add returns difference"
+        await pilot.pause()
+        assert "已填 27 / 8,192 字节" in str(screen.query_one("#expert-help", Static).render())
+
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        assert screen.phase == "preview" and screen.request is not None
+        info_preview = str(screen.query_one("#expert-info", Static).render())
+        assert "载荷：27 / 8,192 字节" in info_preview and INSTRUCTIONS not in info_preview
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert INSTRUCTIONS in str(screen.query_one("#expert-info", Static).render())
+
+        await pilot.press("ctrl+y")
+        await _wait_phase(screen, pilot, "result")
+
+        # Previewing a structured patch never writes to disk before explicit Ctrl+A confirmation.
+        assert target.read_text(encoding="utf-8") == original
+        assert screen.advice is not None and screen.advice.patch.ok
+        assert "calc.py (+1 -1)" in str(screen.query_one("#expert-info", Static).render())
+        diff_rendered = str(screen.query_one("#expert-diff", Static).render())
+        assert "-    return a - b" in diff_rendered
+        assert "+    return a + b" in diff_rendered
+        # Clean prose pane strips duplicate SEARCH/REPLACE boilerplate unless Ctrl+D toggles raw view.
+        assert "运算符写反了" in screen.query_one(TextArea).text
+        assert "<<<<<<< SEARCH" not in screen.query_one(TextArea).text
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert "<<<<<<< SEARCH" in screen.query_one(TextArea).text
+
+        await pilot.press("ctrl+a")
+        await _wait_phase(screen, pilot, "applied")
+        assert target.read_text(encoding="utf-8") == "def add(a, b):\n    return a + b\n"
+        # Applied state keeps both the colored diff and the expert's verification prose visible before Ctrl+T.
+        assert "+    return a + b" in str(screen.query_one("#expert-diff", Static).render())
+        assert "运算符写反了" in screen.query_one(TextArea).text
+
+        # Independent local verification runs only user-entered command and never sends extra expert requests.
+        screen.query_one("#expert-verify", Input).value = verify_cmd
+        await pilot.press("ctrl+t")
+        await _wait_phase(screen, pilot, "applied")
+        assert screen.verification is not None and screen.verification.exit_code == 0
+        assert "VERIFY_OK" in screen.query_one(TextArea).text
+        assert "✓ 本机复验通过" in str(screen.query_one("#expert-info", Static).render())
+
+        # Deterministic rollback restores exact pre-apply bytes.
+        await pilot.press("ctrl+z")
+        await _wait_phase(screen, pilot, "result")
+        assert target.read_text(encoding="utf-8") == original
+
+        # Re-apply and close with Esc: patch stays applied without invoking the local LLM.
+        await pilot.press("ctrl+a")
+        await _wait_phase(screen, pilot, "applied")
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.screen is app.default_screen
+        assert target.read_text(encoding="utf-8") == "def add(a, b):\n    return a + b\n"
+        assert len(wire[0]) == 1
+        assert len(app.conversation.provider.requests) == 0
+
+
+def test_payload_bounded_cost_preview_avoids_whole_window_false_alarm():
+    large_window_expert = replace(
+        EXPERT,
+        catalog=ModelInfo("gpt-6.1-terra", "openai", 922_000, 128_000, 1e-6, 5e-6, 5e-8, 1.25e-6, True),
+    )
+    req = prepare(large_window_expert, "x" * 2169)
+    assert req.question_bytes == 2169
+    assert 0 < req.typical_cost <= req.ceiling < 0.03
+    assert req.whole_window_ceiling > 1.0
+
+
+def test_invalid_patches_are_rejected_without_touching_files(tmp_path):
+    target = tmp_path / "mod.py"
+    original = "def compute(x):\n    value = x + 1\n    return value\n"
+    target.write_text(original, encoding="utf-8")
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+
+    cases = [
+        ("no_change", _patch_block("mod.py", "    value = x + 1", "    value = x + 1")),
+        (
+            "ast_unchanged",
+            _patch_block("mod.py", "    value = x + 1", "    # comment only, logic unchanged\n    value = x + 1"),
+        ),
+        ("syntax_error", _patch_block("mod.py", "    value = x + 1", "    if value = x + 1:")),
+        ("match_count", _patch_block("mod.py", "    missing_line = 0", "    missing_line = 1")),
+        ("invalid_patch", "mod.py\n<<<<<<< SEARCH\n    value = x + 1\n======="),
+        ("not_found", _patch_block("nonexistent.py", "a = 1", "a = 2")),
+    ]
+    for expected_code, text in cases:
+        plan = inspect_patch(registry, text)
+        assert plan.has_blocks and not plan.ok, f"expected {expected_code} rejection"
+        assert plan.code == expected_code
+        assert target.read_text(encoding="utf-8") == original
+
+
+async def test_structured_patch_respects_plan_mode_protected_files_and_workspace_boundary(wire, tmp_path):
+    target = tmp_path / "calc.py"
+    original = "def f():\n    return 1\n"
+    target.write_text(original, encoding="utf-8")
+    protected = tmp_path / ".mosscode" / "permissions.yaml"
+    protected.parent.mkdir(parents=True)
+    protected.write_text("mode: default\n", encoding="utf-8")
+
+    # 1. Plan mode blocks structured patch inspection and TUI Ctrl+A application.
+    plan_reg = create_default_registry(tmp_path, permission_mode="plan", load_permissions=False)
+    reply = _patch_block("calc.py", "    return 1", "    return 2")
+    wire[1].append(response(chat_frames(parts=(reply,))))
+    app = app_for(registry=plan_reg)
+    async with app.run_test(size=(100, 30)) as pilot:
+        screen = await enter_expert(app, pilot)
+        screen.query_one(TextArea).text = "update return"
+        await pilot.press("ctrl+p", "ctrl+y")
+        await _wait_phase(screen, pilot, "result")
+        assert screen.advice is not None and not screen.advice.patch.ok
+        assert screen.advice.patch.code == "plan_blocked"
+        await pilot.press("ctrl+a", "escape")
+        await pilot.pause()
+    assert target.read_text(encoding="utf-8") == original
+
+    # 2. Protected files, outside paths, and explicit deny rules are rejected fail-closed.
+    edit_reg = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    prot_plan = inspect_patch(
+        edit_reg, _patch_block(".mosscode/permissions.yaml", "mode: default", "mode: bypassPermissions")
+    )
+    assert not prot_plan.ok and prot_plan.code == "policy_protected"
+
+    outside_plan = inspect_patch(edit_reg, _patch_block("../escape.py", "x = 1", "x = 2"))
+    assert not outside_plan.ok
+
+    edit_reg.permissions.session.append(parse_rule("Edit(calc.py)", "deny"))
+    denied_plan = inspect_patch(edit_reg, reply)
+    assert not denied_plan.ok and denied_plan.code == "permission_denied"
+    assert target.read_text(encoding="utf-8") == original
+
+
+async def test_multi_file_atomic_apply_and_toctou_guards(tmp_path):
+    file_a = tmp_path / "a.py"
+    file_b = tmp_path / "b.py"
+    file_a.write_text("def a():\n    return 1\n", encoding="utf-8")
+    file_b.write_text("def b():\n    return 2\n", encoding="utf-8")
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+
+    multi_text = (
+        _patch_block("a.py", "    return 1", "    return 10")
+        + "\n\n"
+        + _patch_block("b.py", "    return 2", "    return 20")
+    )
+
+    # Stale preview guard: if b.py changes after preview, apply_patch leaves BOTH a.py and b.py untouched.
+    stale_plan = inspect_patch(registry, multi_text)
+    assert stale_plan.ok and len(stale_plan.changes) == 2
+    file_b.write_text("def b():\n    return 999\n", encoding="utf-8")
+    with pytest.raises(ToolFailure) as stale_err:
+        await apply_patch(registry, stale_plan)
+    assert stale_err.value.code == "stale_preview"
+    assert file_a.read_text(encoding="utf-8") == "def a():\n    return 1\n"
+
+    # Fresh multi-file apply + stale rollback guard + clean rollback.
+    file_b.write_text("def b():\n    return 2\n", encoding="utf-8")
+    fresh_plan = inspect_patch(registry, multi_text)
+    applied = await apply_patch(registry, fresh_plan)
+    assert file_a.read_text(encoding="utf-8") == "def a():\n    return 10\n"
+    assert file_b.read_text(encoding="utf-8") == "def b():\n    return 20\n"
+
+    # External edit after apply blocks destructive rollback.
+    file_a.write_text("def a():\n    return 100\n", encoding="utf-8")
+    with pytest.raises(ToolFailure) as rb_err:
+        await rollback_patch(registry, applied)
+    assert rb_err.value.code == "stale_rollback"
+    assert file_a.read_text(encoding="utf-8") == "def a():\n    return 100\n"
+    assert file_b.read_text(encoding="utf-8") == "def b():\n    return 20\n"
+
+    # Restoring expected post-apply content allows clean multi-file rollback.
+    file_a.write_text("def a():\n    return 10\n", encoding="utf-8")
+    await rollback_patch(registry, applied)
+    assert file_a.read_text(encoding="utf-8") == "def a():\n    return 1\n"
+    assert file_b.read_text(encoding="utf-8") == "def b():\n    return 2\n"

@@ -500,7 +500,7 @@ async def test_summary_requests_count_in_usage_but_not_in_the_hit_rate():
     assert (usage.side_requests, usage.side_input_tokens) == (1, 3_000)
     assert cache_hit_rate(usage) == 86
     line = _usage_line(conv)
-    assert "对话缓存命中率 86%" in line and "其中摘要、目标判断和记忆整理 1 次，输入 3,000" in line
+    assert "对话缓存命中率 86%" in line and "其中摘要、目标判断、记忆整理与专家咨询共 1 次，输入 3,000" in line
 
 
 def seeded(provider, history, **options):

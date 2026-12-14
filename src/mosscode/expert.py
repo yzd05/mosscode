@@ -1,0 +1,637 @@
+"""Single-use expert consultations with optional local-verified structured patches."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import math
+import os
+import re
+from contextlib import aclosing
+from dataclasses import dataclass, replace
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from .config import ProviderConfig
+from .context import estimate_text
+from .credentials import placeholder_problem
+from .limits import stream
+from .memory import find_secret
+from .messages import Completed, ContentBlock, Message, ProviderError, ToolResult, Usage
+from .paths import SecurityError
+from .providers import create_provider
+from .redaction import is_loopback_url, redact
+from .tool_core import Decision, ToolFailure, ToolRegistry, file_io
+from .tools.diffing import unified_diff
+from .tools.files import EditFile, EditItem, EditParams, _syntax_diagnostic, atomic_write, read_text
+from .usage import request_cost
+from .user_command import CommandRun, run_user_command
+
+INSTRUCTIONS = (
+    "请作为编程顾问给出简短的排查、修复和验证建议。只提供文字，不调用工具。"
+    "若能给出确定代码修改，请按相对路径附上结构化差异块（文件路径单独占一行，紧跟 "
+    "<<<<<<< SEARCH、待替换原文、=======、新内容、>>>>>>> REPLACE）。"
+)
+MAX_OUTPUT = 4096
+MAX_QUESTION_BYTES = 8192
+TYPICAL_OUTPUT_TOKENS = 512
+
+_FENCE_RE = re.compile(r"^[ \t]*`{3,}")
+_SEARCH_RE = re.compile(r"^<{7}[ \t]+SEARCH[ \t]*$")
+_DIVIDER_RE = re.compile(r"^={7}[ \t]*$")
+_REPLACE_RE = re.compile(r"^>{7}[ \t]+REPLACE[ \t]*$")
+_MARKER_PREFIX_RE = re.compile(r"^(?:<{7}|>{7})")
+_PATH_PREFIX_RE = re.compile(
+    r"^(?:#{1,6}[ \t]+|[-*][ \t]+|\d+\.[ \t]+)*(?:(?:file|path|文件|路径)[ \t]*[:：][ \t]*)?",
+    re.IGNORECASE,
+)
+_BARE_NAMES = frozenset({"Makefile", "Dockerfile", "GNUmakefile", "Justfile", "Procfile", "Rakefile"})
+
+
+@dataclass(frozen=True)
+class PatchHunk:
+    path: str
+    old_lines: tuple[str, ...]
+    new_lines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FilePatch:
+    path: Path
+    display: str
+    before: str
+    after: str
+    diff: str
+    matches: int
+    params: EditParams
+    added: int = 0
+    removed: int = 0
+
+
+@dataclass(frozen=True)
+class PatchPlan:
+    ok: bool
+    has_blocks: bool
+    changes: tuple[FilePatch, ...] = ()
+    diff: str = ""
+    code: str = ""
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class AppliedPatch:
+    changes: tuple[FilePatch, ...]
+    diff: str
+
+
+@dataclass(frozen=True)
+class Consultation:
+    target: ProviderConfig
+    question: str
+    ceiling: float
+    typical_cost: float = 0.0
+    question_bytes: int = 0
+    estimated_input_tokens: int = 0
+    whole_window_ceiling: float = 0.0
+
+
+@dataclass(frozen=True)
+class Advice:
+    text: str
+    cost: float | None
+    patch: PatchPlan = PatchPlan(False, False)
+
+
+def _sensitive(text: str) -> bool:
+    return bool(
+        redact(text) != text
+        or find_secret(text)
+        or re.search(r"(?i)\b(?:bearer\s+\S+|(?:authorization|cookie|x-api-key)\s*:)", text)
+    )
+
+
+def _extract_path_header(line: str) -> str | None:
+    """Recognize standalone relative file path headers without mistaking prose sentences for paths."""
+    cleaned = _PATH_PREFIX_RE.sub("", line.strip()).strip()
+    cleaned = cleaned.rstrip(":：").strip()
+    for wrapper in ("**", "`", '"', "'"):
+        if len(cleaned) >= 2 * len(wrapper) and cleaned.startswith(wrapper) and cleaned.endswith(wrapper):
+            cleaned = cleaned[len(wrapper) : -len(wrapper)].strip()
+    cleaned = cleaned.rstrip(":：").strip()
+    if not cleaned or len(cleaned) > 240 or "://" in cleaned:
+        return None
+    if any(ch.isspace() or ch in '`<>|*?"\0' for ch in cleaned):
+        return None
+    if cleaned.startswith(("-", "#")):
+        return None
+    has_sep = "/" in cleaned or "\\" in cleaned
+    has_ext = bool(re.search(r"\.[A-Za-z0-9_+-]{1,12}$", cleaned))
+    base = cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    if not (has_sep or has_ext or base in _BARE_NAMES):
+        return None
+    return cleaned
+
+
+def parse_patch(text: str) -> tuple[tuple[PatchHunk, ...], str]:
+    """Parse Aider-style SEARCH/REPLACE blocks; fail closed if any marker is unclosed or unanchored."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    has_marker = any(
+        _SEARCH_RE.match(line) or _REPLACE_RE.match(line) or _MARKER_PREFIX_RE.match(line) for line in lines
+    )
+    if not has_marker:
+        return (), ""
+
+    hunks: list[PatchHunk] = []
+    current_path: str | None = None
+    state = "outside"
+    old_lines: list[str] = []
+    new_lines: list[str] = []
+
+    for line in lines:
+        if state == "outside":
+            if _SEARCH_RE.match(line):
+                if not current_path:
+                    return (), "结构化补丁缺少目标文件路径，未修改文件。"
+                state = "search"
+                old_lines = []
+                new_lines = []
+                continue
+            if _REPLACE_RE.match(line) or _MARKER_PREFIX_RE.match(line):
+                return (), "结构化补丁起止标记不匹配，未修改文件。"
+            if not line.strip() or _FENCE_RE.match(line):
+                continue
+            header = _extract_path_header(line)
+            if header is not None:
+                current_path = header
+        elif state == "search":
+            if _DIVIDER_RE.match(line):
+                state = "replace"
+            elif _SEARCH_RE.match(line) or _REPLACE_RE.match(line) or _MARKER_PREFIX_RE.match(line):
+                return (), "结构化补丁缺少 ======= 分隔线，未修改文件。"
+            else:
+                old_lines.append(line)
+        elif state == "replace":
+            if _REPLACE_RE.match(line):
+                assert current_path is not None
+                hunks.append(PatchHunk(current_path, tuple(old_lines), tuple(new_lines)))
+                state = "outside"
+            elif _SEARCH_RE.match(line) or _MARKER_PREFIX_RE.match(line):
+                return (), "结构化补丁缺少 >>>>>>> REPLACE 结束标记，未修改文件。"
+            else:
+                new_lines.append(line)
+
+    if state != "outside" or not hunks:
+        return (), "结构化补丁未正常闭合，未修改文件。"
+    return tuple(hunks), ""
+
+
+def strip_patch_blocks(text: str) -> str:
+    """Remove structured SEARCH/REPLACE blocks and their path/fence wrappers, keeping surrounding prose."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    kept: list[str] = []
+    idx, total = 0, len(lines)
+    while idx < total:
+        line = lines[idx]
+        if not _SEARCH_RE.match(line):
+            kept.append(line)
+            idx += 1
+            continue
+        popped_fence = False
+        if kept and not kept[-1].strip():
+            kept.pop()
+        for _ in range(2):
+            if kept and not popped_fence and _FENCE_RE.match(kept[-1]):
+                kept.pop()
+                popped_fence = True
+            elif kept and _extract_path_header(kept[-1]) is not None:
+                kept.pop()
+        idx += 1
+        while idx < total and not _REPLACE_RE.match(lines[idx]):
+            idx += 1
+        if idx < total:
+            idx += 1
+        if popped_fence and idx < total and _FENCE_RE.match(lines[idx]):
+            idx += 1
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    return cleaned
+
+
+def _diff_counts(diff: str) -> tuple[int, int]:
+    added = sum(1 for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in diff.splitlines() if line.startswith("-") and not line.startswith("---"))
+    return added, removed
+
+
+def _validate_semantic_change(path: Path, before: str, after: str, display: str) -> tuple[str, str] | None:
+    """Reject newline-only, whitespace-only, comment-only (unchanged Python AST), or syntax-breaking patches."""
+    before_lf = before.replace("\r\n", "\n")
+    after_lf = after.replace("\r\n", "\n")
+    if before_lf == after_lf:
+        return "no_change", f"{display}：补丁仅改变换行符或无实质变化，未修改文件。"
+
+    diagnostic = _syntax_diagnostic(path, after, display)
+    if diagnostic is not None and _syntax_diagnostic(path, before, display) is None:
+        return "syntax_error", f"{display}：补丁引入语法错误（{diagnostic}），未修改文件。"
+
+    suffix = path.suffix.lower()
+    if suffix == ".py":
+        try:
+            before_tree = ast.parse(before_lf, filename=display)
+            after_tree = ast.parse(after_lf, filename=display)
+        except (SyntaxError, ValueError):
+            before_tree = after_tree = None
+        if before_tree is not None and after_tree is not None:
+            if ast.dump(before_tree, include_attributes=False) == ast.dump(after_tree, include_attributes=False):
+                return "ast_unchanged", f"{display}：补丁仅修改注释或空白格式，未改变可执行逻辑，未修改文件。"
+        return None
+
+    if suffix == ".json":
+        try:
+            if json.loads(before_lf) == json.loads(after_lf):
+                return "no_change", f"{display}：补丁仅调整空白格式，JSON 数据未变化，未修改文件。"
+        except json.JSONDecodeError:
+            pass
+        return None
+
+    before_tokens = [line.strip() for line in before_lf.splitlines() if line.strip()]
+    after_tokens = [line.strip() for line in after_lf.splitlines() if line.strip()]
+    if before_tokens == after_tokens:
+        return "no_change", f"{display}：补丁仅修改空白字符，未改变有效内容，未修改文件。"
+    return None
+
+
+def _resolve_file_items(before: str, display: str, hunks: list[PatchHunk]) -> EditParams:
+    """Convert line-oriented SEARCH/REPLACE hunks into verified EditItems with clean line deletion and EOF support."""
+    current = before
+    items: list[EditItem] = []
+    for hunk in hunks:
+        if not hunk.old_lines or not any(line for line in hunk.old_lines) and len(hunk.old_lines) == 0:
+            raise ToolFailure("invalid_patch", f"{display}：SEARCH 原文块不能为空。")
+        old_nl = "".join(line + "\n" for line in hunk.old_lines)
+        new_nl = "".join(line + "\n" for line in hunk.new_lines)
+        candidate = EditItem(old_text=old_nl, new_text=new_nl)
+        try:
+            current, _, _, _, _ = EditFile._replace_one(current, candidate)
+            items.append(candidate)
+            continue
+        except ToolFailure as exc:
+            if exc.code != "match_count" or exc.details.get("matches") != 0:
+                raise
+        old_raw = "\n".join(hunk.old_lines)
+        if not old_raw:
+            raise ToolFailure("invalid_patch", f"{display}：SEARCH 原文块不能为空。")
+        fallback = EditItem(old_text=old_raw, new_text="\n".join(hunk.new_lines))
+        current, _, _, _, _ = EditFile._replace_one(current, fallback)
+        items.append(fallback)
+    return EditParams(path=display, edits=items)
+
+
+def _check_edit_permission(registry: ToolRegistry, edit_tool: EditFile, params: EditParams) -> Decision | None:
+    """Enforce plan mode, protected files, workspace boundaries, and explicit deny rules."""
+    try:
+        operation = registry.permissions.operation(edit_tool, params, typed=False)
+    except SecurityError as exc:
+        return Decision("deny", exc.code, str(exc))
+    decision = registry.permissions.decide(operation, read_only=False)
+    return decision if decision.action == "deny" else None
+
+
+def inspect_patch(registry: ToolRegistry | None, text: str) -> PatchPlan:
+    """Validate structured SEARCH/REPLACE blocks purely in memory without touching files on disk."""
+    hunks, parse_error = parse_patch(text)
+    if parse_error:
+        return PatchPlan(False, True, code="invalid_patch", reason=parse_error)
+    if not hunks:
+        return PatchPlan(False, False)
+    if registry is None:
+        return PatchPlan(False, True, code="no_registry", reason="当前会话未挂载工具注册表，无法校验补丁。")
+    edit_tool = registry.get("edit_file")
+    if not isinstance(edit_tool, EditFile):
+        return PatchPlan(False, True, code="edit_unavailable", reason="当前会话未启用文件编辑工具，无法应用补丁。")
+    if "edit_file" in registry.forbidden:
+        return PatchPlan(False, True, code="subagent_forbidden", reason="当前会话禁止使用文件编辑工具。")
+
+    grouped: dict[Path, tuple[str, list[PatchHunk]]] = {}
+    for hunk in hunks:
+        try:
+            resolved = edit_tool.path(hunk.path)
+        except ToolFailure as exc:
+            return PatchPlan(False, True, code=exc.code, reason=f"{hunk.path}：{exc}")
+        display = edit_tool.display(resolved)
+        entry = grouped.get(resolved)
+        if entry is None:
+            grouped[resolved] = (display, [hunk])
+        else:
+            entry[1].append(hunk)
+
+    changes: list[FilePatch] = []
+    diffs: list[str] = []
+    for path, (display, file_hunks) in grouped.items():
+        for hunk in file_hunks:
+            if problem := placeholder_problem("\n".join(hunk.new_lines)):
+                return PatchPlan(False, True, code="secret_placeholder", reason=f"{display}：{problem}")
+        probe_items = [
+            EditItem(
+                old_text="\n".join(h.old_lines) or "\n",
+                new_text="\n".join(h.new_lines),
+            )
+            for h in file_hunks
+        ]
+        denied = _check_edit_permission(registry, edit_tool, EditParams(path=display, edits=probe_items))
+        if denied is not None:
+            return PatchPlan(False, True, code=denied.code, reason=f"{display}：{denied.reason}")
+        if not path.exists():
+            return PatchPlan(False, True, code="not_found", reason=f"{display}：目标文件不存在，未修改文件。")
+        if path.is_dir():
+            return PatchPlan(False, True, code="is_directory", reason=f"{display}：目标是目录，不能作为文本文件编辑。")
+        try:
+            before = read_text(path)
+        except UnicodeError:
+            return PatchPlan(False, True, code="encoding_error", reason=f"{display}：文件不是 UTF-8 文本。")
+        except ToolFailure as exc:
+            return PatchPlan(False, True, code=exc.code, reason=f"{display}：{exc}")
+        except OSError as exc:
+            return PatchPlan(False, True, code="os_error", reason=f"{display}：读取失败（{exc.strerror or exc}）。")
+
+        try:
+            params = _resolve_file_items(before, display, file_hunks)
+            after, count, _, _ = EditFile._replace(before, params)
+        except ToolFailure as exc:
+            return PatchPlan(False, True, code=exc.code, reason=f"{display}：{exc}")
+
+        denied = _check_edit_permission(registry, edit_tool, params)
+        if denied is not None:
+            return PatchPlan(False, True, code=denied.code, reason=f"{display}：{denied.reason}")
+
+        semantic_error = _validate_semantic_change(path, before, after, display)
+        if semantic_error is not None:
+            code, reason = semantic_error
+            return PatchPlan(False, True, code=code, reason=reason)
+
+        diff = unified_diff(before, after, display)
+        added, removed = _diff_counts(diff)
+        changes.append(FilePatch(path, display, before, after, diff, count, params, added, removed))
+        if diff:
+            diffs.append(diff)
+
+    return PatchPlan(True, True, tuple(changes), "\n".join(diffs))
+
+
+async def apply_patch(
+    registry: ToolRegistry | None,
+    plan: PatchPlan,
+    *,
+    checkpoint_label: str = "/expert",
+) -> AppliedPatch:
+    """Atomically apply an already-inspected PatchPlan after re-verifying permissions, hooks, and disk contents."""
+    if not plan.ok or not plan.changes:
+        raise ToolFailure(plan.code or "invalid_patch", plan.reason or "没有可应用的有效补丁。")
+    if registry is None:
+        raise ToolFailure("no_registry", "当前会话未挂载工具注册表。")
+    edit_tool = registry.get("edit_file")
+    if not isinstance(edit_tool, EditFile) or "edit_file" in registry.forbidden:
+        raise ToolFailure("edit_unavailable", "当前会话未启用文件编辑工具。")
+
+    hooks = registry.hooks
+    operations: list[tuple[FilePatch, dict, object]] = []
+    for change in plan.changes:
+        denied = _check_edit_permission(registry, edit_tool, change.params)
+        if denied is not None:
+            raise ToolFailure(denied.code, f"{change.display}：{denied.reason}")
+        raw = change.params.model_dump()
+        operation = registry.permissions.operation(edit_tool, change.params, typed=False)
+        if hooks is not None and hooks.wants("pre_tool_use"):
+            event = hooks.make_tool_event(
+                "pre_tool_use",
+                registry.agent,
+                "edit_file",
+                raw,
+                operation,
+                edit_tool.root,
+                agent_type=registry.agent_type,
+                worktree=registry.worktree,
+                nested=registry.nested,
+            )
+            outcome = await hooks.fire(event)
+            if outcome.rejection is not None:
+                raise ToolFailure("hook_rejected", f"{change.display}：{outcome.rejection[1]}")
+        operations.append((change, raw, operation))
+
+    def write_all() -> None:
+        for change in plan.changes:
+            resolved = edit_tool.path(change.display)
+            if resolved != change.path or not change.path.is_file():
+                raise ToolFailure("target_changed", f"{change.display}：目标路径在预览后发生变化，未写入。")
+            current = read_text(change.path)
+            if current != change.before:
+                raise ToolFailure("stale_preview", f"{change.display}：文件在预览后已被改动，请重新获取或核对补丁。")
+
+        if edit_tool.checkpoints is not None and edit_tool.checkpoints.turn is None:
+            edit_tool.checkpoints.begin(f"{checkpoint_label}:{uuid4().hex[:8]}")
+
+        written: list[FilePatch] = []
+        try:
+            for change in plan.changes:
+                edit_tool._before_write(change.path)
+                atomic_write(change.path, change.after)
+                written.append(change)
+                edit_tool.state.record(change.path)
+        except Exception:
+            for prev in reversed(written):
+                try:
+                    atomic_write(prev.path, prev.before)
+                    edit_tool.state.record(prev.path)
+                except OSError:
+                    pass
+            raise
+
+    await file_io(write_all)
+
+    if hooks is not None and hooks.wants("post_tool_use"):
+        for change, raw, operation in operations:
+            result = ToolResult(
+                "expert",
+                "edit_file",
+                f"已修改 {change.display}：替换 {change.matches} 处。",
+                details={"path": str(change.path), "matches": change.matches, "diff": change.diff},
+            )
+            event = hooks.make_tool_event(
+                "post_tool_use",
+                registry.agent,
+                "edit_file",
+                raw,
+                operation,
+                edit_tool.root,
+                result,
+                agent_type=registry.agent_type,
+                worktree=registry.worktree,
+                nested=registry.nested,
+            )
+            await hooks.fire(event)
+
+    return AppliedPatch(plan.changes, plan.diff)
+
+
+async def rollback_patch(registry: ToolRegistry | None, applied: AppliedPatch) -> None:
+    """Restore every touched file to its pre-apply snapshot if untouched since apply."""
+    if registry is None:
+        raise ToolFailure("no_registry", "当前会话未挂载工具注册表。")
+    edit_tool = registry.get("edit_file")
+    if not isinstance(edit_tool, EditFile) or "edit_file" in registry.forbidden:
+        raise ToolFailure("edit_unavailable", "当前会话未启用文件编辑工具。")
+
+    for change in applied.changes:
+        denied = _check_edit_permission(registry, edit_tool, change.params)
+        if denied is not None:
+            raise ToolFailure(denied.code, f"{change.display}：{denied.reason}")
+
+    def restore_all() -> None:
+        for change in applied.changes:
+            resolved = edit_tool.path(change.display)
+            if resolved != change.path or not change.path.is_file():
+                raise ToolFailure("target_changed", f"{change.display}：目标路径已变化，无法自动回滚。")
+            current = read_text(change.path)
+            if current != change.after:
+                raise ToolFailure("stale_rollback", f"{change.display}：应用补丁后文件又发生了其他修改，未覆盖。")
+
+        restored: list[FilePatch] = []
+        try:
+            for change in reversed(applied.changes):
+                atomic_write(change.path, change.before)
+                restored.append(change)
+                edit_tool.state.record(change.path)
+        except Exception:
+            for prev in reversed(restored):
+                try:
+                    atomic_write(prev.path, prev.after)
+                    edit_tool.state.record(prev.path)
+                except OSError:
+                    pass
+            raise
+
+    await file_io(restore_all)
+
+
+async def verify_patch(command: str, registry: ToolRegistry | None) -> CommandRun:
+    """Run a user-typed local verification command without ever executing text supplied by the remote expert."""
+    cleaned = command.strip()
+    if not cleaned:
+        return CommandRun("", "", None, "请先填写本机复验命令（例如 pytest -q tests/test_x.py）。")
+    if registry is None:
+        return CommandRun(cleaned, "", None, "当前会话未挂载工具注册表。")
+    if registry.permissions.mode == "plan":
+        return CommandRun(cleaned, "", None, "计划模式不允许运行复验命令。")
+    return await run_user_command(cleaned, registry)
+
+
+def prepare(target: ProviderConfig, question: str) -> Consultation:
+    question_bytes = len(question.encode("utf-8"))
+    if not question.strip() or question_bytes > MAX_QUESTION_BYTES:
+        raise ValueError("请填写问题，连同片段最多 8 KiB。")
+    if _sensitive(question):
+        raise ValueError("问题中可能包含凭据，请移除后再预览。")
+    if any(not c.isprintable() and c not in "\n\t" for c in question):
+        raise ValueError("问题含不可见字符，请删除后再预览。")
+    anthropic = target.protocol == "anthropic-messages"
+    env = "ANTHROPIC_BASE_URL" if anthropic else "OPENAI_BASE_URL"
+    url = (
+        target.base_url
+        or os.environ.get(env)
+        or ("https://api.anthropic.com" if anthropic else "https://api.openai.com/v1")
+    )
+    if not re.fullmatch(r"https?://[a-zA-Z0-9.\-:\[\]]+(?:/[\w./~-]*)?", url, re.ASCII):
+        raise ValueError("专家服务地址不合法，请使用无查询参数和凭据的 HTTPS 地址。")
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        raise ValueError("请检查专家服务的地址与端口。") from None
+    if not parsed.hostname or (parsed.scheme != "https" and not is_loopback_url(url)):
+        raise ValueError("远程专家必须使用 HTTPS。")
+    if any(not s.isprintable() or _sensitive(s) for s in (target.name, target.model, url)):
+        raise ValueError("专家配置含敏感内容或不可见字符。")
+    info = target.catalog
+    if not info or not info.priced or not info.context_window or info.context_window < 0:
+        raise ValueError("缺少专家价格或窗口信息，请在提供商配置中核对 catalog_model。")
+    rates = [info.input_price, info.cache_read_price, info.cache_write_price, info.output_price]
+    if any(not math.isfinite(v) or v < 0 for v in rates if v is not None):
+        raise ValueError("专家价格无效，无法核算费用。")
+    # Bound input cost by the actual <= 8 KiB outgoing payload (1 UTF-8 byte >= 1 BPE base token + framing slack)
+    # rather than alarming the user with a multi-hundred-thousand-token catalog context window estimate.
+    output = min(MAX_OUTPUT, target.max_output_tokens, info.max_output_tokens or MAX_OUTPUT)
+    max_input_rate = max(v for v in rates[:3] if v is not None)
+    est_input = min(info.context_window, estimate_text(INSTRUCTIONS) + estimate_text(question) + 32)
+    payload_bytes = len(INSTRUCTIONS.encode("utf-8")) + question_bytes
+    bounded_input = min(info.context_window, max(est_input, payload_bytes + 128))
+    ceiling = bounded_input * max_input_rate + output * info.output_price
+    typical_cost = min(ceiling, est_input * info.input_price + min(TYPICAL_OUTPUT_TOKENS, output) * info.output_price)
+    whole_window_ceiling = max_input_rate * info.context_window + output * info.output_price
+    config = replace(
+        target,
+        base_url=url,
+        max_output_tokens=output,
+        stream_usage=True,
+        max_retries=0,
+        prompt_cache=False,
+        include_encrypted_reasoning=False,
+        thinking=None,
+        headers=dict(target.headers),
+    )
+    return Consultation(
+        config,
+        question,
+        ceiling,
+        typical_cost=typical_cost,
+        question_bytes=question_bytes,
+        estimated_input_tokens=est_input,
+        whole_window_ceiling=whole_window_ceiling,
+    )
+
+
+async def ask_expert(conversation, request: Consultation) -> Advice:
+    """Consume one approved request. No session history, attached files or tool definitions."""
+    if conversation.expert_cost_unknown:
+        raise ProviderError("上一次咨询费用未知，本次会话已停止专家请求。")
+    from openai import DefaultAsyncHttpxClient
+
+    sent = False
+    usage = Usage()
+    target = request.target
+    question = Message("user", (ContentBlock("text", request.question),))
+
+    async def guard(outgoing):
+        nonlocal sent
+        if sent or outgoing.method != "POST":
+            raise ProviderError("专家咨询不允许重试或重定向。")
+        sent = True
+
+    try:
+        async with DefaultAsyncHttpxClient(
+            follow_redirects=False, trust_env=False, event_hooks={"request": [guard]}
+        ) as http:
+            provider = create_provider(target, http_client=http)
+            try:
+                events = stream(provider, [question], INSTRUCTIONS, allow_tools=False, limits=conversation.run_budget)
+                async with asyncio.timeout(target.timeout), aclosing(events):
+                    async for event in events:
+                        if isinstance(event, Completed):
+                            usage = event.usage
+                            if event.message.tool_calls or event.stop_reason not in {"stop", "completed", "end_turn"}:
+                                raise ProviderError("专家未返回完整文字。")
+                            text = redact(event.answer).strip()
+                            if not text or find_secret(text):
+                                raise ProviderError("未收到可用的建议。")
+                            patch = await file_io(inspect_patch, conversation.registry, text)
+                            return Advice(text, request_cost(usage, target.catalog), patch)
+            finally:
+                await provider.close()
+    except Exception as exc:
+        if isinstance(exc, ProviderError) and exc.code == "budget_exhausted":
+            raise
+        raise ProviderError("咨询失败，请检查服务、预算及模型配置。未自动重试。") from None
+    finally:
+        if sent:
+            conversation.record_expert_usage(usage, target.catalog)
+    raise ProviderError("没有收到完整的专家回复。")
