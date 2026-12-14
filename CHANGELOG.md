@@ -22,6 +22,7 @@
 
 ### 修复
 
+- 修复无头 `-p` 模式下系统提示与文件工具描述未区分交互状态与工具作用域（导致 `bypassPermissions` 下处理工作目录外系统任务时模型自我设限或等待不存在的用户确认）、OpenAI Responses 与 Chat Completions 流内 `server_error` / `rate_limit_exceeded` 事件未触发自动重试，以及 `general` / `Fork` 子 Agent 缺少默认轮数与 Token 失控上限和 `-p --output-format stream-json` 在运行期及 `SIGTERM` 取消时漏记子 Agent 用量统计的问题。
 - 修复 `PlanEntry` 与恢复会话消息中的 Markdown 行内代码未应用 `MARKDOWN_THEME`，导致浅色与深色终端背景上均出现纯黑底色块的问题。
 - 修复终端缩放或设置外部 `COLUMNS` 环境变量时历史滚动区重排宽度失真，以及工具与思考混合轮次历史转录偶发漏渲染的问题。
 - 修复 Linux `bubblewrap` 与 macOS `Seatbelt` 沙箱在嵌套 `deny_read` 与符号链接路径下的遮蔽顺序问题，以及凭据管理器后端运行期异常时的前置健康检测。

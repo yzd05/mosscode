@@ -278,16 +278,60 @@ def _errors(name: str) -> tuple[type, ...]:
 
 
 RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
-RETRYABLE_BODY_TYPES = {"overloaded_error", "api_error", "rate_limit_error"}
+RETRYABLE_BODY_TYPES = {
+    "overloaded_error",
+    "api_error",
+    "rate_limit_error",
+    "rate_limit_exceeded",
+    "server_error",
+}
+
+
+class _RetryableStreamError(ProviderError):
+    """Transient SSE error raised before visible output is committed so SDKProvider.stream can retry."""
+
+    def __init__(self, retry_kind: str, message: str) -> None:
+        super().__init__(message)
+        self.retry_kind = retry_kind
 
 
 def _body_type(exc) -> str | None:
     body = getattr(exc, "body", None)
     error = body.get("error", body) if isinstance(body, dict) else None
-    return error.get("type") if isinstance(error, dict) else None
+    if not isinstance(error, dict):
+        return None
+    kind = error.get("type") or error.get("code")
+    return kind if isinstance(kind, str) else None
+
+
+def _stream_error_kind(event: Any) -> str | None:
+    event_type = getattr(event, "type", None)
+    if event_type == "error":
+        err = getattr(event, "error", None)
+        kind = getattr(event, "code", None) or getattr(err, "type", None) or getattr(err, "code", None)
+        if not kind and isinstance(err, dict):
+            kind = err.get("type") or err.get("code")
+        return kind if isinstance(kind, str) else None
+    if event_type == "response.failed":
+        err = getattr(getattr(event, "response", None), "error", None)
+        kind = getattr(err, "type", None) or getattr(err, "code", None)
+        if not kind and isinstance(err, dict):
+            kind = err.get("type") or err.get("code")
+        return kind if isinstance(kind, str) else None
+    return None
+
+
+def _body_retry_label(kind: str) -> str:
+    if kind == "overloaded_error":
+        return "服务过载"
+    if kind in {"rate_limit_error", "rate_limit_exceeded"}:
+        return "服务限流"
+    return "服务流返回临时错误"
 
 
 def _retry_reason(exc) -> str | None:
+    if isinstance(exc, _RetryableStreamError) and exc.retry_kind in RETRYABLE_BODY_TYPES:
+        return _body_retry_label(exc.retry_kind)
     if isinstance(exc, _errors("APITimeoutError")):
         return "请求超时"
     if isinstance(exc, _errors("APIConnectionError")):
@@ -295,8 +339,8 @@ def _retry_reason(exc) -> str | None:
     if isinstance(exc, _errors("APIStatusError")):
         if exc.status_code in RETRYABLE_STATUS or exc.status_code >= 500:
             return "服务限流" if exc.status_code == 429 else f"服务暂时不可用（HTTP {exc.status_code}）"
-    if isinstance(exc, _errors("APIError")) and _body_type(exc) in RETRYABLE_BODY_TYPES:
-        return "服务过载" if _body_type(exc) == "overloaded_error" else "服务流返回临时错误"
+    if isinstance(exc, _errors("APIError")) and (kind := _body_type(exc)) in RETRYABLE_BODY_TYPES:
+        return _body_retry_label(kind)
     return None
 
 
@@ -415,6 +459,8 @@ def _prompt_cache_key(model: str, stable: str, tools_payload: Any) -> str:
 
 
 def _safe_error(exc) -> ProviderError:
+    if isinstance(exc, _RetryableStreamError):
+        return ProviderError(str(exc), code=exc.code)
     if isinstance(exc, ProviderError):
         return exc
     if isinstance(exc, _errors("APIError")) and _context_overflow(exc):
@@ -645,6 +691,9 @@ class AnthropicProvider(SDKProvider):
                 elif event.type == "message_stop":
                     ended = True
                 elif event.type == "error":
+                    kind = _stream_error_kind(event)
+                    if kind in RETRYABLE_BODY_TYPES:
+                        raise _RetryableStreamError(kind, "Anthropic 服务流返回错误。")
                     raise ProviderError("Anthropic 服务流返回错误。")
             if not ended:
                 raise ProviderError("Anthropic 流在完成信号前中断，请重新发送。")
@@ -792,6 +841,9 @@ class ResponsesProvider(SDKProvider):
                 elif event.type == "response.incomplete" and _incomplete_reason(event.response) == "max_output_tokens":
                     final, stop = event.response, "max_tokens"
                 elif event.type in {"error", "response.failed", "response.incomplete"}:
+                    kind = _stream_error_kind(event)
+                    if kind in RETRYABLE_BODY_TYPES:
+                        raise _RetryableStreamError(kind, "Responses 请求失败或回复不完整，请检查服务与输出预算。")
                     raise ProviderError("Responses 请求失败或回复不完整，请检查服务与输出预算。")
                 elif event.type == "response.completed":
                     final, stop = event.response, "completed"

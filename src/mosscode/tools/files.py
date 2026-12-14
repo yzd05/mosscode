@@ -168,7 +168,7 @@ class ReadFile(FileTool):
         f"超过 {LINE_LIMIT} 字符的行会截断，单页还有字节上限并会提示下一页的 offset。"
         "支持代码符号模式：outline=true 仅提取类/函数 AST 符号大纲与 [L起-L止] 行号范围（不计入编辑前必读记录）；"
         "symbol 指定符号名或 Class.method 精确读取该符号的代码段（计入已读记录，可直接修改）。"
-        "项目目录之外的路径需要用户确认。"
+        "工作目录之外的路径受当前权限模式约束（默认需用户确认）。"
         "也能查看图片（PNG、JPEG、GIF、WebP、BMP）：图片附在结果中，offset 和 limit 不起作用。"
     )
     prompt_summary = "读取文本文件或查看图片，支持按行分段、AST 大纲或按符号读取"
@@ -395,7 +395,7 @@ class ReadFile(FileTool):
 
 class WriteFile(FileTool):
     name = "write_file"
-    description = "创建或覆盖 UTF-8 文本文件，自动创建父目录。content 是要写入的完整文件内容。覆盖已有文件前必须先用 read_file 读取。"
+    description = "创建或覆盖工作目录内的 UTF-8 文本文件，自动创建父目录。content 是要写入的完整文件内容。覆盖已有文件前必须先用 read_file 读取。"
     prompt_summary = "创建文件或整体重写文件"
     prompt_guidelines = (
         "write_file 用于新建文件或确有必要的整体重写，优先于 shell 写入；局部修改优先使用可用的精确编辑工具。",
@@ -610,7 +610,7 @@ def _fuzzy_line_match(work: str, old: str, new: str, *, replace_all: bool) -> tu
 class EditFile(FileTool):
     name = "edit_file"
     description = (
-        "将文件中的 old_text 精确替换为 new_text，或通过 edits 一次原子应用多处顺序修改。"
+        "将工作目录内文件中的 old_text 精确替换为 new_text，或通过 edits 一次原子应用多处顺序修改。"
         "默认要求每处恰好匹配一次；replace_all=true 时替换全部匹配。任一处匹配为零次或不唯一时整次调用不修改文件。"
         "编辑前必须先用 read_file 读取。"
     )

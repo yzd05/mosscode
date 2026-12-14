@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..agent import AgentLoop, add_usage
+from ..limits import RunBudget
 from ..messages import Completed, Message, ProviderError, RunStopped, ToolProgress, ToolResult
 from ..permissions import ApprovalRequest, QuestionRequest, stricter
 from ..prompts import git_snapshot, hook_notification
@@ -54,6 +55,8 @@ WORKSPACE_TOOLS = frozenset(
 )
 AUTO_BACKGROUND = 120.0
 MAX_BACKGROUND = 4
+DEFAULT_SUBAGENT_MAX_TURNS = 50
+DEFAULT_SUBAGENT_MAX_TOKENS = 1_500_000
 FORK_PLACEHOLDER = "已在后台分出 Fork 处理。"
 FORK_DIRECTIVE = """<fork-directive>
 你是从上面的对话中分出的 Fork 子 Agent，在后台独立完成下面的任务，你的回复不会直接给用户看。
@@ -201,10 +204,15 @@ class SubAgents:
         *,
         auto_background: float = AUTO_BACKGROUND,
         max_background: int = MAX_BACKGROUND,
+        max_turns: int = DEFAULT_SUBAGENT_MAX_TURNS,
+        max_tokens: int = DEFAULT_SUBAGENT_MAX_TOKENS,
     ):
         self.conversation = conversation
         self.catalog = catalog if catalog is not None else AgentCatalog()
         self.auto_background = auto_background
+        self.max_turns = max_turns
+        self.max_tokens = max_tokens
+        self.on_usage: Callable[[Task, object, object], None] | None = None
         self.on_approval: Callable[[ApprovalRequest], None] | None = None
         self.on_approval_settled: Callable[[str], None] | None = None
         self.tasks = TaskManager(max_background=max_background)
@@ -272,14 +280,25 @@ class SubAgents:
         """Usage goes to the task and the session; messages to the sub-agent's own transcript."""
         main = self.main
 
-        def counted(usage) -> None:
+        def counted(usage, side: bool = False) -> None:
             price = price_of(loop.provider)
-            task.usage = add_usage(task.usage, usage, price)
-            main.total_usage = add_usage(main.total_usage, usage, price)
+            task.usage = add_usage(task.usage, usage, price, side=side)
+            main.total_usage = add_usage(main.total_usage, usage, price, side=side, main_turn=False)
             self.tasks.changed(task)
+            if self.on_usage is not None:
+                self.on_usage(task, usage, main.total_usage)
 
         loop.on_usage = counted
-        loop.run_budget = main.run_budget
+        loop.run_budget = (
+            RunBudget(
+                tokens=self.max_tokens,
+                strict_tokens=False,
+                parent=main.run_budget,
+                label=f"子 Agent {task.id} ",
+            )
+            if self.max_tokens > 0 and task.origin != "skill"
+            else main.run_budget
+        )
         loop.registry.task_id = task.id
         conversation = self.conversation
         session = conversation.session
@@ -355,7 +374,7 @@ class SubAgents:
             registry.session, registry.hooks, registry.worktree = main.registry.session, main.registry.hooks, worktree
             share(main.registry, registry)
         registry.nested = nested
-        turns = min(agent.max_turns or main.max_iterations, main.max_iterations)
+        turns = min(agent.max_turns if agent.max_turns is not None else self.max_turns, main.max_iterations)
         loop = AgentLoop(
             provider,
             agent.prompt,
@@ -390,11 +409,12 @@ class SubAgents:
             state=state.copy() if state is not None else None,
             forbidden=GLOBAL_BAN & set(main.registry.names()),
         )
+        turns = min(self.max_turns, main.max_iterations)
         loop = AgentLoop(
             main.provider,
             "",
             registry,
-            max_iterations=main.max_iterations,
+            max_iterations=turns,
             unknown_limit=main.unknown_limit,
             policies=main.policies,
         )

@@ -145,6 +145,7 @@ def _default_environment(
     *,
     tools_enabled: bool,
     permission_mode: str | None = None,
+    interactive: bool | None = None,
     git: dict | None = None,
     shell: str | None = None,
     today: str | None = None,
@@ -156,6 +157,8 @@ def _default_environment(
     }
     if permission_mode is not None:
         facts["permission_mode"] = permission_mode
+    if interactive is not None:
+        facts["interactive"] = interactive
     if shell is not None:
         facts["shell"] = shell
     if git is not None:
@@ -311,8 +314,16 @@ def unusable_notice(kind: str, final: Completed, attempts: int) -> str:
     return notice + "可以重新发送；反复出现时检查模型或服务的状态。"
 
 
-def add_usage(total: UsageTotals, usage: Usage, price: "ModelInfo | None" = None, *, side: bool = False) -> UsageTotals:
+def add_usage(
+    total: UsageTotals,
+    usage: Usage,
+    price: "ModelInfo | None" = None,
+    *,
+    side: bool = False,
+    main_turn: bool = True,
+) -> UsageTotals:
     cost = request_cost(usage, price)
+    keep_last = side or not main_turn
     return UsageTotals(
         input_tokens=total.input_tokens + (usage.input_tokens or 0),
         output_tokens=total.output_tokens + (usage.output_tokens or 0),
@@ -328,11 +339,11 @@ def add_usage(total: UsageTotals, usage: Usage, price: "ModelInfo | None" = None
         side_requests=total.side_requests + side,
         side_input_tokens=total.side_input_tokens + side * (usage.input_tokens or 0),
         side_cached_input_tokens=total.side_cached_input_tokens + side * (usage.cached_input_tokens or 0),
-        last_input_tokens=total.last_input_tokens if side else usage.input_tokens,
-        last_cached_input_tokens=total.last_cached_input_tokens if side else usage.cached_input_tokens,
+        last_input_tokens=total.last_input_tokens if keep_last else usage.input_tokens,
+        last_cached_input_tokens=total.last_cached_input_tokens if keep_last else usage.cached_input_tokens,
         active_model_requests=(
             total.active_model_requests
-            if side
+            if keep_last
             else ((0 if total.active_model_requests is None else total.active_model_requests) + 1)
         ),
     )
@@ -676,10 +687,12 @@ class AgentLoop:
             if definitions
             else (self.registry.permissions.root if self.registry is not None else Path.cwd())
         )
+        interactive = getattr(self.registry.permissions, "interactive", None) if self.registry is not None else None
         return self.policies.environment(
             root,
             tools_enabled=self.registry is not None,
             permission_mode=self._env_permission_mode(),
+            interactive=interactive,
             git=self.git,
             shell=self.policies.shell_label(self.registry),
             today=self.session_date,
@@ -916,7 +929,7 @@ class AgentLoop:
     def _usage(self, usage, side: bool = False):
         self.total_usage = add_usage(self.total_usage, usage, price_of(self.provider), side=side)
         if self.on_usage is not None:
-            self.on_usage(usage)
+            self.on_usage(usage, side)
 
     async def _hook(self, name: str, fields: dict) -> tuple[tuple[str, str], ...]:
         if self.hooks is None or not self.hooks.wants(name):

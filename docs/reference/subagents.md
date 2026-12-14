@@ -49,7 +49,7 @@ max_turns: 40
 | `tools` | 工具白名单：列表或逗号分隔的字符串。不写表示主对话的全部工具（L1 的除外） |
 | `disallowed_tools` | 工具黑名单，先于白名单生效 |
 | `model` | 配置中的提供商名称（与 `/model` 的参数相同）；不写或写 `inherit` 使用当前提供商。Claude Code 的模型名 `sonnet`、`opus`、`haiku`、`fable` 和以 `claude-` 开头的名称，没有同名提供商时也使用当前提供商 |
-| `max_turns` | 最多请求模型的次数，正整数；不写时与主对话的 `max_iterations` 相同，写了也不会超过它 |
+| `max_turns` | 最多请求模型的次数，正整数；不写时默认 50，且不会超过主对话的 `max_iterations` |
 | `permission_mode` | `default`、`acceptEdits`、`plan`、`bypassPermissions`，见 [权限](#权限) |
 | `background` | `true` 时这个类型总在后台运行 |
 | `isolation` | `worktree` 时总在独立的 git 工作树中运行，见 [Git 工作树](worktree.md#子-agent-隔离)；缺省 `none` |
@@ -67,7 +67,7 @@ max_turns: 40
 | --- | --- | --- | --- |
 | `explore` | 只读的代码探索：查找实现、理清调用链、了解项目结构 | `plan` | 30 |
 | `plan` | 只读的方案规划：探索后给出分步实现方案 | `plan` | 30 |
-| `general` | 通用，工具与主对话相同，用于过程不必留在主对话中的多步任务 | 继承会话 | 与主对话相同 |
+| `general` | 通用，工具与主对话相同，用于过程不必留在主对话中的多步任务 | 继承会话 | 50 |
 
 在项目或用户目录中写同名文件可以替换它们。`explore` 和 `plan` 以 plan 档位运行，也可以用 `web_fetch` 查资料，每个新的域名照常确认；在 `-p` 无界面模式下后台运行时没有被规则放行的读取返回 `approval_required`，在 TUI 和 ACP 交互会话中照常弹出审批。
 
@@ -142,7 +142,7 @@ max_turns: 40
 - 对话历史，需要时按自己的上下文窗口自动压缩；
 - 文件读取记录：定义式从零开始，编辑文件前要先读取；Fork 从主对话已读文件的记录开始。子 Agent 改过的文件，主对话再次编辑前会被要求重新读取（`stale_read`）；
 - 权限视图，见下；
-- Token 用量：同时计入该任务和本会话的总用量（状态栏、`/status`）。
+- Token 用量：同时计入该任务和本会话的总用量（状态栏、`/status` 与 `-p` 的 `accounting`），单个子 Agent 默认受 50 轮与 150 万 Token 上限保护。
 
 与主对话共享的：提供商连接（未指定 `model` 时）、MCP 连接、Hook、项目根目录、shell 配置和会话目录。隔离在工作树中的子 Agent 以工作树为根目录，只有内置工作区工具，见 [Git 工作树](worktree.md#运行)。
 

@@ -306,6 +306,9 @@ async def _prompt(
         )
         return {"is_error": True} if failed else None
     stream_json = output_format == "stream-json"
+    import asyncio
+    import signal
+    import threading
     from dataclasses import asdict
     from time import monotonic
 
@@ -332,6 +335,7 @@ async def _prompt(
     stopped: RunStopped | None = None
     final = ""
     error: str | None = None
+    cancelled = False
 
     def report(kind, value):
         if kind == "compact":
@@ -344,6 +348,27 @@ async def _prompt(
 
     _background_notices(conversation, report)
     _task_notices(conversation, report)
+    if stream_json:
+        conversation.subagents.on_usage = lambda task, item_usage, total: _emit(
+            {
+                "type": "subagent_usage",
+                "task_id": task.id,
+                "agent_type": task.agent_type,
+                "usage": _usage_dict(item_usage),
+                "requests": total.requests,
+            }
+        )
+    loop = asyncio.get_running_loop()
+    current_task = asyncio.current_task()
+    prev_sigterm = None
+    if (
+        current_task is not None
+        and threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "SIGTERM")
+    ):
+        prev_sigterm = signal.signal(
+            signal.SIGTERM, lambda _signum, _frame: loop.call_soon_threadsafe(current_task.cancel)
+        )
     try:
         try:
             if stream_json:
@@ -438,14 +463,23 @@ async def _prompt(
                         _emit({"type": "files_attached", "entries": list(event.entries)})
         except ProviderError as exc:
             error = str(exc)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            cancelled = True
+            await conversation.cancel_tasks()
         registry = conversation.registry
         total = conversation.total_usage
-        subtype = "error" if error is not None else stopped.reason if stopped else "error"
+        subtype = (
+            "cancelled" if cancelled else ("error" if error is not None else stopped.reason if stopped else "error")
+        )
         result = {
             "type": "result",
             "subtype": subtype,
             "is_error": subtype != "completed",
-            "result": final if subtype == "completed" else error or (stopped.notice if stopped else "没有完整回复。"),
+            "result": (
+                final
+                if subtype == "completed"
+                else ("已取消。" if cancelled else error or (stopped.notice if stopped else "没有完整回复。"))
+            ),
             "num_turns": stopped.iterations if stopped else 0,
             "duration_ms": round((monotonic() - started) * 1000),
             "usage": {
@@ -465,6 +499,9 @@ async def _prompt(
         _emit(result)
         return result
     finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        conversation.subagents.on_usage = None
         await conversation.close()
 
 
@@ -511,6 +548,12 @@ async def _text_prompt(
 
     _background_notices(conversation, report)
     _task_notices(conversation, report)
+    if show_usage:
+        conversation.subagents.on_usage = lambda task, item_usage, _total: print(
+            f"子 Agent {task.id}（{task.agent_type}）· {request_usage_text(item_usage, task.usage.requests)}",
+            file=sys.stderr,
+            flush=True,
+        )
     finish_failed = False
     try:
         await _resume(conversation, resume, report)
@@ -560,6 +603,7 @@ async def _text_prompt(
         print()
         return finish_failed
     finally:
+        conversation.subagents.on_usage = None
         await conversation.close()
 
 
@@ -770,7 +814,7 @@ def run(args: argparse.Namespace) -> None:
                 )
             )
             if result is not None and result["is_error"]:
-                raise SystemExit(1)
+                raise SystemExit(130 if result.get("subtype") == "cancelled" else 1)
         else:
             if resume == "" and conversation.unavailable():
                 from .messages import ProviderError

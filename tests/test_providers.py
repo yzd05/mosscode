@@ -549,3 +549,129 @@ async def test_newest_image_is_kept_even_when_above_byte_budget(monkeypatch):
     assert body.count('"type": "image"') == 1
     assert "old.png\\nold.png（较早的图片已省略）" in body
     assert "new.png（较早的图片已省略）" not in body and data_of(refs[1]) in body
+
+
+@pytest.mark.parametrize(
+    "protocol,cls,good_frames,error_chunks",
+    [
+        (
+            "openai-responses",
+            ResponsesProvider,
+            response_frames,
+            [
+                frame(
+                    "error",
+                    {
+                        "type": "error",
+                        "code": "server_error",
+                        "message": "private-test-key upstream crash",
+                        "param": None,
+                        "sequence_number": 0,
+                    },
+                )
+            ],
+        ),
+        (
+            "openai-responses",
+            ResponsesProvider,
+            response_frames,
+            [
+                frame(
+                    "response.output_item.added",
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "sequence_number": 0,
+                        "item": {"id": "rs_1", "type": "reasoning", "summary": []},
+                    },
+                ),
+                frame(
+                    "response.failed",
+                    {
+                        "type": "response.failed",
+                        "sequence_number": 1,
+                        "response": {
+                            "id": "resp_err",
+                            "created_at": 1,
+                            "object": "response",
+                            "status": "failed",
+                            "model": "custom-model",
+                            "output": [],
+                            "error": {"code": "server_error", "message": "private-test-key internal failure"},
+                        },
+                    },
+                ),
+            ],
+        ),
+        (
+            "openai-chat-completions",
+            ChatCompletionsProvider,
+            chat_frames,
+            [frame("error", {"error": {"type": "server_error", "message": "private-test-key backend 500"}})],
+        ),
+    ],
+)
+async def test_sse_server_error_retries_and_succeeds_without_leaking_details(protocol, cls, good_frames, error_chunks):
+    attempts = 0
+
+    def body():
+        nonlocal attempts
+        attempts += 1
+        return SSEBody(error_chunks if attempts == 1 else good_frames())
+
+    provider, requests, _ = adapter(protocol, cls, body)
+    provider.config = replace(provider.config, max_retries=2)
+    provider.retry_base_delay = 0
+    try:
+        conv = Conversation(provider)
+        events = [e async for e in conv.reply("hello")]
+        retries = [e for e in events if isinstance(e, Retrying)]
+        assert len(requests) == 2 and len(retries) == 1
+        assert retries[0].attempt == 1 and retries[0].reason == "服务流返回临时错误"
+        assert conv.history[-1].text == "你好"
+    finally:
+        await provider.close()
+
+
+async def test_sse_server_error_after_partial_text_does_not_retry_or_commit():
+    partial_then_fail = [
+        frame(
+            "response.output_text.delta",
+            {
+                "type": "response.output_text.delta",
+                "delta": "你",
+                "item_id": "msg_test",
+                "output_index": 0,
+                "content_index": 0,
+                "sequence_number": 0,
+            },
+        ),
+        frame(
+            "response.failed",
+            {
+                "type": "response.failed",
+                "sequence_number": 1,
+                "response": {
+                    "id": "resp_err",
+                    "created_at": 1,
+                    "object": "response",
+                    "status": "failed",
+                    "model": "custom-model",
+                    "output": [],
+                    "error": {"code": "server_error", "message": "private-test-key mid-stream failure"},
+                },
+            },
+        ),
+    ]
+    provider, requests, _ = adapter("openai-responses", ResponsesProvider, lambda: SSEBody(partial_then_fail))
+    provider.config = replace(provider.config, max_retries=2)
+    provider.retry_base_delay = 0
+    try:
+        conv = Conversation(provider)
+        with pytest.raises(ProviderError) as exc:
+            await conv.ask("hello")
+        assert len(requests) == 1
+        assert "private-test-key" not in str(exc.value)
+        assert conv.history == ()
+    finally:
+        await provider.close()

@@ -398,7 +398,7 @@ def agents_report(conversation, name: str = "") -> str:
                 f"{agent.permission_mode or '继承会话'}；本会话实际为 "
                 f"{effective_mode(agent, conversation.registry.permissions.mode)}",
             ),
-            ("最大轮数", str(agent.max_turns) if agent.max_turns else "与主对话相同"),
+            ("最大轮数", str(agent.max_turns) if agent.max_turns else f"默认 {conversation.subagents.max_turns}"),
             ("默认后台", "是" if agent.background else "否"),
             ("隔离", "worktree（在独立的 git 工作树中运行）" if isolated else "无"),
             ("工具白名单", "、".join(agent.tools) or "未限制"),

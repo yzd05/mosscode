@@ -590,3 +590,70 @@ def test_errors_report_is_error_and_exit_one(monkeypatch, capsys, fmt):
 def test_output_format_requires_prompt(monkeypatch, capsys):
     code, _, err, _ = run_cli(monkeypatch, capsys, ["--output-format", "json"])
     assert code == 2 and "--output-format" in err
+
+
+async def test_stream_json_rolls_up_subagent_usage_and_flushes_accounting_on_cancel(tmp_path, capsys):
+    from mosscode.agents import AgentCatalog
+    from mosscode.cli import _prompt
+    from test_subagents import ScriptProvider, agents_dir, write_agent
+
+    project = tmp_path / "project"
+    project.mkdir()
+    write_agent(agents_dir(tmp_path), "worker", "tools: Glob\n", "SUB-STREAM-WORKER")
+    price = ModelInfo("model-a", "openai", None, None, 1e-6, 2e-6, None, None, None)
+
+    def script(messages, system, tools):
+        if "SUB-STREAM-WORKER" in system.stable:
+            return response("子结论", usage=Usage(40, 10))
+        if messages[-1].role == "user":
+            return response(
+                calls=[call("agent", "a1", description="子调查", prompt="调查", agent_type="worker")],
+                usage=Usage(15, 5),
+            )
+        return response("汇总完毕", usage=Usage(25, 5))
+
+    provider = ScriptProvider(script)
+    provider.config = ProviderConfig("a", "openai-responses", "model-a", catalog=price)
+    reg = create_default_registry(project, permission_mode="bypassPermissions", load_permissions=False)
+    conv = Conversation(provider, registry=reg, agents=AgentCatalog.load(project))
+    result = await _prompt(conv, "开始", output_format="stream-json", model="model-a")
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    sub_events = [e for e in events if e["type"] == "subagent_usage"]
+    assert len(sub_events) == 1
+    assert sub_events[0]["agent_type"] == "worker" and sub_events[0]["usage"]["input_tokens"] == 40
+    assert result["subtype"] == "completed" and result["usage"]["requests"] == 3
+    assert result["usage"]["input_tokens"] == 80 and result["usage"]["output_tokens"] == 20
+    assert result["total_cost_usd"] == pytest.approx(80 * 1e-6 + 20 * 2e-6)
+    assert result["accounting"]["missing_cost"] == 0
+
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_child():
+        started.set()
+        await gate.wait()
+        return response("不应到达")
+
+    def hung_script(messages, system, tools):
+        if "SUB-STREAM-WORKER" in system.stable:
+            if len(messages) == 1:
+                return response("先查一次", [call("glob", "g1", pattern="*.py")], Usage(100, 20))
+            return slow_child()
+        return response(
+            calls=[call("agent", "a1", description="慢任务", prompt="调查", agent_type="worker")],
+            usage=Usage(30, 10),
+        )
+
+    hung_provider = ScriptProvider(hung_script)
+    hung_provider.config = ProviderConfig("a", "openai-responses", "model-a", catalog=price)
+    hung_reg = create_default_registry(project, permission_mode="bypassPermissions", load_permissions=False)
+    hung_conv = Conversation(hung_provider, registry=hung_reg, agents=AgentCatalog.load(project))
+    runner = asyncio.create_task(_prompt(hung_conv, "开始", output_format="stream-json", model="model-a"))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    runner.cancel()
+    cancelled = await runner
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert cancelled["subtype"] == "cancelled" and cancelled["is_error"] is True
+    assert lines[-1]["type"] == "result" and lines[-1]["subtype"] == "cancelled"
+    assert lines[-1]["usage"]["input_tokens"] == 130 and lines[-1]["usage"]["output_tokens"] == 30
+    assert lines[-1]["total_cost_usd"] == pytest.approx(130 * 1e-6 + 30 * 2e-6)

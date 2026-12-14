@@ -1026,3 +1026,45 @@ async def test_definition_subagent_receives_frozen_memory_section(tmp_path):
     assert "api-contract" in sub_system and "接口契约说明" in sub_system
     assert "## 子 Agent" not in sub_system
     await conv.close()
+
+
+async def test_subagent_and_fork_turn_and_token_caps_and_parent_usage_isolation(tmp_path):
+    from mosscode.agents.runtime import DEFAULT_SUBAGENT_MAX_TOKENS, DEFAULT_SUBAGENT_MAX_TURNS
+    from mosscode.usage import last_cache_hit_rate
+
+    catalog = AgentCatalog.load(project_of(tmp_path))
+    assert catalog.get("general").max_turns == DEFAULT_SUBAGENT_MAX_TURNS == 50
+
+    write_agent(agents_dir(tmp_path), "uncapped", "", "SUB-UNCAPPED")
+
+    def script(messages, system, tools):
+        if "SUB-UNCAPPED" in system.stable:
+            return response(
+                "继续找",
+                [call("glob", f"g{len(messages)}", pattern="*.txt")],
+                Usage(60, 15, cached_input_tokens=0),
+            )
+        if messages[-1].role == "user":
+            return response(
+                calls=[call("agent", "a1", description="长任务", prompt="找文件", agent_type="uncapped")],
+                usage=Usage(1_000, 20, cached_input_tokens=900),
+            )
+        return response("父级继续完成", usage=Usage(1_200, 30, cached_input_tokens=1_080))
+
+    provider = ScriptProvider(script)
+    conv = conversation(tmp_path, provider, max_iterations=200)
+    assert conv.subagents.max_tokens == DEFAULT_SUBAGENT_MAX_TOKENS
+    conv.subagents.max_tokens = 100
+    fork_task = Task("t-fork", "agent", "fork", "fork", "分身", "p")
+    assert conv.subagents.fork_loop(fork_task).max_iterations == DEFAULT_SUBAGENT_MAX_TURNS
+
+    await drain(conv.reply("开始"))
+    result = tool_results_of(main_requests(provider)[1])[0]
+    assert "[子 Agent 未完成：子 Agent t1 已达到 Token 预算 100]" in result.output
+    assert conv.tasks.get("t1").status == "failed"
+    assert conv.total_usage.requests == 4
+    assert conv.total_usage.input_tokens == 1_000 + 60 + 60 + 1_200
+    assert conv.total_usage.output_tokens == 20 + 15 + 15 + 30
+    assert conv.total_usage.last_input_tokens == 1_200
+    assert last_cache_hit_rate(conv.total_usage) == 90
+    await conv.close()

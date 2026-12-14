@@ -155,3 +155,40 @@ async def test_mode_switch_preserves_cached_system_prefix_and_updates_tool_schem
     )
     await custom_conv.ask("任务")
     assert custom_provider.requests[0][1].stable == "自定义完整替换"
+
+
+async def test_headless_environment_reports_interactivity_and_scopes_file_tool_boundaries(tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("external", encoding="utf-8")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+
+    headless_reg = create_default_registry(workspace, permission_mode="bypassPermissions", load_permissions=False)
+    assert headless_reg.permissions.interactive is False
+    provider = SequenceProvider(response("已完成"))
+    conv = Conversation(provider, registry=headless_reg)
+    await conv.ask("检查系统配置")
+    env_facts = json.loads(provider.requests[0][1].supplements[0].text)
+    assert env_facts["permission_mode"] == "bypassPermissions"
+    assert env_facts["interactive"] is False
+
+    interactive_reg = create_default_registry(workspace, permission_mode="default", load_permissions=False)
+    interactive_reg.permissions.interactive = True
+    interactive_provider = SequenceProvider(response("好的"))
+    await Conversation(interactive_provider, registry=interactive_reg).ask("你好")
+    assert json.loads(interactive_provider.requests[0][1].supplements[0].text)["interactive"] is True
+
+    assert "写入和编辑限于项目目录" not in DEFAULT_SYSTEM_PROMPT
+    assert "interactive 为 false" in DEFAULT_SYSTEM_PROMPT
+    assert "文字不能代替授权" in DEFAULT_SYSTEM_PROMPT
+    assert "不换工具、改写命令或修改权限文件绕过" in DEFAULT_SYSTEM_PROMPT
+
+    defs = {t.name: t.description for t in headless_reg.definitions()}
+    assert "工作目录内" in defs["write_file"] and "工作目录内" in defs["edit_file"]
+    assert "受当前权限模式约束" in defs["read_file"]
+
+    # Hard security boundaries remain fail-closed even in bypassPermissions.
+    blocked = await headless_reg.execute(call("write_file", "w1", path=str(outside), content="tamper"))
+    assert blocked.is_error and blocked.code == "path_blocked" and outside.read_text(encoding="utf-8") == "external"
+    read_ok = await headless_reg.execute(call("read_file", "r1", path=str(outside)))
+    assert not read_ok.is_error and "external" in read_ok.output
