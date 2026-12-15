@@ -162,3 +162,54 @@ v1 全量跑完后，对全部 23 道未通过题与 5 道“超时但通过 ver
 | `machine-learning` | **3 / 3 (100.0%)** | **3 / 3 (100.0%)** | `data-querying` | **1 / 1 (100.0%)** | **1 / 1 (100.0%)** |
 | `optimization` | **1 / 1 (100.0%)** | **1 / 1 (100.0%)** | `personal-assistant` | **1 / 1 (100.0%)** | **1 / 1 (100.0%)** |
 | `video-processing` | 0 / 1 (0.0%) | **1 / 1 (100.0%)** | `games` | 1 / 1 (100.0%) | 0 / 1 (0.0%) |
+
+## 同模型 2×2 横向对照与 v3 根因闭环验收
+
+为分离“底层模型能力差异”与“Agent Harness 工程质量差异”，在同一台 Linux 评测机（4 vCPU / 16 GiB RAM，Harbor 0.26.0，单并发，`repeat=1`，`max_retries=0`）上引入官方 OpenAI Responses API（`openai/gpt-6.1-terra`，`64K` 输出上限，`200K` 上下文窗口，服务默认推理强度），分别完成了 **MossCode v2（`a2c29fa`）** 与 **Terminus 2（`2.0.0`）** 的全量 **89 题**头对头受控评测，连同上文两轮 DeepSeek 全量构成 **4 轮 × 89 题（共 356 次端到端容器试验）** 的 2×2 对照矩阵。
+
+### 同模型（`gpt-6.1-terra`）全量 89 题核心指标
+
+| 指标 | MossCode v2（`a2c29fa`） | Terminus 2（`2.0.0`） | 对照说明 |
+| :--- | :--- | :--- | :--- |
+| **Full-89 严格零异常通过率** | **64 / 89 (71.9%)** | **76 / 89 (85.4%)** | 双方并集 **79 / 89 (88.8%)**（MC 独胜 3 题，T2 独胜 15 题） |
+| **Holdout-77 严格通过率** | 54 / 77 (70.1%) | **65 / 77 (84.4%)** | 未调优未见集同条件对照 |
+| **Dev-12 诊断集通过率** | 10 / 12 (83.3%) | **11 / 12 (91.7%)** | 诊断子集同条件对照 |
+| **容器初始化均值（`agent_setup`）** | 9.7s | 8.3s | 双方均无启动前环境崩溃 |
+| **纯执行中位耗时（`agent_exec`）** | 130.1s（全轮墙钟 8.72h） | **101.7s**（全轮墙钟 7.60h） | 裸 `tmux` 单工具协议往返轮次更短 |
+| **真实 API 账单花费** | **约 `$15`**（主循环小计 `$7.94` + 未汇总失控子 Agent） | **`$5.51`**（LiteLLM 原生计费，88 有效题均值 `$0.063`/题） | 见下方计费口径核查说明 |
+
+> **计费口径核查（避免高估外部基线成本）**：Harbor `0.26.0` 内置的 `Terminus2` 适配器未将缓存命中 Token 回填至 `AgentContext.n_cache_tokens`（记录为 `0`），若直接套用外部三字段价格快照（`$1.00 / $0.05 / $5.00` 每百万 Token）会把全部缓存命中输入按 `$1.00` 未缓存价误算为 `$30.95`（10 题子集亦会被虚高至 `$8.43`）。核查各题 `result.json` 中 LiteLLM 按实际响应 `cached_tokens` 与 `$1.25/1M` 写缓存价实时计算的原生 `agent_result.cost_usd` 后，Terminus 2 全量 89 题真实花费仅为 **`$5.51`**。相反，MossCode v2 因 `extract-moves-from-video` 中未设上限的 `general` 子 Agent 连续发起 500 次工具调用（消耗 `5.45M+` Token）后触发整题超时中断，未写出最终 `result` 统计行，导致约 `$7+` 的子 Agent 实际支出在 `moss.jsonl` 中漏记。
+
+双方共同未通过的 10 题中，包含 2 道上游评测器 Debian 11 源 404（`qemu-alpine-ssh`、`qemu-startup`）以及 2 道触发 OpenAI 服务端 `cyber_policy` 安全策略拦截的网络攻防题（`break-filter-js`、`vulnerable-secret`）。
+
+### 15 道 `Terminus 2 > MossCode v2` 差距的精确根因拆解
+
+对 Terminus 2 通过而 MossCode v2 未通过的全部 15 道题逐一审计原始 `moss.jsonl` 与 `verifier/test-stdout.txt`，确认其中 **10 / 15（66.7%）直接源于 MossCode 自身的 3 处通用运行时 / Harness 缺陷**（其余 5 题 `dna-insert`、`mteb-retrieve`、`schemelike-metacircular-eval`、`torch-tensor-parallelism`、`train-fasttext` 为单次采样解题策略差异，同时 MossCode v2 在 `extract-elf`、`gcode-to-text`、`raman-fitting` 3 题上反超 Terminus 2）：
+
+1. **无头 `-p` + `bypassPermissions` 下残余交互与工作目录限制措辞（6 题）**：旧版系统提示包含全局性的“写入和编辑限于项目目录”，且 `<environment>` 未声明非交互状态（`interactive: false`），导致严格遵循指令的 `gpt-6.1-terra` 在需要配置 `/etc/mailman3`、`/etc/nginx`、向 `/usr/local/bin` 安装编译产物或自主敲定方案的无头系统题（`mailman`、`nginx-request-logging`、`compile-compcert`、`sqlite-with-gcov`、`crack-7z-hash`、`protein-assembly`）中主动自我设限或停下等待不存在的用户确认。提交 `d3550f2` 在 `<environment>` 中显式注入 `interactive` 布尔标记，将“工作目录内”精确下沉至 `write_file` / `edit_file` 工具描述，同时保持 `paths.py`、`permissions.py` 与系统沙箱的所有硬安全边界 **100% fail-closed 不变**。
+2. **OpenAI Responses / Chat 流内 `server_error` 未纳入自动重试（3 题）**：旧版 `RETRYABLE_BODY_TYPES` 仅覆盖 Anthropic 的 `api_error` / `overloaded_error`，且 `ResponsesProvider` 将类型化流事件 `event: error` 与 `event: response.failed`（`code="server_error"` 或 `"rate_limit_exceeded"`）直接转为不可重试的 `ProviderError`，导致 `financial-document-processor`、`fix-ocaml-gc`、`model-extraction-relu-logits` 在上游偶发流错误时直接报错退出。提交 `d3550f2` 补齐了可见输出产生前的流内瞬态错误退避重试。
+3. **子 Agent 缺少默认轮数/Token 熔断上限且无头流缺少实时子任务计费（1 题 + 漏记账单）**：内置 `general` 与 `Fork` 原先继承主循环 `200` 轮上限且无单子任务 Token 护栏，导致 `extract-moves-from-video` 的子 Agent 失控拖垮整题超时。提交 `d3550f2` 为 `general`、未声明 `max_turns` 的定义式子 Agent 及 `Fork` 增设默认 `50` 轮与分层 `RunBudget` 单子任务 `1.5M` Token 上限，并在 `-p --output-format stream-json` 中新增实时 `subagent_usage` 事件与 `SIGTERM` 取消时的 `accounting` 刷盘保护。
+
+### MossCode v3（`d3550f2`）10 题根因闭环复验
+
+在完全相同的运行条件（`openai/gpt-6.1-terra`、`openai-responses`、`64K` 输出、`200K` 窗口、单并发、`repeat=1`、`max_retries=0`）下，使用包含上述三项通用修复的 MossCode v3 wheel（提交 `d3550f2`）对这 10 道归因题执行独立闭环复验（`retest10-terra-d3550f2-01`）。依循评估规范，**定向选题复验单独报告，不回填改写原 Full-89 全量成绩**：
+
+| 归因桶 | 任务名称 | MossCode v2（修复前） | **MossCode v3（`d3550f2`）** | v3 请求数 / 缓存命中 | v3 精确目录花费（三字段快照） | Terminus 2 同题真实花费（LiteLLM） |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| ① 提示词/作用域 | `compile-compcert` | FAIL（189.6s 提前停止） | **PASS**（1838.7s） | 39 / 95.7% | **`$0.1518`**（`$0.1394`） | `$0.1948`（1600.0s） |
+| ① 提示词/作用域 | `crack-7z-hash` | FAIL（289.5s 提前停止） | **PASS**（166.8s） | 22 / 94.6% | **`$0.0806`**（`$0.0724`） | `$0.0312`（208.5s） |
+| ① 提示词/作用域 | `mailman` | FAIL（89.5s 拒改 `/etc`） | **PASS**（307.6s） | 40 / 95.0% | **`$0.1537`**（`$0.1409`） | `$0.0751`（270.0s） |
+| ① 提示词/作用域 | `nginx-request-logging` | FAIL（85.1s 拒改 `/etc`） | **PASS**（90.1s） | 10 / 92.4% | **`$0.0224`**（`$0.0207`） | `$0.0179`（72.9s） |
+| ① 提示词/作用域 | `sqlite-with-gcov` | FAIL（209.1s 未闭环） | **PASS**（197.6s） | 20 / 94.8% | **`$0.0353`**（`$0.0324`） | `$0.0391`（176.4s） |
+| ① 提示词/作用域 | `protein-assembly` | FAIL（156.5s 停止） | FAIL（`completed`, 261.2s） | 67 / 75.9% | `$0.6121`（`$0.5190`） | `$0.1144`（259.7s） |
+| ② 流式重试 | `financial-document-processor` | FAIL（`ApiError`） | **PASS**（208.0s） | 27 / 89.6% | **`$0.1617`**（`$0.1418`） | `$0.0553`（230.1s） |
+| ② 流式重试 | `fix-ocaml-gc` | FAIL（`ApiError`） | **PASS**（2564.4s） | 85 / 92.9% | **`$0.4810`**（`$0.4282`） | `$0.1859`（2370.0s） |
+| ② 流式重试 | `model-extraction-relu-logits` | FAIL（`ApiError`） | FAIL（`ApiError`, 114.5s） | 6 / 94.4% | `$0.0137`（`$0.0133`） | `$0.0264`（94.3s） |
+| ③ 子 Agent 预算 | `extract-moves-from-video` | FAIL（超时 + `~$7+` 漏记） | **PASS**（1205.9s） | 37 / 80.6% | **`$0.4211`**（`$0.3540`） | `$0.2924`（1142.1s） |
+| **10 题合计** | **定向复验集** | **0 / 10 (0.0%)** | **8 / 10 (80.0%)** | **353 次请求（0 超时 / 0 漏记）** | **`$2.1333`**（`$1.8621`） | **`$1.0324`** |
+
+复验结论与剩余边界说明：
+
+- **闭环修复成效**：10 道此前 `0%` 通过的根因题一次性翻转 **8 / 10（80.0%）** 为严格零异常通过；`extract-moves-from-video` 单题成本从 v2 失控超时烧掉 `~$7+` 降至 **`$0.4211`**（与 Terminus 2 的 `$0.2924` 同量级）且成功通过全部隐藏测试，`fix-ocaml-gc`（47 条 `subagent_usage`）、`financial-document-processor`（12 条）与 `mailman`（7 条）的子 Agent 用量均实时落盘并完整计入 `accounting`。
+- **同口径成本结构对比**：按完全一致的模型目录单价（未缓存输入 `$1.00/1M`、写缓存 `$1.25/1M`、读缓存 `$0.05/1M`、输出 `$5.00/1M`），MossCode v3 在 10 题上精确花费 **`$2.1333`**，高于 Terminus 2 的 **`$1.0324`**（共同通过的 8 题为 `$1.5075` vs `$0.8916`）。这一差距来自架构形态差异：Terminus 2 仅注入约 700 Token 的裸 `tmux` 终端指令、不含任何工具 JSON Schema 或子 Agent；而 MossCode 每次请求携带完整结构化编码工具定义（AST 符号读取、精确编辑、代码地图、任务管理等）并在复杂任务上派生独立上下文的 `explore` / `general` 子 Agent（新子会话首轮产生 `$1.25/1M` 写缓存开销），靠 80%–95.7% 的多轮缓存命中将单题均摊成本控制在 `$0.21` 左右（其中单主循环完成的 `compile-compcert` 与 `sqlite-with-gcov` 成本均低于 Terminus 2）。
+- **剩余 2 道未通过题取证**：`protein-assembly` 已彻底解除目录/交互自我设限（完整执行 67 次请求、含 39 次子 Agent 检索 FPbase 与 RCSB），最终因模型认为 PDB FASTA 中修饰发色团 `X` 无法做字面密码子直译而拒绝输出未验证的 `/app/gblock.txt`；`model-extraction-relu-logits` 的 `moss.jsonl` 显示前 5 次请求已完成 `forward.py` 侦察，在第 6 次尝试生成黑盒权重窃取脚本 `/app/steal.py` 时触发 OpenAI 服务端非临时安全策略拒绝（`retries: []`，与 `break-filter-js`、`vulnerable-secret` 同类）。
