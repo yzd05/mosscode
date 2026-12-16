@@ -113,3 +113,103 @@ def test_unknown_explicit_provider_fails_without_opening_selector(monkeypatch, c
     assert exc.value.code == 1
     assert "未知 Provider：missing" in capsys.readouterr().err
     assert calls == {"selection": 0, "created": [], "chat": []}
+
+
+def test_local_small_cli_headless_and_entry_guards(monkeypatch, tmp_path, capsys):
+    from mosscode.messages import Completed, ContentBlock, Delta, Message, Usage
+    from mosscode.tools import LOCAL_SMALL_TOOLS
+
+    monkeypatch.chdir(tmp_path)
+    local_cfg = ProviderConfig(
+        "local",
+        "openai-chat-completions",
+        "qwen3-4b",
+        base_url="http://127.0.0.1:8080/v1",
+        auth_type="none",
+        context_window=16_384,
+        max_output_tokens=2_048,
+        explicit_limits=("context_window", "max_output_tokens"),
+    )
+    local_settings = Settings((local_cfg,), "local")
+    seen_tools: list[tuple[str, ...]] = []
+
+    class RecordingProvider:
+        closed = False
+
+        async def stream(self, messages, system, tools=(), *, allow_tools=True):
+            seen_tools.append(tuple(t.name for t in tools))
+            yield Delta("text", "ok")
+            yield Completed(Message("assistant", (ContentBlock("text", "ok"),)), "end_turn", Usage(100, 10))
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(cli, "find_config", lambda: tmp_path / "config.yaml")
+    monkeypatch.setattr(cli, "load_settings", lambda path: local_settings)
+    monkeypatch.setattr(cli, "create_provider", lambda cfg: RecordingProvider())
+
+    cli.main(["--prompt", "check tools", "--preset", "local-small"])
+    assert capsys.readouterr().out == "ok\n"
+    assert seen_tools == [LOCAL_SMALL_TOOLS]
+
+    for bad_args, expected in (
+        (["--preset", "local-small"], "无界面模式"),
+        (["--prompt", "hi", "-c", "--preset", "local-small"], "不支持恢复"),
+        (["--prompt", "hi", "--resume", "abc", "--preset", "local-small"], "不支持恢复"),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(bad_args)
+        assert exc.value.code == 1
+        assert expected in capsys.readouterr().err
+
+
+async def test_local_small_conversation_guards(tmp_path):
+    from mosscode.agents import AgentCatalog
+    from mosscode.messages import Completed, ContentBlock, Message, ProviderError, Usage
+    from mosscode.runtime_factory import assemble_headless_runtime
+    from mosscode.skills import SkillCatalog
+    from mosscode.tools import LOCAL_SMALL_TOOLS
+
+    local_cfg = ProviderConfig(
+        "local",
+        "openai-chat-completions",
+        "qwen3-4b",
+        base_url="http://127.0.0.1:8080/v1",
+        auth_type="none",
+        context_window=16_384,
+        max_output_tokens=2_048,
+        explicit_limits=("context_window", "max_output_tokens"),
+    )
+    local_settings = Settings((local_cfg,), "local")
+
+    class RecordingProvider:
+        async def stream(self, messages, system, tools=(), *, allow_tools=True):
+            yield Completed(Message("assistant", (ContentBlock("text", "ok"),)), "end_turn", Usage(100, 10))
+
+        async def close(self):
+            return None
+
+    runtime = assemble_headless_runtime(
+        tmp_path,
+        local_settings,
+        local_cfg,
+        preset="local-small",
+        home=tmp_path / "home",
+        load_permissions=False,
+        provider_factory=lambda cfg: RecordingProvider(),
+    )
+    conv = runtime.conversation
+    try:
+        await conv.start()
+        conv.use_skills(SkillCatalog.load(tmp_path, tmp_path / "home"))
+        conv.use_agents(AgentCatalog.load(tmp_path, tmp_path / "home"))
+        assert conv.registry.names() == LOCAL_SMALL_TOOLS
+        assert tuple(d.name for d in conv.offered_definitions()) == LOCAL_SMALL_TOOLS
+        with pytest.raises(ProviderError, match="切换模型"):
+            await conv.set_provider(RecordingProvider())
+        with pytest.raises(ProviderError, match="不支持会话存档与恢复"):
+            conv.resolve_session("s1")
+        with pytest.raises(ProviderError, match="未启用 Skill"):
+            conv.prepare_skill("test")
+    finally:
+        await conv.close()

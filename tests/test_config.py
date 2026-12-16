@@ -410,3 +410,154 @@ def test_zero_config_env_startup_priority_model_override_and_explicit_config_fai
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--config", str(tmp_path / "missing.yaml"), "--list-providers"])
     assert exc_info.value.code == 1
+
+
+@pytest.mark.parametrize("window", [16_384, 32_768])
+def test_local_small_preset_accepts_explicit_16k_and_32k_loopback_configs(tmp_path, window):
+    from mosscode.config import validate_runtime_preset
+
+    path = tmp_path / "local-small.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "preset": "local-small",
+                "providers": [
+                    {
+                        "name": "local",
+                        "protocol": "openai-chat-completions",
+                        "base_url": "http://127.0.0.1:8080/v1",
+                        "auth_type": "none",
+                        "model": "qwen3-4b",
+                        "context_window": window,
+                        "max_output_tokens": 2_048,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_settings(path, tmp_path)
+    cfg = loaded.select("local")
+    assert loaded.preset == "local-small"
+    assert validate_runtime_preset(loaded.preset, cfg, interactive=False, resume=False) == "local-small"
+    assert cfg.budget().compact_mode is True
+    assert cfg.budget().window == window and cfg.budget().max_output_tokens == 2_048
+
+
+def test_local_small_preset_rejects_missing_limits_remote_endpoints_8k_interactive_resume_and_project_override(
+    tmp_path,
+):
+    from mosscode.config import project_notice, validate_runtime_preset
+
+    use_catalog({"qwen3-4b": ("ollama", 32_768, 2_048, False)})
+    for bad_provider, match in (
+        (
+            {
+                "name": "remote",
+                "protocol": "openai-chat-completions",
+                "base_url": "https://api.example.com/v1",
+                "api_key": "test-local-key",
+                "model": "qwen3-4b",
+                "context_window": 64_000,
+                "max_output_tokens": 2_048,
+            },
+            "本机回环地址",
+        ),
+        (
+            {
+                "name": "catalog-window",
+                "protocol": "openai-chat-completions",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "auth_type": "none",
+                "model": "qwen3-4b",
+                "max_output_tokens": 2_048,
+            },
+            "显式配置实际 context_window 与 max_output_tokens",
+        ),
+        (
+            {
+                "name": "default-output",
+                "protocol": "openai-chat-completions",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "auth_type": "none",
+                "model": "qwen3-4b",
+                "context_window": 32_768,
+            },
+            "显式配置实际 context_window 与 max_output_tokens",
+        ),
+    ):
+        cfg_path = tmp_path / f"{bad_provider['name']}.yaml"
+        cfg_path.write_text(yaml.safe_dump({"preset": "local-small", "providers": [bad_provider]}), encoding="utf-8")
+        loaded = load_settings(cfg_path, tmp_path)
+        with pytest.raises(ConfigError, match=match):
+            validate_runtime_preset("local-small", loaded.select(), interactive=False)
+
+    # 8K loopback and 40K remote remain rejected at config budget validation time.
+    too_small_local = tmp_path / "8k.yaml"
+    too_small_local.write_text(
+        yaml.safe_dump(
+            {
+                "preset": "local-small",
+                "providers": [
+                    {
+                        "name": "local8k",
+                        "protocol": "openai-chat-completions",
+                        "base_url": "http://127.0.0.1:8080/v1",
+                        "auth_type": "none",
+                        "model": "qwen3-4b",
+                        "context_window": 8_192,
+                        "max_output_tokens": 2_048,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="16000"):
+        load_settings(too_small_local, tmp_path)
+
+    remote_40k = write_config(tmp_path, context_window=40_000, max_output_tokens=2_048)
+    with pytest.raises(ConfigError, match="context_window"):
+        load_settings(remote_40k, tmp_path)
+
+    valid_cfg = ProviderConfig(
+        "local",
+        "openai-chat-completions",
+        "qwen3-4b",
+        base_url="http://127.0.0.1:8080/v1",
+        auth_type="none",
+        context_window=16_384,
+        max_output_tokens=2_048,
+        explicit_limits=("context_window", "max_output_tokens"),
+    )
+    with pytest.raises(ConfigError, match="无界面模式"):
+        validate_runtime_preset("local-small", valid_cfg, interactive=True)
+    with pytest.raises(ConfigError, match="不支持恢复"):
+        validate_runtime_preset("local-small", valid_cfg, interactive=False, resume=True)
+
+    # Untrusted project .mosscode/config.yaml cannot switch the user's preset.
+    repo_cfg = tmp_path / "repo" / ".mosscode" / "config.yaml"
+    repo_cfg.parent.mkdir(parents=True)
+    repo_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "preset": "local-small",
+                "providers": [
+                    {
+                        "name": "local",
+                        "protocol": "openai-chat-completions",
+                        "base_url": "http://127.0.0.1:8080/v1",
+                        "auth_type": "none",
+                        "model": "qwen3-4b",
+                        "context_window": 16_384,
+                        "max_output_tokens": 2_048,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    project_loaded = load_settings(repo_cfg, tmp_path)
+    assert project_loaded.preset == "standard"
+    assert "preset" in project_loaded.ignored
+    assert "preset" in (project_notice(project_loaded) or "")

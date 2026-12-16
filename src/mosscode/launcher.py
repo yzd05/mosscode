@@ -12,6 +12,7 @@ import sys
 from .version import version as version
 
 OUTPUT_FORMATS = ("text", "json", "stream-json")
+RUNTIME_PRESETS = ("standard", "local-small")
 SUBCOMMANDS = ("setup", "config", "doctor", "models", "key", "sandbox", "acp")
 NAMES = ("moss", "mosscode")
 USAGE = "%(prog)s [选项] [PROMPT]\n       %(prog)s setup | config | doctor | models | key | sandbox | acp"
@@ -89,6 +90,12 @@ def parser():
     )
     parser.add_argument("--config", help="YAML 配置路径；默认依次查找 .mosscode/config.yaml、~/.mosscode/config.yaml")
     parser.add_argument("--provider", help="指定命名 Provider，跳过启动选择；无界面模式默认使用 default_provider")
+    parser.add_argument(
+        "--preset",
+        choices=RUNTIME_PRESETS,
+        default=None,
+        help="运行预设：standard（默认完整工具集）或 local-small（本机回环六工具精简预设，仅支持 -p）",
+    )
     parser.add_argument(
         "--permission-mode",
         type=_permission_mode,

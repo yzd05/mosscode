@@ -14,6 +14,15 @@ from .todo import TodoWrite
 from .web import WebFetch, WebSearch
 
 WEB_TOOLS = ("web_fetch", "web_search")
+LOCAL_SMALL_TOOLS = (
+    "read_file",
+    "glob",
+    "grep",
+    "edit_file",
+    "write_file",
+    "execute_command",
+)
+RUNTIME_PRESETS = ("standard", "local-small")
 
 
 def create_default_registry(
@@ -26,16 +35,31 @@ def create_default_registry(
     web_search=None,
     todo: bool = True,
     ask: bool = False,
+    preset: str = "standard",
+    web: bool = True,
 ) -> ToolRegistry:
     """web_search (a WebSearchConfig) adds the search tool when its key is set; todo offers todo_write.
 
     ask offers ask_user: only the interactive main conversation has someone to answer.
+    preset="local-small" assembles a fixed 6-tool foreground registry without background, web, plan or todo tools.
     """
+    if preset not in RUNTIME_PRESETS:
+        raise ValueError(f"未知运行预设：{preset}")
     root = Path.cwd() if root is None else root
     policy = permissions or PermissionPolicy(root, mode=permission_mode, load=load_permissions)
     state = FileState()
+    if preset == "local-small":
+        tools = (
+            ReadFile(root, state),
+            Glob(root),
+            Grep(root),
+            EditFile(root, state),
+            WriteFile(root, state),
+            ExecuteCommand(root, shell),
+        )
+        return ToolRegistry(tools, permissions=policy)
     search_tool = None
-    if web_search is not None:
+    if web and web_search is not None:
         from ..web_search import create_backend
 
         backend = create_backend(web_search)
@@ -50,8 +74,9 @@ def create_default_registry(
         Grep(root),
         RepoMap(root, permissions=policy),
         ExitPlanMode(root),
-        WebFetch(root, has_search=search_tool is not None),
     )
+    if web:
+        tools += (WebFetch(root, has_search=search_tool is not None),)
     if todo:
         tools += (TodoWrite(root),)
     if ask:

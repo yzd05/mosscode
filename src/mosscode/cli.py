@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from .catalog import load_catalog
 from .config import (
+    LOCAL_SMALL_PRESET,
     ConfigError,
     Settings,
     config_candidates,
@@ -17,6 +18,7 @@ from .config import (
     project_notice,
     project_summary,
     settings_from_env,
+    validate_runtime_preset,
 )
 from .launcher import is_terminal, parse_arguments
 
@@ -712,10 +714,13 @@ def run(args: argparse.Namespace) -> None:
         settings, config_notices = confirm_config(args, settings)
         if settings is None:
             return
+        from dataclasses import replace
+
         from .agents import AgentCatalog
         from .conversation import Conversation
         from .credentials import plaintext_notice, protect
         from .runtime_factory import (
+            assemble_headless_runtime,
             build_conversation,
             build_mcp_manager,
             claude_notice,
@@ -724,21 +729,34 @@ def run(args: argparse.Namespace) -> None:
         from .sandbox import configure as configure_sandbox
         from .sandbox import first_start_hint
         from .session import Session, prune_all
-        from .tools.background import HEADLESS_TIME_LIMIT
 
         cwd = Path.cwd()
         interactive = args.prompt is None
+        active_preset = getattr(args, "preset", None) or settings.preset
+        if settings.preset != active_preset:
+            settings = replace(settings, preset=active_preset)
+        resume_requested = bool(args.continue_session or args.resume is not None)
+        if interactive and active_preset == LOCAL_SMALL_PRESET:
+            validate_runtime_preset(active_preset, settings.providers[0], interactive=True, resume=resume_requested)
         claude = settings.claude_directories
-        skills, commands, skipped = load_skills_and_commands(
-            cwd,
-            claude=claude,
-            builtin_commands=_builtin(),
-        )
+        if active_preset == LOCAL_SMALL_PRESET:
+            skills_bundle = None
+            commands = _builtin()
+            skipped: tuple[str, ...] = ()
+            skill_problems: tuple[str, ...] = ()
+        else:
+            skills, commands, skipped = load_skills_and_commands(
+                cwd,
+                claude=claude,
+                builtin_commands=_builtin(),
+            )
+            skills_bundle = (skills, commands, skipped)
+            skill_problems = skills.problems
         prompt, command, skill = (
             _headless_input(
                 args.prompt,
                 commands,
-                skills.problems + skipped,
+                skill_problems + skipped,
             )
             if not interactive
             else (None, None, None)
@@ -750,48 +768,78 @@ def run(args: argparse.Namespace) -> None:
             config = _tui_attr("ProviderSelectApp")(settings).run(inline=True, mouse=False)
             if config is None:
                 return
-        registry = _create_default_registry()(
-            permission_mode=args.permission_mode,
-            shell=settings.shell,
-            web_search=settings.web_search,
-            todo=settings.todo_tool,
-            ask=interactive,
-        )
-        manager, mcp_notices = build_mcp_manager(
-            cwd,
-            confirm=lambda proj: confirm_project_mcp(args, cwd, proj),
-            mcp_loader=_load_mcp_settings(),
-        )
+        validate_runtime_preset(active_preset, config, interactive=interactive, resume=resume_requested)
         prune_all()
-        if interactive:
+        extra_tail_notices = (
+            tuple(filter(None, (project_notice(settings),)))
+            + tuple(sandbox.notices())
+            + tuple(filter(None, (load_catalog().problem, config.window_note(), plaintext_notice(settings, cwd))))
+        )
+        if not interactive:
+            headless = assemble_headless_runtime(
+                cwd,
+                settings,
+                config,
+                preset=active_preset,
+                permission_mode=args.permission_mode,
+                no_hooks=args.no_hooks,
+                trust_project_hooks=args.trust_project_hooks,
+                trust_project_mcp=args.trust_project_mcp,
+                resume=resume_requested,
+                skills_bundle=skills_bundle,
+                extra_notices=env_notices + config_notices + extra_tail_notices,
+                confirm_mcp=lambda proj: confirm_project_mcp(args, cwd, proj),
+                registry_factory=_create_default_registry(),
+                mcp_loader=_load_mcp_settings(),
+                provider_factory=_create_provider(),
+                conversation_cls=Conversation,
+                builtin_commands=_builtin(),
+            )
+            conversation = headless.conversation
+            commands = headless.commands
+        else:
+            registry = _create_default_registry()(
+                permission_mode=args.permission_mode,
+                shell=settings.shell,
+                web_search=settings.web_search,
+                todo=settings.todo_tool,
+                ask=True,
+            )
+            manager, mcp_notices = build_mcp_manager(
+                cwd,
+                confirm=lambda proj: confirm_project_mcp(args, cwd, proj),
+                mcp_loader=_load_mcp_settings(),
+            )
             from .catalog import maybe_refresh_catalog_in_background
 
             maybe_refresh_catalog_in_background()
-        hooks, hook_notices = _hook_engine(args, registry, interactive=interactive)
-        notices = env_notices + config_notices + skills.problems + skipped + hook_notices + mcp_notices
-        if interactive and not claude and (found := claude_notice(cwd)):
-            notices += (found,)
-        notices += tuple(filter(None, (project_notice(settings),))) + tuple(sandbox.notices())
-        if interactive and (hint := first_start_hint(sandbox, args.sandbox)):
-            notices += (hint,)
-        notices += tuple(filter(None, (load_catalog().problem, config.window_note(), plaintext_notice(settings, cwd))))
-        conversation = build_conversation(
-            settings,
-            config,
-            root=cwd,
-            registry=registry,
-            skills=skills,
-            agents=AgentCatalog.load(cwd, claude=claude),
-            mcp_manager=manager,
-            hooks=hooks,
-            session=Session.new(cwd),
-            notices=notices,
-            auto_memory=interactive,
-            enable_goal_provider=interactive,
-            command_time_limit=None if interactive else HEADLESS_TIME_LIMIT,
-            provider_factory=_create_provider(),
-            conversation_cls=Conversation,
-        )
+            hooks, hook_notices = _hook_engine(args, registry, interactive=True)
+            notices = env_notices + config_notices + skill_problems + skipped + hook_notices + mcp_notices
+            if not claude and (found := claude_notice(cwd)):
+                notices += (found,)
+            notices += tuple(filter(None, (project_notice(settings),))) + tuple(sandbox.notices())
+            if hint := first_start_hint(sandbox, args.sandbox):
+                notices += (hint,)
+            notices += tuple(
+                filter(None, (load_catalog().problem, config.window_note(), plaintext_notice(settings, cwd)))
+            )
+            conversation = build_conversation(
+                settings,
+                config,
+                root=cwd,
+                registry=registry,
+                skills=skills_bundle[0],
+                agents=AgentCatalog.load(cwd, claude=claude),
+                mcp_manager=manager,
+                hooks=hooks,
+                session=Session.new(cwd),
+                notices=notices,
+                auto_memory=True,
+                enable_goal_provider=True,
+                command_time_limit=None,
+                provider_factory=_create_provider(),
+                conversation_cls=Conversation,
+            )
         resume = args.resume
         if args.continue_session or resume:
             resume = conversation.resolve_session(resume or None)

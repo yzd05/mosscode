@@ -157,13 +157,16 @@ def worktree_top(root: Path) -> Path | None:
     return None
 
 
-def instruction_candidates(root: Path, home: Path | None = None) -> list[Path]:
+def instruction_candidates(root: Path, home: Path | None = None, *, ceiling: Path | None = None) -> list[Path]:
     """User file, then filesystem root down to the project (one file per directory), then .mosscode/AGENTS.md."""
     home = Path.home() if home is None else home
+    resolved_ceiling = ceiling.resolve() if ceiling is not None else None
     found = [home / ".mosscode" / "AGENTS.md"]
     top = worktree_top(root)
     main = top.parents[2] if top is not None else None
     for directory in reversed((root, *root.parents)):
+        if resolved_ceiling is not None and not directory.resolve().is_relative_to(resolved_ceiling):
+            continue
         if top is not None and directory.is_relative_to(main) and not directory.is_relative_to(top):
             continue
         found.extend(next(([directory / name] for name in INSTRUCTION_FILES if (directory / name).is_file()), []))
@@ -297,11 +300,13 @@ def _boundary(path: Path, root: Path, home: Path) -> Path:
     return path.parent.resolve()
 
 
-def load_instructions(root: Path, home: Path | None = None) -> tuple[list[InstructionFile], list[str]]:
+def load_instructions(
+    root: Path, home: Path | None = None, *, ceiling: Path | None = None
+) -> tuple[list[InstructionFile], list[str]]:
     """Layer files with @references expanded, plus user-facing problem notices."""
     root = root.resolve()
     home = Path.home() if home is None else home
-    candidates = instruction_candidates(root, home)
+    candidates = instruction_candidates(root, home, ceiling=ceiling)
     visited = {path.resolve() for path in candidates}
     files, problems = [], []
     for path in candidates:
@@ -349,11 +354,16 @@ def memory_section(indexes: str) -> str:
     return f"## 记忆\n{MEMORY_NOTE}\n\n{indexes}" if indexes else ""
 
 
-def git_snapshot(root: Path, *, timeout: float = 3.0, max_lines: int = 30) -> dict:
+def git_snapshot(root: Path, *, timeout: float = 3.0, max_lines: int = 30, ceiling: Path | None = None) -> dict:
     """A start-of-session snapshot; it is not refreshed as the agent edits files."""
     import subprocess
 
+    if ceiling is not None and ceiling.resolve() == root.resolve() and not (root / ".git").exists():
+        return {"is_repo": False}
     options = {"creationflags": 0x08000000} if os.name == "nt" else {}
+    git_env = None
+    if ceiling is not None:
+        git_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(ceiling.resolve().parent)}
 
     def git(*args):
         return subprocess.run(
@@ -363,6 +373,7 @@ def git_snapshot(root: Path, *, timeout: float = 3.0, max_lines: int = 30) -> di
             stdin=subprocess.DEVNULL,
             encoding="utf-8",
             errors="replace",
+            env=git_env,
             **options,
         )
 

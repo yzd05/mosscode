@@ -215,6 +215,12 @@ class AcpSession:
             home=options.home,
             settings=options.settings,
         )
+        try:
+            from ..config import validate_runtime_preset
+
+            validate_runtime_preset(settings.preset, provider_config, interactive=True)
+        except ConfigError as exc:
+            raise RequestError.invalid_params({"reason": str(exc)}) from None
 
         if resume_session_id is not None:
             if not settings.persist_sessions:

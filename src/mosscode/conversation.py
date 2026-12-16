@@ -12,7 +12,7 @@ from .agent_policies import coding_agent_policies
 from .agents import AgentCatalog
 from .agents.runtime import AUTO_BACKGROUND, MAX_BACKGROUND, SubAgents
 from .checkpoints import Checkpoints, Restoration
-from .config import ProviderConfig
+from .config import DEFAULT_RUNTIME_PRESET, LOCAL_SMALL_PRESET, RUNTIME_PRESETS, ProviderConfig
 from .context import ContextBudget, ContextSnapshot, estimate_text
 from .conversation_skills import _ConversationSkillsMixin
 from .conversation_skills import _replay_skill_state as _replay_skill_state
@@ -156,7 +156,27 @@ class Conversation(_ConversationSkillsMixin):
         worktree_stale_hours: float = 24.0,
         goal_max_turns: int = DEFAULT_MAX_TURNS,
         goal_provider: Provider | None = None,
+        preset: str = DEFAULT_RUNTIME_PRESET,
+        context_ceiling: Path | None = None,
     ):
+        if preset not in RUNTIME_PRESETS:
+            raise ValueError(f"未知运行预设：{preset}")
+        self.preset = preset
+        self.context_ceiling = context_ceiling
+        local_small = preset == LOCAL_SMALL_PRESET
+        self.skills_enabled = not local_small
+        if local_small:
+            mcp_manager = None
+            skills = SkillCatalog()
+            agents = None
+            memory = None
+            auto_memory = False
+            memory_provider = None
+            goal_provider = None
+            persist = False
+            command_max_background = 0
+            command_auto_background = 0.0
+            provider_configs = ()
         self.provider, self.system, self.registry = provider, system, registry
         self.worktree_links, self.worktree_stale_hours = tuple(worktree_links), worktree_stale_hours
         self._worktrees = None
@@ -444,6 +464,14 @@ class Conversation(_ConversationSkillsMixin):
     def budget(self) -> ContextBudget:
         return self._agent.budget
 
+    def offered_definitions(self):
+        """Exact tool definitions offered to the model in the current mode."""
+        return self._agent._definitions()
+
+    def composed_system_prompt(self) -> str:
+        """Exact stable system prompt composed for the current session and catalogs."""
+        return self._agent._prompt(self._agent._definitions())
+
     @property
     def compactions(self) -> int:
         return self._agent.compactions
@@ -598,6 +626,8 @@ class Conversation(_ConversationSkillsMixin):
     async def set_provider(
         self, provider: Provider, budget: ContextBudget | None = None, info: tuple[str, str, str] | None = None
     ):
+        if self.preset == LOCAL_SMALL_PRESET:
+            raise ProviderError("预设 local-small 不支持在会话中途切换模型或提供商。")
         old = self.provider
         if self.thinking is not None:
             provider.thinking = self.thinking
@@ -666,6 +696,9 @@ class Conversation(_ConversationSkillsMixin):
 
     def use_agents(self, catalog: AgentCatalog) -> tuple[str, ...]:
         """/agents reload; the next request sees the new catalog."""
+        if not self.agents_enabled:
+            self.subagents.catalog = AgentCatalog()
+            return ()
         self.subagents.catalog = catalog
         return tuple(self._offer_agents())
 
@@ -707,6 +740,8 @@ class Conversation(_ConversationSkillsMixin):
 
     def unavailable(self) -> str | None:
         """Why /resume cannot work in this run, or None."""
+        if self.preset == LOCAL_SMALL_PRESET:
+            return "预设 local-small 不支持会话存档与恢复。"
         if not self.persist:
             return "会话存档已关闭（persist_sessions: false），不能恢复会话。"
         return None
@@ -808,12 +843,14 @@ class Conversation(_ConversationSkillsMixin):
 
     async def _load_context(self) -> list[str]:
         root = self.context_root.resolve()
-        files, problems = await asyncio.to_thread(load_instructions, root, self.instructions_home)
+        files, problems = await asyncio.to_thread(
+            load_instructions, root, self.instructions_home, ceiling=self.context_ceiling
+        )
         self.project_instructions = instructions_section(files)
         self.memory_instructions = await asyncio.to_thread(self._memory_section) if self.memory is not None else ""
         sections = [self.project_instructions, self.memory_instructions]
         self._agent.instructions = "\n\n".join(part for part in sections if part)
-        self._agent.git = await asyncio.to_thread(git_snapshot, root)
+        self._agent.git = await asyncio.to_thread(git_snapshot, root, ceiling=self.context_ceiling)
 
         def shown(item):
             notes = [f"引用 {'、'.join(display_path(root, path) for path in item.includes)}"] if item.includes else []

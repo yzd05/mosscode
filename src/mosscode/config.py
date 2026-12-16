@@ -44,6 +44,9 @@ OFFICIAL = {
 SEARCH_PROVIDERS = ("tavily",)
 CREDENTIAL_FIELDS = ("api_key", "api_key_env", "api_key_keyring")
 OUTPUT_CAP = 32_000
+DEFAULT_RUNTIME_PRESET = "standard"
+LOCAL_SMALL_PRESET = "local-small"
+RUNTIME_PRESETS = (DEFAULT_RUNTIME_PRESET, LOCAL_SMALL_PRESET)
 
 _DEFAULT_PROVIDER_DISPLAY_NAMES: dict[str, str] = {
     "codex": "Codex",
@@ -146,6 +149,7 @@ class ProviderConfig:
     entry: tuple = field(default=(), compare=False, repr=False)
     catalog: ModelInfo | None = field(default=None, compare=False, repr=False)
     from_catalog: tuple[str, ...] = field(default=(), compare=False, repr=False)
+    explicit_limits: tuple[str, ...] | None = field(default=None, compare=False, repr=False)
 
     @property
     def accepts_images(self) -> bool:
@@ -269,6 +273,7 @@ class Settings:
     sandbox: SandboxConfig = field(default_factory=lambda: SandboxConfig())
     ignored: tuple[str, ...] = ()
     project_digest: str = ""
+    preset: str = DEFAULT_RUNTIME_PRESET
 
     def select(self, name: str | None = None) -> ProviderConfig:
         selected = name or self.default_provider or self.providers[0].name
@@ -350,11 +355,56 @@ def is_project_file(path: str | Path, home: Path | None = None) -> bool:
     return named and os.path.normcase(path) != os.path.normcase(user)
 
 
-def _user_sections(home: Path | None) -> tuple[SandboxConfig, tuple[str, ...], tuple[str, ...]]:
-    """The sandbox and command environment in the user's own file; the defaults when there is none."""
+def _runtime_preset(raw: Any) -> str:
+    if raw is None:
+        return DEFAULT_RUNTIME_PRESET
+    if not isinstance(raw, str) or raw not in RUNTIME_PRESETS:
+        raise ConfigError("preset 需为 " + " 或 ".join(RUNTIME_PRESETS) + "。")
+    return raw
+
+
+def validate_runtime_preset(
+    preset: str,
+    provider_config: ProviderConfig,
+    *,
+    interactive: bool = False,
+    resume: bool = False,
+) -> str:
+    """Enforce execution boundaries and explicit window/output requirements for the active runtime preset."""
+    checked = _runtime_preset(preset)
+    if checked == DEFAULT_RUNTIME_PRESET:
+        return checked
+    if interactive:
+        raise ConfigError("预设 local-small 当前仅支持 -p/--prompt 无界面模式和本地评测入口。")
+    if resume:
+        raise ConfigError("预设 local-small 当前不支持恢复或续接历史会话（--continue / --resume）。")
+    if not is_loopback_url(provider_config.base_url):
+        raise ConfigError(
+            f"Provider {provider_config.name}：预设 local-small 仅支持本机回环地址（localhost / 127.0.0.1 / ::1）。"
+        )
+    has_window = (
+        provider_config.context_window is not None
+        and "context_window" not in provider_config.from_catalog
+        and (provider_config.explicit_limits is None or "context_window" in provider_config.explicit_limits)
+    )
+    has_output = "max_output_tokens" not in provider_config.from_catalog and (
+        provider_config.explicit_limits is None or "max_output_tokens" in provider_config.explicit_limits
+    )
+    if not has_window or not has_output:
+        raise ConfigError(
+            f"Provider {provider_config.name}：预设 local-small 需显式配置实际 context_window 与 max_output_tokens。"
+        )
+    problem = provider_config.budget().problem()
+    if problem:
+        raise ConfigError(f"Provider {provider_config.name}：{problem}")
+    return checked
+
+
+def _user_sections(home: Path | None) -> tuple[SandboxConfig, tuple[str, ...], tuple[str, ...], str]:
+    """The sandbox, command environment and runtime preset in the user's own file; the defaults when there is none."""
     path = (Path.home() if home is None else home) / ".mosscode" / "config.yaml"
     if not path.is_file():
-        return SandboxConfig(), (), ()
+        return SandboxConfig(), (), (), DEFAULT_RUNTIME_PRESET
     import yaml
 
     problem = f"项目配置不能放宽沙箱和命令环境，这两项以用户配置 {path} 为准，但"
@@ -365,7 +415,11 @@ def _user_sections(home: Path | None) -> tuple[SandboxConfig, tuple[str, ...], t
     if not isinstance(raw, dict):
         raise ConfigError(problem + "它不是有效的配置。")
     try:
-        return _sandbox(raw.get("sandbox")), *_command_env(raw.get("command_env"))
+        return (
+            _sandbox(raw.get("sandbox")),
+            *_command_env(raw.get("command_env")),
+            _runtime_preset(raw.get("preset")),
+        )
     except ConfigError as exc:
         raise ConfigError(problem + f"其中有错误：{exc}") from None
 
@@ -498,7 +552,7 @@ def _links(raw: Any) -> tuple[str, ...]:
 def _provider(raw: Any, home: Path | None = None, *, catalog: Catalog | None = None) -> ProviderConfig:
     if not isinstance(raw, dict):
         raise ConfigError("providers 的每一项必须是配置对象。")
-    allowed = set(ProviderConfig.__dataclass_fields__) - {"catalog", "from_catalog", "entry"}
+    allowed = set(ProviderConfig.__dataclass_fields__) - {"catalog", "from_catalog", "entry", "explicit_limits"}
     if set(raw) - allowed:
         raise ConfigError("Provider 包含未知字段，请对照 config.example.yaml。")
     written = raw
@@ -594,7 +648,14 @@ def _provider(raw: Any, home: Path | None = None, *, catalog: Catalog | None = N
     for key in ("context_window", "compact_threshold"):
         if data.get(key) is not None:
             data[key] = _positive_int(data[key], key)
+    explicit_limits = tuple(
+        key
+        for key in ("context_window", "max_output_tokens")
+        if (key == "context_window" and data.get("context_window") is not None)
+        or (key == "max_output_tokens" and "max_output_tokens" in data)
+    )
     _catalog_defaults(data, catalog=catalog)
+    data["explicit_limits"] = explicit_limits
     if (
         thinking is not None
         and thinking["type"] == "enabled"
@@ -787,6 +848,7 @@ def load_settings(path: str | Path, home: Path | None = None) -> Settings:
         "claude_directories",
         "command_env",
         "sandbox",
+        "preset",
     }:
         raise ConfigError("配置顶层包含未知字段。")
     cat = load_catalog()
@@ -844,14 +906,18 @@ def load_settings(path: str | Path, home: Path | None = None) -> Settings:
     if type(claude_directories) is not bool:
         raise ConfigError("claude_directories 必须是布尔值。")
     keep, drop = _command_env(raw.get("command_env"))
+    runtime_preset = _runtime_preset(raw.get("preset"))
     sandbox, ignored, digest = _sandbox(raw.get("sandbox")), [], ""
     if is_project_file(path, home):
         digest = hashlib.sha256(content).hexdigest()
-        user_sandbox, user_keep, user_drop = _user_sections(home)
+        user_sandbox, user_keep, user_drop, user_preset = _user_sections(home)
         sandbox, ignored = _tighten(user_sandbox, sandbox, set(raw.get("sandbox") or ()))
         if set(keep) - set(user_keep):
             ignored.append("command_env.keep")
         keep, drop = user_keep, user_drop + tuple(name for name in drop if name not in user_drop)
+        if "preset" in raw and runtime_preset != user_preset:
+            ignored.append("preset")
+        runtime_preset = user_preset
     settings = Settings(
         providers,
         default,
@@ -876,6 +942,7 @@ def load_settings(path: str | Path, home: Path | None = None) -> Settings:
         sandbox=sandbox,
         ignored=tuple(ignored),
         project_digest=digest,
+        preset=runtime_preset,
         **switches,
     )
     settings.select()

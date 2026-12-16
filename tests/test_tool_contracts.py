@@ -358,3 +358,78 @@ async def test_fallback_glob_and_grep_expand_braces(tmp_path, monkeypatch):
     assert await glob("{f}.txt") == ["{f}.txt"]
     found = await reg.execute(call("grep", pattern="needle", glob="*.{md,txt}"))
     assert sorted(found.output.splitlines()) == ["docs/c.md", "e.txt", "src/deep/b.md", "{f}.txt"]
+
+
+async def test_local_small_registry_offers_exact_six_foreground_tools_and_deterministic_schema(tmp_path):
+    import json
+
+    from mosscode.providers import serialize_tools
+    from mosscode.tools import LOCAL_SMALL_TOOLS
+    from mosscode.tools.shell import Shell
+
+    assert LOCAL_SMALL_TOOLS == (
+        "read_file",
+        "glob",
+        "grep",
+        "edit_file",
+        "write_file",
+        "execute_command",
+    )
+    fixed_shell = Shell("bash", "/bin/bash", "Git Bash")
+    small = registry(tmp_path, preset="local-small", shell=fixed_shell)
+    assert small.names() == LOCAL_SMALL_TOOLS
+    defs = small.definitions()
+    assert tuple(item.name for item in defs) == LOCAL_SMALL_TOOLS
+
+    exec_tool = small.get("execute_command")
+    assert exec_tool is not None and not exec_tool.background_enabled
+    exec_props = set(defs[-1].parameters.get("properties", {}))
+    assert exec_props == {"command", "cwd", "timeout"}
+    assert "<task-notification>" not in defs[-1].description
+
+    chat_bytes = len(
+        json.dumps(serialize_tools(defs, "openai-chat-completions"), ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    )
+    standard = registry(tmp_path, preset="standard", shell=fixed_shell)
+    standard_bytes = len(
+        json.dumps(
+            serialize_tools(standard.definitions(), "openai-chat-completions"),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    assert chat_bytes == 8_123
+    assert standard_bytes == 11_955 and chat_bytes < standard_bytes
+
+    for excluded in (
+        "repo_map",
+        "exit_plan_mode",
+        "web_fetch",
+        "web_search",
+        "todo_write",
+        "ask_user",
+        "memory",
+        "load_skill",
+        "agent",
+        "task_output",
+        "task_stop",
+    ):
+        assert small.get(excluded) is None
+        res = await small.execute(call(excluded))
+        assert res.is_error and res.code == "unknown_tool"
+
+    bad_bg = await small.execute(call("execute_command", command="echo hi", run_in_background=True))
+    assert bad_bg.is_error and bad_bg.code == "invalid_arguments"
+
+    target = tmp_path / "app.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    assert (
+        await small.execute(call("edit_file", path="app.py", old_text="x = 1", new_text="x = 2"))
+    ).code == "not_read"
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    assert (await small.execute(call("write_file", path=str(outside), content="no"))).code == "path_blocked"
+
+    with pytest.raises(ValueError, match="未知运行预设"):
+        registry(tmp_path, preset="nonexistent")

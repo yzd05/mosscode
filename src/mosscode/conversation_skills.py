@@ -114,6 +114,11 @@ class _ConversationSkillsMixin:
         """The catalog section and load_skill, when tools are on and the model may load a skill."""
         if self.registry is None:
             return []
+        if not getattr(self, "skills_enabled", True):
+            self._agent.skill_catalog = ""
+            if self.registry.get(LOAD_SKILL) is not None:
+                self.registry.unregister(LOAD_SKILL)
+            return []
         section, notice = self.skills.catalog_section()
         self._agent.skill_catalog = section
         if section and self.registry.get(LOAD_SKILL) is None:
@@ -242,6 +247,8 @@ class _ConversationSkillsMixin:
 
         A fork skill's tools go to its sub-agent only; the caller sends a ForkRequest.
         """
+        if not getattr(self, "skills_enabled", True):
+            raise ProviderError("当前运行预设未启用 Skill。")
         if self.skills.get(name) is None:
             raise ProviderError(f"未找到 Skill {name}。输入 /skills 查看。")
         skill, notice = self.skills.fresh(name)
@@ -311,6 +318,9 @@ class _ConversationSkillsMixin:
 
     def use_skills(self, catalog: SkillCatalog) -> tuple[str, ...]:
         """The catalog after /skills reload; removed skills leave the active list and take their tools."""
+        if not getattr(self, "skills_enabled", True):
+            self.skills = SkillCatalog()
+            return tuple(self._offer_skills())
         self.skills = catalog
         active = self._agent.active_skills
         for name in active.names:

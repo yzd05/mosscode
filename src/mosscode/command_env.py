@@ -18,6 +18,7 @@ import time
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 
 from .credentials import child_environment
@@ -46,11 +47,18 @@ NON_INTERACTIVE_DEFAULTS = {
 }
 STALE_SECONDS = 7 * 24 * 3600
 
+
+@dataclass(frozen=True)
+class _ScopedCommandEnv:
+    keep: tuple[str, ...] = ()
+    drop: tuple[str, ...] = ()
+    overrides: tuple[tuple[str, str], ...] = ()
+    temp_dir: Path | None = None
+
+
 _keep: tuple[str, ...] = ()
 _drop: tuple[str, ...] = ()
-_session_env: ContextVar[tuple[tuple[str, ...], tuple[str, ...]] | None] = ContextVar(
-    "mosscode_command_env", default=None
-)
+_session_env: ContextVar[_ScopedCommandEnv | None] = ContextVar("mosscode_command_env", default=None)
 _temp: Path | None = None
 
 
@@ -61,12 +69,23 @@ def configure(keep: Iterable[str] = (), drop: Iterable[str] = ()) -> None:
 
 
 @contextmanager
-def use_command_env(keep: Iterable[str] = (), drop: Iterable[str] = ()):
-    """Bind session-scoped (keep, drop) patterns for the current execution context."""
-    scoped = (tuple(keep), tuple(drop))
+def use_command_env(
+    keep: Iterable[str] = (),
+    drop: Iterable[str] = (),
+    *,
+    overrides: Mapping[str, str] | None = None,
+    temp_dir: Path | None = None,
+):
+    """Bind session-scoped (keep, drop) patterns and optional isolated overrides/temp_dir for child commands."""
+    scoped = _ScopedCommandEnv(
+        keep=tuple(keep),
+        drop=tuple(drop),
+        overrides=tuple((str(k), str(v)) for k, v in overrides.items()) if overrides else (),
+        temp_dir=Path(temp_dir) if temp_dir is not None else None,
+    )
     token = _session_env.set(scoped)
     try:
-        yield scoped
+        yield (scoped.keep, scoped.drop)
     finally:
         _session_env.reset(token)
 
@@ -77,12 +96,12 @@ def _matches(name: str, patterns: tuple[str, ...]) -> bool:
 
 def removed(name: str, value: str) -> bool:
     scoped = _session_env.get()
-    keep, drop = scoped if scoped is not None else (_keep, _drop)
-    if name.startswith(OWN_PREFIX) or _matches(name, keep):
+    keep, drop = (scoped.keep, scoped.drop) if scoped is not None else (_keep, _drop)
+    if name == "MOSSCODE_COMMAND" or _matches(name, keep):
         return False
     if _matches(name, drop):
         return True
-    if name.upper() in PROXY_NAMES:
+    if name.startswith(OWN_PREFIX) or name.upper() in PROXY_NAMES:
         return False
     return bool(SECRET_NAME.search(name) or SECRET_VALUE.search(value.strip()))
 
@@ -112,8 +131,19 @@ def command_environment(env: Mapping[str, str] | None) -> dict[str, str]:
     source = child_environment(env)
     if source is None:
         source = dict(os.environ)
+    scoped = _session_env.get()
     cleaned = {name: value for name, value in source.items() if not removed(name, value)}
-    temp = str(private_temp())
+    if scoped is not None and scoped.overrides:
+        override_keys = {key.upper() for key, _ in scoped.overrides}
+        for name in list(cleaned):
+            if name.upper() in override_keys:
+                del cleaned[name]
+        cleaned.update(dict(scoped.overrides))
+    if scoped is not None and scoped.temp_dir is not None:
+        scoped.temp_dir.mkdir(parents=True, exist_ok=True)
+        temp = str(scoped.temp_dir)
+    else:
+        temp = str(private_temp())
     for name in list(cleaned):
         if name.upper() in TEMP_NAMES:
             del cleaned[name]

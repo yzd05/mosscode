@@ -266,6 +266,9 @@ def _tools(definitions: Sequence[ToolDefinition], protocol: str) -> list[dict[st
     return functions
 
 
+serialize_tools = _tools
+
+
 def _valid_calls(calls: Sequence[ToolCall]) -> None:
     ids = [call.id for call in calls]
     if any(not c.id or not c.name for c in calls) or len(set(ids)) != len(ids):
