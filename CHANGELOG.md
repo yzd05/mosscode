@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
 ### 新增
 
 - **本机 16K/32K 小窗口护栏预设（`--preset local-small`）、工具往返自检与 `/expert` 边云结构化补丁闭环**：新增面向 `16K`–`48K` 本机回环模型（新增 `preset: llamacpp` 并支持 `/connect` 自动发现 Ollama / LM Studio / `llama.cpp`）的 `preset: local-small` 6 工具精简护栏模式（交互 TUI 与 `-p` 共用，`read_file` 默认 250 行分页、固定约 8.1 KiB 工具 Schema）、组装后发包前硬窗口预算门禁（如 `16,384 / 2,048` 下单次输入硬上限 `12,697` Token）、缺失 `output_tokens` 时的保守 `mixed` 计量与独立压缩摘要输出预算；新增超长失败命令日志的确定性失败证据提取（项目内栈帧、断言差异与有界 Python AST 调用链）、`edit_file` 零匹配结构化诊断（行号前缀、非等量缩进、空行/换行差异与最近锚点 `offset` 提示）以及连续无实质进展时的 `no_progress` 有界停止；新增 `moss doctor --tool-check` 单工具往返探测与启动参数修复提示；交互终端在 `no_progress` 停止后可直接衔接 `/expert`，按 `Ctrl+G` 一键填入脱敏失败证据草稿与本机复验命令，经 `≤ 8 KiB` 载荷费用预览确认后对云端返回的 `SEARCH/REPLACE` 补丁执行词级高亮 Diff 预演与无效修改拦截、`Ctrl+A` 原子应用、`Ctrl+T` 本机复验、`Ctrl+Z` 一键回滚及 `Ctrl+L` 交回本机继续。见 [本机小窗口预设](docs/reference/tools.md#本机小窗口预设)、[单次咨询专家](docs/reference/commands.md#单次咨询专家)。
@@ -105,7 +107,8 @@
 - Git 工作树隔离：创建、初始化（链接与复制）、改动检查、安全删除和过期清理。
 - Agent 团队：共享任务、成员邮箱、各自的工作树、Windows Terminal 分屏或进程内运行、确认后逐个合并。
 
-[Unreleased]: https://github.com/yzd05/mosscode/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/yzd05/mosscode/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/yzd05/mosscode/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/yzd05/mosscode/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/yzd05/mosscode/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/yzd05/mosscode/releases/tag/v0.3.0

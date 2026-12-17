@@ -29,7 +29,7 @@ moss -p "运行测试并总结失败原因"     # 无界面模式（支持 text 
 moss acp                           # 启动 ACP 服务，接入 PyCharm / IntelliJ / Zed
 ```
 
-已设置 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`GEMINI_API_KEY`、`OPENROUTER_API_KEY` 等环境变量时可直接零配置启动；也可直接跟随本机已有的 Claude Code / Codex 配置、接入本机 Ollama / LM Studio 或选用主流模型预设，用 `/connect` 或 `moss setup --add` 追加配置，`moss doctor --ping` 检查环境与模型连通性。
+已设置 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`GEMINI_API_KEY`、`OPENROUTER_API_KEY` 等环境变量时可直接零配置启动；也可直接跟随本机已有的 Claude Code / Codex 配置、接入本机 Ollama / LM Studio / llama.cpp（16K–48K 本机小模型支持 `--preset local-small` 护栏预设与 `/expert` 单次结构化补丁协作）或选用主流模型预设，用 `/connect` 或 `moss setup --add` 追加配置，`moss doctor --ping` 与 `--tool-check` 检查环境、连通性与工具调用兼容性。
 
 ## 核心功能
 
