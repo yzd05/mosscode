@@ -1174,3 +1174,118 @@ async def test_local_small_window_16k_and_32k_budgets_tool_caps_and_compaction(t
     compacted = await compact_history(SequenceProvider(summary_reply()), noisy_history, budget_16k)
     assert sum(estimate_message(m) for m in compacted.history) < budget_16k.auto_threshold
     await conv.close()
+
+
+async def test_pre_send_hard_window_gate_and_post_assembly_reminder_budget(tmp_path):
+    from mosscode.messages import Supplement
+
+    budget_16k = ContextBudget.for_provider(16_384, 2_048, local=True)
+    budget_32k = ContextBudget.for_provider(32_768, 2_048, local=True)
+    assert budget_16k.send_margin == 1_639 and budget_16k.send_input_limit == 12_697
+    assert budget_32k.send_margin == 3_277 and budget_32k.send_input_limit == 27_443
+
+    project = tmp_path / "project"
+    project.mkdir()
+    reg = create_default_registry(
+        project, permission_mode="bypassPermissions", load_permissions=False, preset="local-small"
+    )
+
+    provider_blocked = SequenceProvider(response("不应到达"))
+    conv_blocked = Conversation(provider_blocked, registry=reg, budget=budget_16k)
+    base_tokens = conv_blocked._agent.estimate()
+    near_limit_chars = max(400, (budget_16k.send_input_limit - base_tokens - 180) * 4)
+    conv_blocked._agent.remind(Supplement("system-reminder", "补充提醒" * 120))
+    with pytest.raises(ProviderError, match="请求未发送") as blocked_exc:
+        async for _ in conv_blocked.reply("a" * near_limit_chars):
+            pass
+    assert blocked_exc.value.code == "context_overflow"
+    assert len(provider_blocked.requests) == 0
+    assert conv_blocked.history == ()
+    await conv_blocked.close()
+
+    provider_still_over = SequenceProvider(summary_reply(), response("不应发送主请求"))
+    conv_still_over = Conversation(provider_still_over, budget=budget_16k, context_collapse=False)
+    conv_still_over._agent.history = [
+        text("user", "历史问题一 " + ("x" * 6_000)),
+        text("assistant", "历史回复一 " + ("y" * 6_000)),
+        text("user", "历史问题二 " + ("x" * 6_000)),
+        text("assistant", "历史回复二 " + ("y" * 6_000)),
+    ]
+    with pytest.raises(ProviderError, match="请求未发送") as over_after_compact:
+        async for _ in conv_still_over.reply("z" * (budget_16k.send_input_limit * 4)):
+            pass
+    assert over_after_compact.value.code == "context_overflow"
+    assert conv_still_over.compactions == 1
+    assert len(provider_still_over.requests) == 1
+    await conv_still_over.close()
+
+
+async def test_missing_output_tokens_uses_estimated_reply_and_marks_mixed_source():
+    reply_body = "abcd" * 200
+    missing_out = Completed(
+        Message("assistant", (ContentBlock("text", reply_body),)),
+        "stop",
+        Usage(input_tokens=5_000, output_tokens=None),
+    )
+    conv = Conversation(SequenceProvider(missing_out), budget=SMALL)
+    assert await conv.ask("测试缺失输出统计") == reply_body
+    snap = conv.context_snapshot()
+    expected_reply_tokens = estimate_message(conv.history[-1])
+    assert snap.source == "mixed"
+    assert snap.tokens == 5_000 + expected_reply_tokens
+    assert snap.tokens > 5_000
+    await conv.close()
+
+    explicit_zero = Completed(
+        Message("assistant", (ContentBlock("text", "ok"),)),
+        "stop",
+        Usage(input_tokens=5_000, output_tokens=0),
+    )
+    conv_zero = Conversation(SequenceProvider(explicit_zero), budget=SMALL)
+    await conv_zero.ask("测试显式零输出")
+    snap_zero = conv_zero.context_snapshot()
+    assert snap_zero.source == "reported" and snap_zero.tokens == 5_000
+    await conv_zero.close()
+
+
+async def test_summary_requests_enforce_independent_input_and_output_budgets():
+    budget_16k = ContextBudget.for_provider(16_384, 2_048, local=True)
+    assert budget_16k.summary_output_tokens == 1_024
+    assert budget_16k.summary_input_limit == 16_384 - 1_024 - 1_639 == 13_721
+    assert budget_16k.summary_input_limit > budget_16k.send_input_limit
+
+    seen_limits: list[tuple[bool, int | None]] = []
+
+    class RecordingBudgetProvider:
+        async def stream(self, messages, system, tools=(), *, allow_tools=True, max_output_tokens=None):
+            seen_limits.append((allow_tools, max_output_tokens))
+            if not allow_tools:
+                yield summary_reply()
+            else:
+                yield response("继续完成")
+
+        async def close(self):
+            return None
+
+    history = [
+        text("user", "轮次一 " + ("a" * 8_000)),
+        text("assistant", "回复一 " + ("b" * 8_000)),
+        text("user", "轮次二 " + ("c" * 8_000)),
+        text("assistant", "回复二 " + ("d" * 8_000)),
+        text("user", "轮次三 " + ("e" * 8_000)),
+        text("assistant", "回复三 " + ("f" * 4_000)),
+    ]
+    compacted = await compact_history(RecordingBudgetProvider(), history, budget_16k)
+    assert compacted.removed > 0
+    assert seen_limits == [(False, 1_024)]
+
+    for protocol, cls, plain_frames, _ in CASES:
+        provider, wire_requests, _ = adapter(protocol, cls, lambda pf=plain_frames: SSEBody(pf()))
+        try:
+            with pytest.raises(CompactionError):
+                await compact_history(provider, history, budget_16k)
+            sent_body = wire_requests[0][1]
+            limit_key = "max_output_tokens" if protocol == "openai-responses" else "max_tokens"
+            assert sent_body[limit_key] == 1_024
+        finally:
+            await provider.close()

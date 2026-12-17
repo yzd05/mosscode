@@ -17,6 +17,7 @@ from uuid import uuid4
 from .config import ProviderConfig
 from .context import estimate_text
 from .credentials import placeholder_problem
+from .failure_evidence import RecentModification, extract_failure_evidence, format_failure_evidence
 from .limits import stream
 from .memory import find_secret
 from .mentions import find_mentions
@@ -231,7 +232,30 @@ def build_failure_draft(conversation, *, budget_bytes: int = DRAFT_BUDGET_BYTES)
             if user_goal:
                 break
 
+    registry = getattr(conversation, "registry", None)
+    root = getattr(getattr(registry, "permissions", None), "root", None)
+    session_dir = getattr(getattr(registry, "permissions", None), "session_dir", None)
+
+    recent_mods: list[RecentModification] = []
+    seen_mod_paths: set[str] = set()
+    for msg in reversed(history):
+        if msg.role != "tool":
+            continue
+        for res in reversed(msg.tool_results):
+            if res.name not in {"edit_file", "write_file"} or res.is_error:
+                continue
+            mod_path = res.details.get("path")
+            if not isinstance(mod_path, str) or not mod_path or mod_path in seen_mod_paths:
+                continue
+            seen_mod_paths.add(mod_path)
+            raw_syms = res.details.get("changed_symbols")
+            syms = tuple(s for s in raw_syms if isinstance(s, str)) if isinstance(raw_syms, list) else ()
+            raw_rng = res.details.get("line_range")
+            rng = (int(raw_rng[0]), int(raw_rng[1])) if isinstance(raw_rng, list) and len(raw_rng) == 2 else None
+            recent_mods.append(RecentModification(mod_path, syms, rng))
+
     failure_text = ""
+    evidence_summary = ""
     verify_cmd = ""
     for msg in reversed(history):
         if msg.synthetic == SHELL:
@@ -241,9 +265,13 @@ def build_failure_draft(conversation, *, budget_bytes: int = DRAFT_BUDGET_BYTES)
                 cmd_m = _SHELL_CMD_RE.search(msg.text)
                 out_m = _SHELL_OUT_RE.search(msg.text)
                 cmd = _sanitize_draft_block(cmd_m.group(1)) if cmd_m else ""
-                out = _sanitize_draft_block(out_m.group(1)) if out_m else ""
+                raw_out = out_m.group(1) if out_m else ""
+                out = _sanitize_draft_block(raw_out)
                 if cmd and not verify_cmd:
                     verify_cmd = cmd
+                ev = extract_failure_evidence(raw_out, root=root, recent_edits=recent_mods)
+                if ev.has_evidence:
+                    evidence_summary = _sanitize_draft_block(format_failure_evidence(ev, max_chars=1200))
                 failure_text = f"命令：{cmd}（退出码 {code}）\n{_clip_utf8(out, 2000, from_tail=True)}".strip()
                 break
         if msg.role == "tool":
@@ -262,6 +290,23 @@ def build_failure_draft(conversation, *, budget_bytes: int = DRAFT_BUDGET_BYTES)
                             pass
                     if cmd and not verify_cmd:
                         verify_cmd = cmd
+                    source_output = res.output
+                    persisted_raw = res.details.get("persisted")
+                    if isinstance(persisted_raw, str) and isinstance(session_dir, Path):
+                        try:
+                            persisted_file = Path(persisted_raw).resolve()
+                            if persisted_file.is_relative_to(session_dir.resolve()) and persisted_file.is_file():
+                                source_output = persisted_file.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            pass
+                    ev = extract_failure_evidence(
+                        source_output,
+                        root=root,
+                        recent_edits=recent_mods,
+                        persisted_path=persisted_raw if isinstance(persisted_raw, str) else None,
+                    )
+                    if ev.has_evidence:
+                        evidence_summary = _sanitize_draft_block(format_failure_evidence(ev, max_chars=1200))
                     out = _sanitize_draft_block(res.output)
                     header = f"命令：{cmd}" if cmd else "命令执行失败"
                     if exit_code is not None:
@@ -291,6 +336,8 @@ def build_failure_draft(conversation, *, budget_bytes: int = DRAFT_BUDGET_BYTES)
     sections: list[str] = []
     if user_goal:
         sections.append("问题描述：\n" + _clip_utf8(user_goal, 1200))
+    if evidence_summary:
+        sections.append(evidence_summary)
     if failure_text:
         sections.append("最近报错：\n```\n" + failure_text + "\n```")
     if recent_diff:

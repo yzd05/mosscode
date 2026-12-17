@@ -4,13 +4,15 @@ Decided once, before a result enters the history, and never revisited, so reques
 keep a byte-identical prefix for prompt caching.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .context import estimate_text
 from .messages import Message, ToolResult
+
+OverflowSummarizer = Callable[[str, str, dict[str, Any]], tuple[str, dict[str, Any]] | None]
 
 RESULT_TOKENS = 12_500
 MESSAGE_TOKENS = 50_000
@@ -43,7 +45,15 @@ def preview(text: str, tokens: int, path: Path | None) -> str:
     )
 
 
-def store(text: str, details: dict[str, Any], session: ResultStore | None, call_id: str) -> tuple[str, dict[str, Any]]:
+def store(
+    text: str,
+    details: dict[str, Any],
+    session: ResultStore | None,
+    call_id: str,
+    *,
+    name: str = "",
+    summarize: OverflowSummarizer | None = None,
+) -> tuple[str, dict[str, Any]]:
     tokens = estimate_text(text)
     path = None
     if session is not None:
@@ -53,7 +63,15 @@ def store(text: str, details: dict[str, Any], session: ResultStore | None, call_
             path = None
     extra = {"persisted": str(path)} if path else {"truncated": True}
     extra["budgeted"] = True
-    return preview(text, tokens, path), {**details, **extra}
+    merged = {**details, **extra}
+    rendered = preview(text, tokens, path)
+    if summarize is not None:
+        extracted = summarize(name, text, merged)
+        if extracted is not None:
+            summary_text, merged = extracted
+            if summary_text:
+                rendered = f"{summary_text}\n\n{rendered}"
+    return rendered, merged
 
 
 def bound_result(
@@ -64,11 +82,12 @@ def bound_result(
     session: ResultStore | None,
     *,
     limit: int = RESULT_TOKENS,
+    summarize: OverflowSummarizer | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """One result over the threshold is stored."""
     if name in EXEMPT or estimate_text(text) <= limit:
         return text, details
-    return store(text, details, session, call_id)
+    return store(text, details, session, call_id, name=name, summarize=summarize)
 
 
 def share(sizes: Sequence[int], available: int) -> int:
@@ -104,7 +123,13 @@ def shorten_read(result: ToolResult, tokens: int) -> ToolResult:
     return replace(result, output="\n".join([*lines[:kept], note]), details=details)
 
 
-def bound_message(message: Message, session: ResultStore | None, *, limit: int = MESSAGE_TOKENS) -> Message:
+def bound_message(
+    message: Message,
+    session: ResultStore | None,
+    *,
+    limit: int = MESSAGE_TOKENS,
+    summarize: OverflowSummarizer | None = None,
+) -> Message:
     """One batch over the combined budget: reads are cut to shorter pages, then other results stored, largest first."""
     results = list(message.tool_results)
     sizes = [estimate_text(r.model_text()) for r in results]
@@ -134,7 +159,14 @@ def bound_message(message: Message, session: ResultStore | None, *, limit: int =
         if total <= limit:
             break
         result = results[index]
-        output, details = store(result.output, result.details, session, result.call_id)
+        output, details = store(
+            result.output,
+            result.details,
+            session,
+            result.call_id,
+            name=result.name,
+            summarize=summarize,
+        )
         results[index] = replace(result, output=output, details=details)
         updated = estimate_text(results[index].model_text())
         total += updated - sizes[index]

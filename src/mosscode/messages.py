@@ -191,6 +191,7 @@ class RunStopped:
         "max_tokens",
         "unknown_tools",
         "repeated_calls",
+        "no_progress",
         "finish_check_failed",
         "cancelled",
         "error",
@@ -200,7 +201,16 @@ class RunStopped:
     results: tuple[ToolResult, ...] = ()
 
 
-STOPPED_EARLY = frozenset({"max_iterations", "max_tokens", "unknown_tools", "repeated_calls", "finish_check_failed"})
+STOPPED_EARLY = frozenset(
+    {
+        "max_iterations",
+        "max_tokens",
+        "unknown_tools",
+        "repeated_calls",
+        "no_progress",
+        "finish_check_failed",
+    }
+)
 
 
 @dataclass(frozen=True)

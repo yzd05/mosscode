@@ -12,11 +12,13 @@ from pathlib import Path
 from pydantic import Field, model_validator
 
 from ..credentials import placeholder_problem
+from ..failure_evidence import RecentModification, analyze_modification, diagnose_unmatched_edit
 from ..images import ImageError, image_ref, load_image, sniff, store_failure
 from .base import IMAGES, Params, Tool, ToolFailure, file_io, image_context
 from .diffing import unified_diff
 
 READ_LIMIT = 2000
+LOCAL_SMALL_READ_LINES = 250
 LINE_LIMIT = 2000
 READ_BUDGET = 56 * 1024
 PREVIEW_LINES = 16
@@ -74,6 +76,7 @@ class FileState:
 
     def __init__(self):
         self._seen: dict[str, tuple[int, int]] = {}
+        self._recent_modifications: dict[str, RecentModification] = {}
 
     @staticmethod
     def stamp(path: Path) -> tuple[int, int]:
@@ -94,7 +97,19 @@ class FileState:
         """A fork starts from what its parent has read."""
         state = FileState()
         state._seen = dict(self._seen)
+        state._recent_modifications = dict(self._recent_modifications)
         return state
+
+    def record_modification(
+        self,
+        display: str,
+        changed_symbols: tuple[str, ...],
+        line_range: tuple[int, int],
+    ) -> None:
+        self._recent_modifications[display] = RecentModification(display, changed_symbols, line_range)
+
+    def recent_modifications(self) -> tuple[RecentModification, ...]:
+        return tuple(self._recent_modifications.values())
 
     def record(self, path: Path, stamp: tuple[int, int] | None = None) -> None:
         self._seen[self._key(path)] = stamp if stamp is not None else self.stamp(path)
@@ -178,8 +193,18 @@ class ReadFile(FileTool):
     )
     params_model = ReadParams
 
+    def __init__(self, root: Path, state: FileState | None = None, *, page_limit: int | None = None):
+        super().__init__(root, state)
+        self.page_limit = page_limit
+
+    def _effective_limit(self, params: ReadParams) -> int:
+        if self.page_limit is None:
+            return params.limit
+        return min(params.limit, self.page_limit)
+
     async def execute(self, params: ReadParams):
         accepts, store = image_context()
+        page_limit = self._effective_limit(params)
 
         def read():
             path = self.read_path(params.path)
@@ -204,7 +229,7 @@ class ReadFile(FileTool):
                         continue
                     if more:
                         continue
-                    if len(selected) >= params.limit:
+                    if len(selected) >= page_limit:
                         more = True
                         continue
                     text = line.rstrip("\n").rstrip("\r")
@@ -328,6 +353,7 @@ class ReadFile(FileTool):
 
         raw_lines = text.splitlines()
         total = len(raw_lines)
+        page_limit = self._effective_limit(params)
         slice_start = max(start_line, params.offset) if "offset" in params.model_fields_set else start_line
         slice_end = min(end_line, total)
         selected: list[str] = []
@@ -335,7 +361,7 @@ class ReadFile(FileTool):
         size = 0
         long_lines = 0
         for number in range(slice_start, slice_end + 1):
-            if len(selected) >= params.limit:
+            if len(selected) >= page_limit:
                 more = True
                 break
             line_text = raw_lines[number - 1]
@@ -432,6 +458,17 @@ class WriteFile(FileTool):
             self.state.record(path)
             name = self.display(path)
             details = {"path": str(path), "bytes": len(params.content.encode("utf-8")), "created": not existed}
+            analysis = analyze_modification(
+                path,
+                before if existed else None,
+                params.content,
+                name,
+                1,
+                max(1, line_count(params.content)),
+            )
+            details.update(analysis.as_details())
+            if analysis.semantic_status in {"logic_changed", "created"}:
+                self.state.record_modification(name, analysis.changed_symbols, analysis.line_range)
             if not existed:
                 return f"已创建 {name}（{line_count(params.content)} 行）。", details
             if before is None:
@@ -648,10 +685,12 @@ class EditFile(FileTool):
 
         count = len(spans)
         if count == 0:
+            diag = diagnose_unmatched_edit(work, old)
             raise ToolFailure(
                 "match_count",
-                "原文匹配 0 次；文件未修改。请重新读取文件确认当前内容，old_text 不要包含行号。",
+                f"原文匹配 0 次；文件未修改。{diag.message}",
                 matches=0,
+                diagnostic=diag.as_details(),
             )
         if count > 1 and not item.replace_all:
             raise ToolFailure(
@@ -751,7 +790,15 @@ class EditFile(FileTool):
             name = self.display(path)
             where = f"第 {first} 行" if last <= first else f"第 {first}–{last} 行"
             message = f"已修改 {name}：替换 {count} 处，{where}。"
-            details = {"path": str(path), "matches": count, "diff": unified_diff(text, result, name)}
+            analysis = analyze_modification(path, text, result, name, first, last)
+            if analysis.semantic_status in {"logic_changed", "created"}:
+                self.state.record_modification(name, analysis.changed_symbols, analysis.line_range)
+            details = {
+                "path": str(path),
+                "matches": count,
+                "diff": unified_diff(text, result, name),
+                **analysis.as_details(),
+            }
             diagnostic = _syntax_diagnostic(path, result, name)
             if diagnostic and _syntax_diagnostic(path, text, name) is None:
                 message += f"\n注意：修改后检测到语法错误（{diagnostic}），请检查并修复。"

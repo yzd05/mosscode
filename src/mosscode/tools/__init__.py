@@ -1,10 +1,11 @@
 from pathlib import Path
 
+from ..failure_evidence import make_overflow_summarizer
 from ..permissions import PermissionPolicy
 from ..todo import TodoList
 from .ask import AskUser
 from .base import ToolRegistry
-from .files import EditFile, FileState, ReadFile, WriteFile
+from .files import LOCAL_SMALL_READ_LINES, EditFile, FileState, ReadFile, WriteFile
 from .plan import ExitPlanMode
 from .process import ExecuteCommand
 from .repomap import RepoMap
@@ -50,14 +51,16 @@ def create_default_registry(
     state = FileState()
     if preset == "local-small":
         tools = (
-            ReadFile(root, state),
+            ReadFile(root, state, page_limit=LOCAL_SMALL_READ_LINES),
             Glob(root),
             Grep(root),
             EditFile(root, state),
             WriteFile(root, state),
             ExecuteCommand(root, shell),
         )
-        return ToolRegistry(tools, permissions=policy)
+        registry = ToolRegistry(tools, permissions=policy)
+        registry.summarize_overflow = make_overflow_summarizer(root, state.recent_modifications)
+        return registry
     search_tool = None
     if web and web_search is not None:
         from ..web_search import create_backend
@@ -83,7 +86,9 @@ def create_default_registry(
         tools += (AskUser(root),)
     if search_tool is not None:
         tools += (search_tool,)
-    return ToolRegistry(tools, permissions=policy, todos_factory=TodoList)
+    registry = ToolRegistry(tools, permissions=policy, todos_factory=TodoList)
+    registry.summarize_overflow = make_overflow_summarizer(root, state.recent_modifications)
+    return registry
 
 
 def web_tools(registry: ToolRegistry, root: Path) -> tuple:

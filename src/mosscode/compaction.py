@@ -313,9 +313,23 @@ def boundary(summary: str, quotes: Sequence[str], omitted: int, record: Path | N
     return Message("user", tuple(blocks), synthetic=kind)
 
 
-async def _ask(provider, prompt: str, on_usage=None, limits=None) -> Completed:
+async def _ask(
+    provider,
+    prompt: str,
+    on_usage=None,
+    limits=None,
+    *,
+    max_output_tokens: int | None = None,
+) -> Completed:
     async with aclosing(
-        stream(provider, [Message("user", (ContentBlock("text", prompt),))], SYSTEM, allow_tools=False, limits=limits)
+        stream(
+            provider,
+            [Message("user", (ContentBlock("text", prompt),))],
+            SYSTEM,
+            allow_tools=False,
+            limits=limits,
+            max_output_tokens=max_output_tokens,
+        )
     ) as events:
         async for event in events:
             if isinstance(event, Completed):
@@ -335,7 +349,14 @@ def _keep_record(session: RecordStore | None, text: str, name: str) -> Path | No
 
 
 async def _summarize(
-    provider, removed: Sequence[Message], limit: int, instructions: str = "", on_usage=None, limits=None
+    provider,
+    removed: Sequence[Message],
+    limit: int,
+    instructions: str = "",
+    on_usage=None,
+    limits=None,
+    *,
+    max_output_tokens: int | None = None,
 ) -> str:
     """The summary of removed, shrinking the request while it does not fit."""
     shrink, dropped = False, 0
@@ -344,7 +365,13 @@ async def _summarize(
         response = None
         if estimate_text(SYSTEM) + estimate_text(prompt) <= limit:
             try:
-                response = await _ask(provider, prompt, on_usage, limits)
+                response = await _ask(
+                    provider,
+                    prompt,
+                    on_usage,
+                    limits,
+                    max_output_tokens=max_output_tokens,
+                )
             except ProviderError as exc:
                 if exc.code == "budget_exhausted":
                     raise
@@ -385,7 +412,15 @@ async def compact_history(
     if cut == 0:
         raise CompactionError(NOTHING, "nothing")
     removed, tail = list(history[:cut]), list(history[cut:])
-    summary = await _summarize(provider, removed, budget.manual_limit, instructions, on_usage, limits)
+    summary = await _summarize(
+        provider,
+        removed,
+        budget.summary_input_limit,
+        instructions,
+        on_usage,
+        limits,
+        max_output_tokens=budget.summary_output_tokens,
+    )
     quotes, omitted = fit_quotes(collect_quotes(removed), budget=quote_budget(budget))
     record = _keep_record(session, record_text(removed), "compact")
     return Compacted([boundary(summary, quotes, omitted, record)] + tail, cut, estimate_text(summary), record)
@@ -454,7 +489,14 @@ async def collapse_segment(
     """A summary of the history from the end of the last collapse up to end; the history itself is not changed."""
     start = collapses[-1].end if collapses else 0
     removed = list(history[start:end])
-    summary = await _summarize(provider, removed, budget.manual_limit, on_usage=on_usage, limits=limits)
+    summary = await _summarize(
+        provider,
+        removed,
+        budget.summary_input_limit,
+        on_usage=on_usage,
+        limits=limits,
+        max_output_tokens=budget.summary_output_tokens,
+    )
     quotes, omitted = fit_quotes(collect_quotes(removed), budget=quote_budget(budget))
     record = _keep_record(session, record_text(removed, "折叠"), "collapse")
     message = boundary(summary, quotes, omitted, record, COLLAPSE)

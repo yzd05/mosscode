@@ -121,6 +121,15 @@ async def execute_batch(
                 )
         save()
         if registry.message_tokens is not None:
-            history[position] = bound_message(history[position], registry.session, limit=registry.message_tokens)
+            history[position] = bound_message(
+                history[position],
+                registry.session,
+                limit=registry.message_tokens,
+                summarize=registry.summarize_overflow,
+            )
         else:
-            history[position] = bound_message(history[position], registry.session)
+            history[position] = bound_message(
+                history[position],
+                registry.session,
+                summarize=registry.summarize_overflow,
+            )

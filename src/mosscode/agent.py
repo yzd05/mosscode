@@ -7,7 +7,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -65,6 +65,7 @@ from .messages import (
     message_id,
     user_content,
 )
+from .providers import serialize_tools
 from .redaction import redact, redact_value
 from .tool_core import ToolRegistry
 from .tool_execution import execute_batch
@@ -82,6 +83,7 @@ class Provider(Protocol):
         tools: Sequence[ToolDefinition] = (),
         *,
         allow_tools: bool = True,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]: ...
     async def close(self) -> None: ...
 
@@ -101,6 +103,43 @@ class _NullActiveSkills:
 
     def clear(self) -> None:
         pass
+
+
+@dataclass(frozen=True)
+class ProgressDecision:
+    reminder: Supplement | None = None
+    stop_notice: str | None = None
+
+
+@runtime_checkable
+class ProgressTracker(Protocol):
+    def observe(
+        self,
+        calls: Sequence[ToolCall],
+        results: Sequence[ToolResult],
+        *,
+        compact_mode: bool = False,
+    ) -> ProgressDecision: ...
+
+    def reset(self) -> None: ...
+
+
+class _NullProgressTracker:
+    def observe(
+        self,
+        calls: Sequence[ToolCall],
+        results: Sequence[ToolResult],
+        *,
+        compact_mode: bool = False,
+    ) -> ProgressDecision:
+        return ProgressDecision()
+
+    def reset(self) -> None:
+        pass
+
+
+def _null_progress_tracker(_registry: ToolRegistry | None = None) -> ProgressTracker:
+    return _NullProgressTracker()
 
 
 @runtime_checkable
@@ -238,6 +277,7 @@ class AgentPolicies:
     today: Callable[[], str] = _default_today
     needs_finish_check: Callable[[ToolCall, ToolResult, ToolRegistry], bool] = needs_finish_check
     active_skills_factory: Callable[[], ActiveSkillStore] = _NullActiveSkills
+    progress_tracker_factory: Callable[[ToolRegistry | None], ProgressTracker] = _null_progress_tracker
     records: TranscriptRecords = field(default_factory=TranscriptRecords)
 
 
@@ -410,7 +450,7 @@ class AgentLoop:
         self._anchored_supplements = ""
         self._anchored_env = ""
         self._last_env_tokens = 0
-        self._fixed_cache: tuple[tuple, str, str, str, str, Any, str, int] | None = None
+        self._fixed_cache: tuple[str, tuple, str, str, str, str, Any, str, int] | None = None
         self.compact_failures = 0
         self.compactions = 0
         self.collapses: list[Collapse] = []
@@ -631,13 +671,21 @@ class AgentLoop:
         prompt = PromptRequest(self._prompt(definitions), prefix + extra)
         return stream(self.provider, messages, prompt, definitions, limits=self.run_budget)
 
+    def _provider_protocol(self) -> str:
+        protocol = getattr(getattr(self.provider, "config", None), "protocol", None)
+        if protocol in {"anthropic-messages", "openai-responses", "openai-chat-completions"}:
+            return protocol
+        return "openai-chat-completions"
+
     def _fixed_bundle(self, definitions=None) -> tuple[str, int]:
         defs = self._definitions() if definitions is None else definitions
+        protocol = self._provider_protocol()
         cached = self._fixed_cache
         if cached is not None:
-            c_defs, c_sys, c_inst, c_skill, c_agent, c_builder, c_text, c_tokens = cached
+            c_proto, c_defs, c_sys, c_inst, c_skill, c_agent, c_builder, c_text, c_tokens = cached
             if (
-                c_sys == self.system
+                c_proto == protocol
+                and c_sys == self.system
                 and c_inst == self.instructions
                 and c_skill == self.skill_catalog
                 and c_agent == self.agent_catalog
@@ -646,10 +694,12 @@ class AgentLoop:
                 and all(a is b for a, b in zip(defs, c_defs))
             ):
                 return c_text, c_tokens
-        schemas = json.dumps([asdict(d) for d in defs], ensure_ascii=False)
+        wire_tools = serialize_tools(defs, protocol) if defs else []
+        schemas = json.dumps(wire_tools, ensure_ascii=False, separators=(",", ":")) if wire_tools else ""
         text = self._prompt(defs) + schemas
         tokens = estimate_text(text)
         self._fixed_cache = (
+            protocol,
             defs,
             self.system,
             self.instructions,
@@ -660,6 +710,13 @@ class AgentLoop:
             tokens,
         )
         return text, tokens
+
+    def _overflow_gate_message(self, input_tokens: int) -> str:
+        return (
+            f"请求输入估算（{input_tokens}）加上输出上限（{self.budget.max_output_tokens}）"
+            f"与安全余量（{self.budget.send_margin}）超出上下文窗口（{self.budget.window}），请求未发送；"
+            "请缩小单次输入、附件或读取范围。"
+        )
 
     def _fixed_text(self) -> str:
         """System prompt and tool definitions, for a full estimate when no usage anchors it."""
@@ -961,6 +1018,7 @@ class AgentLoop:
         committed = False
         continued, before = 0, ""
         finish_failures = 0
+        progress = self.policies.progress_tracker_factory(self.registry)
 
         def outcomes():
             return self.history[-1].tool_results if committed and self.history[-1].role == "tool" else ()
@@ -975,6 +1033,7 @@ class AgentLoop:
                 yield IterationProgress(iteration, self.max_iterations, self.mode)
                 if committed and (self.pending or self.notifications):
                     last_round, repeats, self._repeat = "", 0, None
+                    progress.reset()
                 if committed and self.pending:
                     texts, self.pending = tuple(self.pending), []
                     images, self.pending_images = self.pending_images, {}
@@ -985,13 +1044,21 @@ class AgentLoop:
                     self._append(Message("user", (ContentBlock("text", "\n\n".join(texts)),), synthetic=NOTIFICATION))
                     yield TasksNotified(texts)
                 fresh = [] if committed else [user, *([attachments] if attachments else [])]
-                size = self.estimate(fresh, env.text) if self._may_compact() else 0
-                if self._may_compact() and size >= self.budget.auto_threshold:
+                notes = await self._hook("pre_send", {"iteration": str(iteration)})
+                saved_reminder_state = (self._announced, self._reannounce, self._gap, self._repeat)
+                reminder, standing = self._reminder(iteration, notes)
+                outgoing = [*fresh, *([reminder] if reminder is not None else [])]
+                size = self.estimate(outgoing, env.text)
+                if self._may_compact() and (size >= self.budget.auto_threshold or size > self.budget.send_input_limit):
+                    self._announced, self._reannounce, self._gap, self._repeat = saved_reminder_state
                     async with aclosing(self._compact(estimate=size)) as events:
                         async for event in events:
                             yield event
-                notes = await self._hook("pre_send", {"iteration": str(iteration)})
-                reminder, standing = self._reminder(iteration, notes)
+                    reminder, standing = self._reminder(iteration, notes)
+                    outgoing = [*fresh, *([reminder] if reminder is not None else [])]
+                    size = self.estimate(outgoing, env.text)
+                if size > self.budget.send_input_limit:
+                    raise ProviderError(self._overflow_gate_message(size), code="context_overflow")
                 if committed:
                     if reminder is not None:
                         self._append(reminder)
@@ -1000,6 +1067,11 @@ class AgentLoop:
                     fresh.append(reminder)
                 rescued, dropped, recovery = False, 0, None
                 while True:
+                    current_size = self.estimate(fresh, env.text) + (
+                        estimate_text(recovery.render()) if recovery is not None else 0
+                    )
+                    if current_size > self.budget.send_input_limit:
+                        raise ProviderError(self._overflow_gate_message(current_size), code="context_overflow")
                     request = deepcopy(self.projected()) + fresh
                     collector = ResponseCollector()
                     try:
@@ -1057,6 +1129,7 @@ class AgentLoop:
                     final.usage,
                     len(self.history) - self._collapsed + len(self.collapses),
                     self._last_env_tokens + estimate_text(self._anchored_supplements),
+                    estimated_output=estimate_message(final.message),
                 )
                 truncated = final.stop_reason == "max_tokens"
                 if not calls:
@@ -1172,8 +1245,15 @@ class AgentLoop:
                     return
                 if self.pending or self.notifications:
                     last_round, repeats, self._repeat = "", 0, None
+                    progress.reset()
                     continue
                 done = self.history[position].tool_results if len(self.history) > position else ()
+                decision = progress.observe(calls, done, compact_mode=self.budget.compact_mode)
+                if decision.stop_notice:
+                    yield RunStopped("no_progress", decision.stop_notice, iteration, outcomes())
+                    return
+                if decision.reminder is not None:
+                    self._repeat = decision.reminder
                 key = round_key(calls, done)
                 repeats, last_round = (repeats + 1 if key == last_round else 1), key
                 if repeats >= REPEAT_STOP:

@@ -577,6 +577,7 @@ class AcpEventMapper:
                     "max_tokens",
                     "unknown_tools",
                     "repeated_calls",
+                    "no_progress",
                     "finish_check_failed",
                     "error",
                 }

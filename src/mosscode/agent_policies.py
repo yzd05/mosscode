@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .agent import AgentPolicies, TranscriptRecords, needs_finish_check
+from .failure_evidence import create_progress_tracker
 from .messages import ToolCall, ToolResult
 from .prompts import (
     active_skills,
@@ -37,6 +38,7 @@ CODING_AGENT_POLICIES = AgentPolicies(
     today=current_date,
     needs_finish_check=coding_needs_finish_check,
     active_skills_factory=ActiveSkills,
+    progress_tracker_factory=create_progress_tracker,
     records=TranscriptRecords(
         message=message_record,
         clear=clear_record,

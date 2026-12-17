@@ -1,5 +1,6 @@
 """One model-call allowance shared by the agents of a local run."""
 
+import inspect
 from contextlib import aclosing
 from dataclasses import dataclass
 
@@ -46,12 +47,32 @@ class RunBudget:
             self.parent.mark_incomplete()
 
 
-async def stream(provider, messages, system, tools=(), *, allow_tools=True, limits=None):
+def _accepts_max_output_tokens(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "max_output_tokens" for p in params)
+
+
+async def stream(
+    provider,
+    messages,
+    system,
+    tools=(),
+    *,
+    allow_tools=True,
+    limits=None,
+    max_output_tokens: int | None = None,
+):
     if limits is not None:
         limits.enter()
     completed = False
+    kwargs = {"allow_tools": allow_tools}
+    if max_output_tokens is not None and _accepts_max_output_tokens(provider.stream):
+        kwargs["max_output_tokens"] = max_output_tokens
     try:
-        async with aclosing(provider.stream(messages, system, tools, allow_tools=allow_tools)) as events:
+        async with aclosing(provider.stream(messages, system, tools, **kwargs)) as events:
             async for event in events:
                 if isinstance(event, Completed):
                     completed = True

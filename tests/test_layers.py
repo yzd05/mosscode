@@ -106,6 +106,7 @@ L2_FILES = frozenset(
         "conversation_skills.py",
         "credentials.py",
         "expert.py",
+        "failure_evidence.py",
         "follow.py",
         "goal.py",
         "mcp_client.py",

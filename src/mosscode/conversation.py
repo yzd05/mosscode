@@ -1093,6 +1093,7 @@ class Conversation(_ConversationSkillsMixin):
             "max_tokens": "回复达到输出上限被截断",
             "unknown_tools": "模型连续调用不存在的工具",
             "repeated_calls": "模型连续多轮重复相同的工具调用",
+            "no_progress": "修复尝试未取得有效进展",
         }
         if reason != "completed":
             return self.pause_goal(stops.get(reason, "本轮没有正常结束"))

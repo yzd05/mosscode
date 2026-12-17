@@ -560,6 +560,7 @@ class SDKProvider:
         tools: Sequence[ToolDefinition] = (),
         *,
         allow_tools: bool = True,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
         if _has_images(messages):
             messages = await asyncio.to_thread(_with_images, messages, self.config.accepts_images, self._encode)
@@ -568,7 +569,15 @@ class SDKProvider:
             produced = False
             retry = None
             try:
-                async with aclosing(self._stream(messages, system, tools, allow_tools=allow_tools)) as events:
+                async with aclosing(
+                    self._stream(
+                        messages,
+                        system,
+                        tools,
+                        allow_tools=allow_tools,
+                        max_output_tokens=max_output_tokens,
+                    )
+                ) as events:
                     async for event in events:
                         if not (isinstance(event, Delta) and event.kind == "thinking" and not event.text):
                             produced = True
@@ -590,6 +599,7 @@ class SDKProvider:
         tools: Sequence[ToolDefinition] = (),
         *,
         allow_tools: bool = True,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
         raise NotImplementedError
         yield
@@ -605,12 +615,14 @@ class AnthropicProvider(SDKProvider):
         tools: Sequence[ToolDefinition] = (),
         *,
         allow_tools: bool = True,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
         config = self.config
         prompt = as_prompt(system)
+        output_limit = config.max_output_tokens if max_output_tokens is None else max_output_tokens
         options: dict[str, Any] = {
             "model": config.model,
-            "max_tokens": config.max_output_tokens,
+            "max_tokens": output_limit,
             "messages": _turns(messages, config.protocol, self._encode),
             "stream": True,
         }
@@ -658,6 +670,10 @@ class AnthropicProvider(SDKProvider):
             options["thinking"] = {k: v for k, v in config.thinking.items() if k != "effort"}
             if "effort" in config.thinking:
                 options["output_config"] = {"effort": config.thinking["effort"]}
+        if max_output_tokens is not None and not allow_tools and isinstance(options.get("thinking"), dict):
+            budget_tokens = options["thinking"].get("budget_tokens")
+            if isinstance(budget_tokens, int) and budget_tokens >= output_limit:
+                options.pop("thinking", None)
         ended = False
         raw_blocks: dict[int, dict[str, Any]] = {}
         arguments: dict[int, str] = {}
@@ -776,6 +792,7 @@ class ResponsesProvider(SDKProvider):
         tools: Sequence[ToolDefinition] = (),
         *,
         allow_tools: bool = True,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
         prompt = as_prompt(system)
         inputs: list[dict[str, Any]] = [
@@ -804,11 +821,12 @@ class ResponsesProvider(SDKProvider):
         inputs.extend(
             {"role": "developer", "content": s.render()} for s in prompt.supplements if s.kind not in PREFIX_KINDS
         )
+        output_limit = self.config.max_output_tokens if max_output_tokens is None else max_output_tokens
         options: dict[str, Any] = {
             "model": self.config.model,
             "input": inputs,
             "store": False,
-            "max_output_tokens": self.config.max_output_tokens,
+            "max_output_tokens": output_limit,
             "stream": True,
         }
         if prompt.stable:
@@ -952,6 +970,7 @@ class ChatCompletionsProvider(SDKProvider):
         tools: Sequence[ToolDefinition] = (),
         *,
         allow_tools: bool = True,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
         prompt = as_prompt(system)
         history = [{"role": "system", "content": s.render()} for s in prompt.supplements if s.kind in PREFIX_KINDS]
@@ -1001,10 +1020,11 @@ class ChatCompletionsProvider(SDKProvider):
             if marked_history is not history:
                 plain_history = history
                 history = marked_history
+        output_limit = self.config.max_output_tokens if max_output_tokens is None else max_output_tokens
         options: dict[str, Any] = {
             "model": self.config.model,
             "messages": history,
-            self.config.max_tokens_field: self.config.max_output_tokens,
+            self.config.max_tokens_field: output_limit,
             "stream": True,
         }
         if self.config.stream_usage:
@@ -1098,6 +1118,7 @@ class ModelProvider(Protocol):
         tools: Sequence[ToolDefinition] = (),
         *,
         allow_tools: bool = True,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]: ...
 
     async def close(self) -> None: ...

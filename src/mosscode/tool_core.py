@@ -323,6 +323,7 @@ class ToolRegistry:
         self.task_id = ""
         self.result_tokens: int | None = None
         self.message_tokens: int | None = None
+        self.summarize_overflow: Callable[[str, str, dict[str, Any]], tuple[str, dict[str, Any]] | None] | None = None
         self._todos_factory = todos_factory
         self.todos: TodoStore = todos_factory() if todos_factory is not None else _NullTodoStore()
         if any(tool.root != self.permissions.root for tool in self._tools.values()):
@@ -397,6 +398,7 @@ class ToolRegistry:
         view.images = self.images
         view.commands, view.task_id = self.commands, self.task_id
         view.result_tokens, view.message_tokens = self.result_tokens, self.message_tokens
+        view.summarize_overflow = self.summarize_overflow
         view.forbidden = frozenset(forbidden)
         for name, tool in self._tools.items():
             if keep is not None and not keep(name):
@@ -436,7 +438,15 @@ class ToolRegistry:
         if call.name in EXEMPT:
             return bounded_output(output, details)
         limit = self.result_tokens if self.result_tokens is not None else RESULT_TOKENS
-        return bound_result(call.name, call.id, output, details, self.session, limit=limit)
+        return bound_result(
+            call.name,
+            call.id,
+            output,
+            details,
+            self.session,
+            limit=limit,
+            summarize=self.summarize_overflow,
+        )
 
     async def _invoke(self, call: ToolCall, tool: Tool, params: Params) -> ToolResult:
         CURRENT_CALL.set(call)

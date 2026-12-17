@@ -50,7 +50,7 @@ class _UnconfiguredProvider:
     def __init__(self) -> None:
         self.thinking: str | None = None
 
-    async def stream(self, messages, system, tools=(), *, allow_tools=True):
+    async def stream(self, messages, system, tools=(), *, allow_tools=True, max_output_tokens=None):
         raise ProviderError("尚未配置模型提供方，请输入 /connect 或运行 moss setup 完成配置。")
         yield
 

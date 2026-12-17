@@ -1,5 +1,6 @@
 """Approximate context accounting: no tokenizer, anchored on the last reported usage."""
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -14,6 +15,9 @@ MIN_THRESHOLD = 16_000
 STANDARD_MIN_WINDOW = SUMMARY_RESERVE + AUTO_MARGIN + MIN_THRESHOLD
 LOCAL_MIN_WINDOW = 16_000
 LOCAL_MIN_THRESHOLD = 6_000
+SEND_MARGIN_RATIO = 0.10
+SUMMARY_MAX_OUTPUT_TOKENS = 4_096
+LOCAL_SUMMARY_MAX_OUTPUT_TOKENS = 1_024
 MESSAGE_OVERHEAD = 4
 
 
@@ -121,6 +125,30 @@ class ContextBudget:
     def manual_limit(self) -> int:
         return self.effective - self._manual_margin
 
+    @property
+    def send_margin(self) -> int:
+        scaled = math.ceil(self.window * SEND_MARGIN_RATIO)
+        if self.compact_mode:
+            return scaled
+        return min(AUTO_MARGIN, scaled)
+
+    @property
+    def send_input_limit(self) -> int:
+        return max(0, self.window - self.max_output_tokens - self.send_margin)
+
+    @property
+    def summary_output_tokens(self) -> int:
+        if self.compact_mode:
+            target = max(LOCAL_SUMMARY_MAX_OUTPUT_TOKENS, self.window // 16)
+            return min(self.max_output_tokens, target) if self.max_output_tokens > 0 else target
+        if self.max_output_tokens > 0:
+            return min(self.max_output_tokens, SUMMARY_MAX_OUTPUT_TOKENS)
+        return SUMMARY_MAX_OUTPUT_TOKENS
+
+    @property
+    def summary_input_limit(self) -> int:
+        return max(0, self.window - self.summary_output_tokens - self.send_margin)
+
     def problem(self) -> str | None:
         floor = self.min_threshold
         if self.compact_mode and self.window < LOCAL_MIN_WINDOW:
@@ -153,19 +181,34 @@ class ContextMeter:
         self.anchor: int | None = None
         self.anchor_length = 0
         self.anchor_extra = 0
+        self.anchor_mixed = False
 
-    def record(self, usage: Usage, history_length: int, extra_tokens: int = 0) -> None:
+    def record(
+        self,
+        usage: Usage,
+        history_length: int,
+        extra_tokens: int = 0,
+        *,
+        estimated_output: int = 0,
+    ) -> None:
         if usage.input_tokens is None:
             self.anchor = None
             self.anchor_extra = 0
+            self.anchor_mixed = False
             return
-        self.anchor = usage.input_tokens + (usage.output_tokens or 0)
+        if usage.output_tokens is None:
+            self.anchor = usage.input_tokens + max(0, estimated_output)
+            self.anchor_mixed = True
+        else:
+            self.anchor = usage.input_tokens + usage.output_tokens
+            self.anchor_mixed = False
         self.anchor_length = history_length
         self.anchor_extra = extra_tokens
 
     def invalidate(self) -> None:
         self.anchor = None
         self.anchor_extra = 0
+        self.anchor_mixed = False
 
     def measure(
         self,
@@ -182,7 +225,11 @@ class ContextMeter:
             delta_extra = current_extra - self.anchor_extra
             delta = msg_delta + delta_extra
             tokens = max(0, self.anchor + delta)
-            source: ContextSource = "reported" if len(history) == self.anchor_length and delta_extra == 0 else "mixed"
+            source: ContextSource = (
+                "reported"
+                if not self.anchor_mixed and len(history) == self.anchor_length and delta_extra == 0
+                else "mixed"
+            )
             return ContextSnapshot(tokens=tokens, source=source, anchored_tokens=self.anchor, delta_tokens=delta)
         base_tokens = estimate_text(fixed()) if fixed_tokens is None else fixed_tokens
         tokens = base_tokens + estimate_messages(history) + current_extra
