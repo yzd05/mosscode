@@ -142,7 +142,15 @@ async def test_oversized_failing_command_preserves_middle_failure_evidence_and_r
             serialize_tools(reg.definitions(), "openai-chat-completions"), ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
     )
-    assert wire_bytes == 8_123
+    std_reg = create_default_registry(project, permission_mode="bypassPermissions", load_permissions=False)
+    std_bytes = len(
+        json.dumps(
+            serialize_tools(std_reg.definitions(), "openai-chat-completions"),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    assert std_bytes - wire_bytes == 3_832
 
     budget_16k = ContextBudget.for_provider(16_384, 2_048, local=True)
     conv = Conversation(_ScriptedProvider(), registry=reg, budget=budget_16k)
