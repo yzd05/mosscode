@@ -38,7 +38,7 @@
 - **先看懂代码，再精准修改**：能按依赖关系梳理整个仓库的代码结构（`repo_map`），支持按类或函数名精准读取片段、多处原子替换并顺带检查语法；输入 `@文件` 即可附上指定文件或代码行（[工具说明](docs/reference/tools.md)）。
 - **先给方案再动手，改错了随时退回**：用 `/plan` 让助手只读排查并列出修改计划，确认后再开始改；长任务可以用 `/goal` 设定完成条件自动推进，或用 `/worktree` 开独立 Git 工作树做改动；改乱了按 `Esc Esc` 或 `/rewind` 可把文件和对话一起回退（[会话与回退](docs/reference/sessions.md)）。
 - **改前有确认，命令可进系统沙箱**：修改文件和运行命令默认都会弹出预览（含彩色 Diff）等待你确认，按 `Shift+Tab` 可随时切换权限档位（[权限说明](docs/reference/permissions.md)）；开启 `--sandbox` 后，由操作系统把命令写入限制在当前项目内，屏蔽 `~/.ssh` 等凭据目录并按域名控制联网（[沙箱说明](docs/reference/sandbox.md)）。
-- **配好环境变量就能直接用**：支持 Anthropic、OpenAI Responses 与 Chat Completions 三种常见接口（[模型服务商](docs/reference/providers.md)）；只要本机已有常见 API 密钥环境变量，无需配置文件就能启动，也可以通过向导复用已有的 Claude Code / Codex 配置，或连接本机 Ollama / LM Studio。
+- **配好环境变量就能直接用**：支持 Anthropic、OpenAI Responses 与 Chat Completions 三种常见接口（[模型服务商](docs/reference/providers.md)）；只要本机已有常见 API 密钥环境变量，无需配置文件就能启动，也可以通过向导复用已有的 Claude Code / Codex 配置，或连接本机 Ollama / LM Studio / llama.cpp（16K–48K 本机小模型可启用 `--preset local-small` 护栏模式并配合 `/expert` 按需单次求助云端）。
 - **长对话自动整理，支持按需扩展**：对话变长时自动折叠和整理上下文，支持跨会话记住项目习惯与笔记（[记忆说明](docs/reference/memory.md)），并可按需接入外部 [MCP 工具](docs/reference/mcp.md)、[Skills](docs/reference/skills.md) 与 [Hooks](docs/reference/hooks.md)。
 
 ---
@@ -114,7 +114,7 @@ cd /path/to/project
 moss
 ```
 
-运行 `moss doctor`（或 `moss doctor --ping`）可以检查环境、配置和模型连通性。更多升级与平台说明见[安装细节](docs/usage.md#安装细节)。
+运行 `moss doctor`（或 `moss doctor --ping`、`--tool-check`）可以检查环境、配置、模型连通性与本机工具调用兼容性。更多升级与平台说明见[安装细节](docs/usage.md#安装细节)。
 
 ---
 
@@ -125,7 +125,7 @@ moss
 没有环境变量时，首次运行 `moss` 会进入交互式向导（之后随时可在会话里输入 `/connect` 或运行 `moss setup --add` 添加服务）：
 
 - 支持直接复用本机已有的 Claude Code / Codex 配置；
-- 支持自动发现本机运行的 Ollama / LM Studio；
+- 支持自动发现本机运行的 Ollama / LM Studio / llama.cpp；
 - 密钥默认存进系统凭据管理器（`moss key set`），用 `moss config` 查看当前生效的配置概要。
 
 如果你更习惯手动编辑 `~/.mosscode/config.yaml`，最小配置如下（完整字段见 [config.example.yaml](config.example.yaml) 与[配置说明](docs/usage.md#配置)）：

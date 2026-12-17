@@ -6,7 +6,7 @@ README 只列出最常用的内容。这里是安装细节、全部常用配置�
 
 ## 安装细节
 
-安装后得到 `moss` 和 `mosscode` 两个相同的命令，在任意目录都能运行。uv 若提示 `~/.local/bin`（Windows 上是 `%USERPROFILE%\.local\bin`）不在 PATH 中，运行 `uv tool update-shell`，然后打开新的终端。`moss doctor` 离线检查安装、PATH、配置和依赖工具；加 `--ping`（可选 `--provider <名称>`）可发送一次最小探针验证模型连通性。
+安装后得到 `moss` 和 `mosscode` 两个相同的命令，在任意目录都能运行。uv 若提示 `~/.local/bin`（Windows 上是 `%USERPROFILE%\.local\bin`）不在 PATH 中，运行 `uv tool update-shell`，然后打开新的终端。`moss doctor` 离线检查安装、PATH、配置和依赖工具；加 `--ping`（可选 `--provider <名称>`）可发送一次最小探针验证模型连通性，加 `--tool-check` 可进一步验证本机模型端点的工具调用往返兼容性。
 
 升级：`uv tool upgrade mosscode`；卸载：`uv tool uninstall mosscode`。也可以用 pipx：`pipx install mosscode`。如需使用 `moss acp` 接入编辑器，安装可选扩展：`uv tool install "mosscode[acp]"`。
 
@@ -52,6 +52,7 @@ providers:
 | 选项 | 默认 | 说明 |
 | --- | --- | --- |
 | `default_provider` | 无 | 启动时直接使用的 Provider；未设置且有多项时启动时选择 |
+| `preset` | `standard` | 运行预设：`standard`（默认）或 `local-small`（仅用户配置与 `--preset` 生效，面向 16K–48K 本机回环模型的 6 工具护栏模式，见 [本机小窗口预设](reference/tools.md#本机小窗口预设)） |
 | `max_iterations` | 200 | 单个任务最多的模型请求次数 |
 | `shell` | `auto` | Windows 优先 Git Bash，找不到时用 PowerShell；可设 `bash`、`powershell` 或 bash.exe 路径 |
 | `system_prompt` | 默认提示 | 填写后完整替换默认系统提示 |
@@ -132,6 +133,7 @@ moss acp                      # 启动 ACP 服务，供 Zed、JetBrains IDE 等�
 | `/session` | 显示当前会话的 ID、存档路径、标题和消息数 |
 | `/rename <标题>` | 重命名当前会话标题，写入会话存档供恢复列表与 `/session` 显示 |
 | `/fork [标题]` | 从当前会话复制派生新分支并切入，原会话保持不变，随时可用 `/resume` 切回 |
+| `/expert [问题或 @路径]` | 使用本机回环模型时，预览并确认单次云端专家咨询，支持结构化补丁 Diff 预演、原子应用、本机复验与一键回滚 |
 | `/memory` | 列出已加载的项目指令文件，以及用户级和项目级的记忆笔记及目录 |
 | `/memory 名称` | 显示该笔记的路径和全文 |
 | `/connect [预设]`（别名 `/setup`） | 打开模型接入向导，快速接入本机模型、跟随外部配置或添加厂商预设并热重载生效 |

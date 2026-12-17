@@ -120,6 +120,14 @@ def test_local_small_cli_headless_and_entry_guards(monkeypatch, tmp_path, capsys
     from mosscode.tools import LOCAL_SMALL_TOOLS
 
     monkeypatch.chdir(tmp_path)
+    cloud_cfg = ProviderConfig(
+        "cloud",
+        "openai-responses",
+        "gpt-5.6",
+        api_key="test-cloud-placeholder",
+        context_window=200_000,
+        max_output_tokens=8_192,
+    )
     local_cfg = ProviderConfig(
         "local",
         "openai-chat-completions",
@@ -130,13 +138,17 @@ def test_local_small_cli_headless_and_entry_guards(monkeypatch, tmp_path, capsys
         max_output_tokens=2_048,
         explicit_limits=("context_window", "max_output_tokens"),
     )
-    local_settings = Settings((local_cfg,), "local")
+    local_settings = Settings((cloud_cfg, local_cfg), "local")
     seen_tools: list[tuple[str, ...]] = []
+    launched_tui: list[object] = []
 
     class RecordingProvider:
         closed = False
 
-        async def stream(self, messages, system, tools=(), *, allow_tools=True):
+        def __init__(self, cfg=local_cfg):
+            self.config = cfg
+
+        async def stream(self, messages, system, tools=(), *, allow_tools=True, max_output_tokens=None):
             seen_tools.append(tuple(t.name for t in tools))
             yield Delta("text", "ok")
             yield Completed(Message("assistant", (ContentBlock("text", "ok"),)), "end_turn", Usage(100, 10))
@@ -144,23 +156,34 @@ def test_local_small_cli_headless_and_entry_guards(monkeypatch, tmp_path, capsys
         async def close(self):
             self.closed = True
 
+    class FakeTuiApp:
+        def __init__(self, conversation, name, **kwargs):
+            launched_tui.append((conversation, name, kwargs))
+
+        def run(self, **kwargs):
+            return None
+
     monkeypatch.setattr(cli, "find_config", lambda: tmp_path / "config.yaml")
     monkeypatch.setattr(cli, "load_settings", lambda path: local_settings)
-    monkeypatch.setattr(cli, "create_provider", lambda cfg: RecordingProvider())
+    monkeypatch.setattr(cli, "create_provider", lambda cfg: RecordingProvider(cfg))
+    monkeypatch.setattr(cli, "MossCodeApp", FakeTuiApp)
 
     cli.main(["--prompt", "check tools", "--preset", "local-small"])
     assert capsys.readouterr().out == "ok\n"
     assert seen_tools == [LOCAL_SMALL_TOOLS]
 
-    for bad_args, expected in (
-        (["--preset", "local-small"], "无界面模式"),
-        (["--prompt", "hi", "-c", "--preset", "local-small"], "不支持恢复"),
-        (["--prompt", "hi", "--resume", "abc", "--preset", "local-small"], "不支持恢复"),
-    ):
-        with pytest.raises(SystemExit) as exc:
-            cli.main(bad_args)
-        assert exc.value.code == 1
-        assert expected in capsys.readouterr().err
+    cli.main(["--preset", "local-small"])
+    assert len(launched_tui) == 1
+    tui_conv, tui_name, _ = launched_tui[0]
+    assert tui_name == "local" and tui_conv.preset == "local-small"
+    assert tui_conv.registry.names() == LOCAL_SMALL_TOOLS
+    assert tuple(p.name for p in tui_conv.provider_configs) == ("cloud", "local")
+    assert tui_conv.unavailable() is None
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--prompt", "hi", "--provider", "cloud", "--preset", "local-small"])
+    assert exc.value.code == 1
+    assert "本机回环地址" in capsys.readouterr().err
 
 
 async def test_local_small_conversation_guards(tmp_path):
@@ -180,10 +203,31 @@ async def test_local_small_conversation_guards(tmp_path):
         max_output_tokens=2_048,
         explicit_limits=("context_window", "max_output_tokens"),
     )
-    local_settings = Settings((local_cfg,), "local")
+    local_8b_cfg = ProviderConfig(
+        "local8b",
+        "openai-chat-completions",
+        "qwen3-8b",
+        base_url="http://127.0.0.1:8080/v1",
+        auth_type="none",
+        context_window=32_768,
+        max_output_tokens=2_048,
+        explicit_limits=("context_window", "max_output_tokens"),
+    )
+    remote_cfg = ProviderConfig(
+        "cloud",
+        "openai-responses",
+        "gpt-5.6",
+        api_key="test-cloud-placeholder",
+        context_window=200_000,
+        max_output_tokens=8_192,
+    )
+    local_settings = Settings((local_cfg, local_8b_cfg, remote_cfg), "local")
 
     class RecordingProvider:
-        async def stream(self, messages, system, tools=(), *, allow_tools=True):
+        def __init__(self, cfg=None):
+            self.config = cfg
+
+        async def stream(self, messages, system, tools=(), *, allow_tools=True, max_output_tokens=None):
             yield Completed(Message("assistant", (ContentBlock("text", "ok"),)), "end_turn", Usage(100, 10))
 
         async def close(self):
@@ -196,7 +240,7 @@ async def test_local_small_conversation_guards(tmp_path):
         preset="local-small",
         home=tmp_path / "home",
         load_permissions=False,
-        provider_factory=lambda cfg: RecordingProvider(),
+        provider_factory=lambda cfg: RecordingProvider(cfg),
     )
     conv = runtime.conversation
     try:
@@ -205,10 +249,19 @@ async def test_local_small_conversation_guards(tmp_path):
         conv.use_agents(AgentCatalog.load(tmp_path, tmp_path / "home"))
         assert conv.registry.names() == LOCAL_SMALL_TOOLS
         assert tuple(d.name for d in conv.offered_definitions()) == LOCAL_SMALL_TOOLS
-        with pytest.raises(ProviderError, match="切换模型"):
-            await conv.set_provider(RecordingProvider())
-        with pytest.raises(ProviderError, match="不支持会话存档与恢复"):
-            conv.resolve_session("s1")
+        assert conv.unavailable() is None
+
+        await conv.set_provider(
+            RecordingProvider(local_8b_cfg),
+            local_8b_cfg.budget(),
+            ("local8b", local_8b_cfg.protocol, local_8b_cfg.model),
+        )
+        assert conv.budget.window == 32_768
+
+        with pytest.raises(ProviderError, match="/expert"):
+            await conv.set_provider(RecordingProvider(remote_cfg), remote_cfg.budget())
+        with pytest.raises(ProviderError, match="/expert"):
+            await conv.set_provider(RecordingProvider(None))
         with pytest.raises(ProviderError, match="未启用 Skill"):
             conv.prepare_skill("test")
     finally:

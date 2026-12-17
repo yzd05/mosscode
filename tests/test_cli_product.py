@@ -598,3 +598,73 @@ def test_doctor_ping_stays_offline_by_default_and_probes_online_with_flag(tmp_pa
     )
     items = doctor.check_ping(str(proj_cfg), cwd=proj, home=tmp_path / "home")
     assert len(items) == 1 and items[0].level == doctor.ERROR and "尚未确认" in items[0].text
+
+
+def test_doctor_local_small_preset_and_tool_check_roundtrip(tmp_path, monkeypatch, capsys):
+    from mosscode import config_command
+    from mosscode.messages import Completed, ContentBlock, Message, ToolCall, Usage
+
+    cfg = tmp_path / "local.yaml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "preset": "local-small",
+                "default_provider": "local",
+                "providers": [
+                    {
+                        "name": "local",
+                        "preset": "llamacpp",
+                        "model": "qwen3-4b",
+                        "context_window": 16_384,
+                        "max_output_tokens": 2_048,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(doctor, "check_home", lambda: [])
+
+    cfg_lines: list[str] = []
+    assert config_command.main(["--config", str(cfg)], home=tmp_path, write=cfg_lines.append) == 0
+    assert any("local-small" in line for line in cfg_lines)
+
+    monkeypatch.setattr(doctor, "create_provider", lambda _c: pytest.fail("default doctor must not send tool probe"))
+    assert doctor.main(["--config", str(cfg)]) == 0
+    default_out = capsys.readouterr().out
+    assert "运行预设：local-small（6 工具精简面，发送前输入上限 12697 Token）" in default_out
+    assert "工具调用自检" not in default_out
+
+    class GoodToolProvider:
+        def __init__(self, config):
+            self.config = config
+
+        async def stream(self, messages, system, tools=(), *, allow_tools=True, max_output_tokens=None):
+            assert allow_tools is True and len(tools) == 1 and tools[0].name == "echo_probe"
+            call = ToolCall("p1", "echo_probe", '{"value": "ok"}')
+            yield Completed(Message("assistant", (), tool_calls=(call,)), "tool_use", Usage(84, 12))
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(doctor, "create_provider", GoodToolProvider)
+    assert doctor.main(["--config", str(cfg), "--tool-check"]) == 0
+    ok_out = capsys.readouterr().out
+    assert "✓ 工具调用自检：local（qwen3-4b）工具往返正常" in ok_out and "84 Token" in ok_out
+
+    class NoToolCallProvider:
+        def __init__(self, config):
+            self.config = config
+
+        async def stream(self, messages, system, tools=(), *, allow_tools=True, max_output_tokens=None):
+            yield Completed(Message("assistant", (ContentBlock("text", "ok"),)), "stop", Usage(84, 5))
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(doctor, "create_provider", NoToolCallProvider)
+    assert doctor.main(["--config", str(cfg), "--tool-check"]) == 1
+    bad_out = capsys.readouterr().out
+    assert "✗ 工具调用自检：local（qwen3-4b）未返回 tool_calls" in bad_out
+    assert "--jinja -c 16384" in bad_out

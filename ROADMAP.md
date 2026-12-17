@@ -13,6 +13,7 @@ MossCode 已经做了什么、接下来做什么，以及为什么这样排。�
 | 工具 | 读（含 AST 符号大纲 `outline` 与按符号读取 `symbol`）、写、改、命令、glob、grep、`repo_map` 代码结构地图（Tree-sitter + Personalized PageRank），任务清单、向用户提问、记忆、网页读取与搜索；先读后改；只读调用并发 | [工具](docs/reference/tools.md#工具) |
 | 安全 | 四个权限档位与分层规则；命令风险分级；四种沙箱后端与域名代理；密钥不进入命令环境、在结果中隐藏 | [权限](docs/reference/permissions.md)、[命令沙箱](docs/reference/sandbox.md) |
 | 上下文 | 以服务用量为锚的估算与来源标注（区分服务端返回、服务端 + 估算、估算）；会话期锁定 `<environment>` 日期与档位前缀、避免在系统提示重复工具清单以保持 KV 缓存命中；大结果存盘；压缩前先清理旧工具结果，再折叠最早的一段对话（历史不动，`/rewind` 能回到其中）；摘要压缩与熔断 | [上下文管理](docs/reference/context.md) |
+| 本机小窗口与边云协同 | 面向 16K–48K 回环模型的 `local-small` 6 工具护栏预设、发包前硬窗口门禁、确定性失败证据提取与有界 `no_progress` 停止；`/expert` 单次云端咨询、结构化 `SEARCH/REPLACE` 补丁 Diff 预演、原子应用、本机复验与一键回滚；`llamacpp` 预设与 `moss doctor --tool-check` 工具往返自检 | [本机小窗口预设](docs/reference/tools.md#本机小窗口预设)、[单次咨询专家](docs/reference/commands.md#单次咨询专家) |
 | 记忆 | 用户级与项目级笔记；Git 多工作树共享仓库项目记忆；`pinned: true` 常驻笔记与项目优先淘汰；Okapi BM25 + 中文字元二元组检索（`search`、`read`、`list`、`save`、`delete`）与后台自动提取 | [记忆笔记](docs/reference/memory.md) |
 | 会话 | 实时存档、恢复与关键词筛选；会话分支（`/fork`）与重命名（`/rename`）；文件与已激活 Skill 检查点及 `/rewind` 同步回退 | [会话存档与恢复](docs/reference/sessions.md) |
 | 长任务 | `todo_write`、`ask_user`、`/goal` 条件驱动推进；后台命令、Ctrl+B 转入后台 | [任务清单](docs/reference/tools.md#任务清单)、[目标](docs/reference/commands.md#目标) |

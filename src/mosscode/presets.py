@@ -23,6 +23,7 @@ PRESET_DISPLAY_ORDER: tuple[str, ...] = (
     "openrouter",
     "ollama",
     "lmstudio",
+    "llamacpp",
 )
 
 RETIRED_PRESETS: frozenset[str] = frozenset({"claude-cli", "codex-cli", "gemini-cli", "copilot"})
@@ -124,6 +125,17 @@ PRESETS = {
             "LM Studio（本地免密钥）",
             "openai-chat-completions",
             "http://127.0.0.1:1234/v1",
+            "llama3.1",
+            "",
+            "ollama/llama3.1",
+            auth_type="none",
+            category="local",
+        ),
+        Preset(
+            "llamacpp",
+            "llama.cpp（本地免密钥）",
+            "openai-chat-completions",
+            "http://127.0.0.1:8080/v1",
             "llama3.1",
             "",
             "ollama/llama3.1",

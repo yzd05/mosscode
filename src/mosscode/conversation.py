@@ -173,10 +173,8 @@ class Conversation(_ConversationSkillsMixin):
             auto_memory = False
             memory_provider = None
             goal_provider = None
-            persist = False
             command_max_background = 0
             command_auto_background = 0.0
-            provider_configs = ()
         self.provider, self.system, self.registry = provider, system, registry
         self.worktree_links, self.worktree_stale_hours = tuple(worktree_links), worktree_stale_hours
         self._worktrees = None
@@ -627,7 +625,17 @@ class Conversation(_ConversationSkillsMixin):
         self, provider: Provider, budget: ContextBudget | None = None, info: tuple[str, str, str] | None = None
     ):
         if self.preset == LOCAL_SMALL_PRESET:
-            raise ProviderError("预设 local-small 不支持在会话中途切换模型或提供商。")
+            target_cfg = getattr(provider, "config", None)
+            if not isinstance(target_cfg, ProviderConfig):
+                raise ProviderError(
+                    "预设 local-small 仅支持切换到显式配置窗口与输出上限的本机回环模型；如需单次咨询云端模型请使用 /expert。"
+                )
+            from .config import ConfigError, validate_runtime_preset
+
+            try:
+                validate_runtime_preset(self.preset, target_cfg)
+            except ConfigError as exc:
+                raise ProviderError(f"{exc} 如需单次咨询云端模型请使用 /expert。") from None
         old = self.provider
         if self.thinking is not None:
             provider.thinking = self.thinking
@@ -739,9 +747,6 @@ class Conversation(_ConversationSkillsMixin):
         return list_sessions(self._sessions_root(), home=self.sessions_home, limit=limit) if self.persist else []
 
     def unavailable(self) -> str | None:
-        """Why /resume cannot work in this run, or None."""
-        if self.preset == LOCAL_SMALL_PRESET:
-            return "预设 local-small 不支持会话存档与恢复。"
         if not self.persist:
             return "会话存档已关闭（persist_sessions: false），不能恢复会话。"
         return None

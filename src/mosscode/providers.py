@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import random
@@ -492,6 +493,14 @@ def _safe_error(exc) -> ProviderError:
     raise exc
 
 
+def _stream_accepts_max_output(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "max_output_tokens" for p in params)
+
+
 class SDKProvider:
     def __init__(self, config: ProviderSettings, client: Any = None, *, http_client: Any = None) -> None:
         self.config = config
@@ -569,13 +578,18 @@ class SDKProvider:
             produced = False
             retry = None
             try:
+                extra = (
+                    {"max_output_tokens": max_output_tokens}
+                    if max_output_tokens is not None and _stream_accepts_max_output(self._stream)
+                    else {}
+                )
                 async with aclosing(
                     self._stream(
                         messages,
                         system,
                         tools,
                         allow_tools=allow_tools,
-                        max_output_tokens=max_output_tokens,
+                        **extra,
                     )
                 ) as events:
                     async for event in events:

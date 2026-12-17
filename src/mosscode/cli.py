@@ -736,8 +736,6 @@ def run(args: argparse.Namespace) -> None:
         if settings.preset != active_preset:
             settings = replace(settings, preset=active_preset)
         resume_requested = bool(args.continue_session or args.resume is not None)
-        if interactive and active_preset == LOCAL_SMALL_PRESET:
-            validate_runtime_preset(active_preset, settings.providers[0], interactive=True, resume=resume_requested)
         claude = settings.claude_directories
         if active_preset == LOCAL_SMALL_PRESET:
             skills_bundle = None
@@ -798,24 +796,39 @@ def run(args: argparse.Namespace) -> None:
             conversation = headless.conversation
             commands = headless.commands
         else:
-            registry = _create_default_registry()(
-                permission_mode=args.permission_mode,
-                shell=settings.shell,
-                web_search=settings.web_search,
-                todo=settings.todo_tool,
-                ask=True,
-            )
-            manager, mcp_notices = build_mcp_manager(
-                cwd,
-                confirm=lambda proj: confirm_project_mcp(args, cwd, proj),
-                mcp_loader=_load_mcp_settings(),
-            )
-            from .catalog import maybe_refresh_catalog_in_background
+            local_small = active_preset == LOCAL_SMALL_PRESET
+            if local_small:
+                from .skills import SkillCatalog
 
-            maybe_refresh_catalog_in_background()
+                registry = _create_default_registry()(
+                    permission_mode=args.permission_mode,
+                    shell=settings.shell,
+                    preset=active_preset,
+                )
+                manager, mcp_notices = None, ()
+                interactive_skills = SkillCatalog()
+                interactive_agents = None
+            else:
+                registry = _create_default_registry()(
+                    permission_mode=args.permission_mode,
+                    shell=settings.shell,
+                    web_search=settings.web_search,
+                    todo=settings.todo_tool,
+                    ask=True,
+                )
+                manager, mcp_notices = build_mcp_manager(
+                    cwd,
+                    confirm=lambda proj: confirm_project_mcp(args, cwd, proj),
+                    mcp_loader=_load_mcp_settings(),
+                )
+                from .catalog import maybe_refresh_catalog_in_background
+
+                maybe_refresh_catalog_in_background()
+                interactive_skills = skills_bundle[0]
+                interactive_agents = AgentCatalog.load(cwd, claude=claude)
             hooks, hook_notices = _hook_engine(args, registry, interactive=True)
             notices = env_notices + config_notices + skill_problems + skipped + hook_notices + mcp_notices
-            if not claude and (found := claude_notice(cwd)):
+            if not local_small and not claude and (found := claude_notice(cwd)):
                 notices += (found,)
             notices += tuple(filter(None, (project_notice(settings),))) + tuple(sandbox.notices())
             if hint := first_start_hint(sandbox, args.sandbox):
@@ -828,15 +841,16 @@ def run(args: argparse.Namespace) -> None:
                 config,
                 root=cwd,
                 registry=registry,
-                skills=skills_bundle[0],
-                agents=AgentCatalog.load(cwd, claude=claude),
+                skills=interactive_skills,
+                agents=interactive_agents,
                 mcp_manager=manager,
                 hooks=hooks,
                 session=Session.new(cwd),
                 notices=notices,
-                auto_memory=True,
-                enable_goal_provider=True,
+                auto_memory=not local_small,
+                enable_goal_provider=not local_small,
                 command_time_limit=None,
+                preset=active_preset,
                 provider_factory=_create_provider(),
                 conversation_cls=Conversation,
             )

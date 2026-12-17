@@ -530,10 +530,10 @@ def test_local_small_preset_rejects_missing_limits_remote_endpoints_8k_interacti
         max_output_tokens=2_048,
         explicit_limits=("context_window", "max_output_tokens"),
     )
-    with pytest.raises(ConfigError, match="无界面模式"):
-        validate_runtime_preset("local-small", valid_cfg, interactive=True)
-    with pytest.raises(ConfigError, match="不支持恢复"):
-        validate_runtime_preset("local-small", valid_cfg, interactive=False, resume=True)
+    assert validate_runtime_preset("local-small", valid_cfg, interactive=True) == "local-small"
+    assert validate_runtime_preset("local-small", valid_cfg, interactive=False, resume=True) == "local-small"
+    with pytest.raises(ConfigError, match="ACP"):
+        validate_runtime_preset("local-small", valid_cfg, interactive=True, surface="acp")
 
     # Untrusted project .mosscode/config.yaml cannot switch the user's preset.
     repo_cfg = tmp_path / "repo" / ".mosscode" / "config.yaml"

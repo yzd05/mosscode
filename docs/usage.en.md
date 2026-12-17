@@ -6,7 +6,7 @@ The README covers the essentials. This page has the installation details, the co
 
 ## Installation details
 
-This installs two identical commands, `moss` and `mosscode`, usable from any directory. If uv warns that `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) is not on PATH, run `uv tool update-shell` and open a new terminal. `moss doctor` checks the installation, PATH, configuration and helper tools offline; pass `--ping` (optionally `--provider <name>`) to send one minimal probe and verify model connectivity.
+This installs two identical commands, `moss` and `mosscode`, usable from any directory. If uv warns that `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) is not on PATH, run `uv tool update-shell` and open a new terminal. `moss doctor` checks the installation, PATH, configuration and helper tools offline; pass `--ping` (optionally `--provider <name>`) to send one minimal probe and verify model connectivity, or `--tool-check` to verify structured tool-call round-trip support on local servers.
 
 Upgrade with `uv tool upgrade mosscode` and uninstall with `uv tool uninstall mosscode`. `pipx install mosscode` also works. To enable `moss acp` for IDEs, install the optional extra: `uv tool install "mosscode[acp]"`.
 
@@ -74,6 +74,7 @@ Common top-level options:
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `default_provider` | none | Provider used at start-up; with several and none set, you choose at start-up |
+| `preset` | `standard` | Runtime preset: `standard` (default) or `local-small` (6-tool guarded mode for 16K–48K loopback local models; user config or `--preset` only) |
 | `max_iterations` | 200 | Most model requests in one task |
 | `shell` | `auto` | Git Bash first on Windows, PowerShell if not found; or `bash`, `powershell`, or a path to bash.exe |
 | `system_prompt` | built-in | Replaces the built-in system prompt entirely |
@@ -154,6 +155,7 @@ Describe the task in plain language, for example "read README.md and explain the
 | `/session` | The current session's ID, file, title and message count |
 | `/rename <title>` | Rename the current session title |
 | `/fork [title]` | Branch the current session into a new session copy and switch to it, keeping the original intact |
+| `/expert [question or @path]` | On a loopback local model, preview and approve a single cloud consultation with structured diff preview, atomic apply, local test verification, and one-key rollback |
 | `/memory [name]` | Loaded project instruction files and memory notes; with a name, that note in full |
 | `/connect [preset]` (alias `/setup`) | Connect a local model, follow an external setup, or add a provider preset and reload immediately |
 | `/model [name\|model]` | Search and switch provider or model (`/model <provider>`, `/model <provider>/<model>`, or `:<model>`); conversation is kept |

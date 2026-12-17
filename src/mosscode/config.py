@@ -61,6 +61,7 @@ _DEFAULT_PROVIDER_DISPLAY_NAMES: dict[str, str] = {
     "openrouter": "OpenRouter",
     "ollama": "Ollama",
     "lmstudio": "LM Studio",
+    "llamacpp": "llama.cpp",
 }
 
 
@@ -369,15 +370,14 @@ def validate_runtime_preset(
     *,
     interactive: bool = False,
     resume: bool = False,
+    surface: str | None = None,
 ) -> str:
-    """Enforce execution boundaries and explicit window/output requirements for the active runtime preset."""
+    _ = (interactive, resume)
     checked = _runtime_preset(preset)
     if checked == DEFAULT_RUNTIME_PRESET:
         return checked
-    if interactive:
-        raise ConfigError("预设 local-small 当前仅支持 -p/--prompt 无界面模式和本地评测入口。")
-    if resume:
-        raise ConfigError("预设 local-small 当前不支持恢复或续接历史会话（--continue / --resume）。")
+    if surface == "acp":
+        raise ConfigError("预设 local-small 当前不支持 ACP 编辑器服务端入口。")
     if not is_loopback_url(provider_config.base_url):
         raise ConfigError(
             f"Provider {provider_config.name}：预设 local-small 仅支持本机回环地址（localhost / 127.0.0.1 / ::1）。"

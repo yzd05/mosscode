@@ -308,7 +308,7 @@ async def test_structured_patch_preview_apply_verify_and_rollback_in_tui(wire, t
         # Independent local verification runs only user-entered command and never sends extra expert requests.
         screen.query_one("#expert-verify", Input).value = verify_cmd
         await pilot.press("ctrl+t")
-        await _wait_phase(screen, pilot, "applied")
+        await _wait_phase(screen, pilot, "applied", attempts=300)
         assert screen.verification is not None and screen.verification.exit_code == 0
         assert "VERIFY_OK" in screen.query_one(TextArea).text
         assert "✓ 本机复验通过" in str(screen.query_one("#expert-info", Static).render())
@@ -504,3 +504,121 @@ async def test_ctrl_g_failure_draft_and_mention_argument_stay_explicit_and_redac
         await pilot.pause()
 
     assert not wire[0]
+
+
+async def test_tui_local_small_no_progress_guides_to_expert_ctrl_g_patch_closed_loop(wire, tmp_path):
+    from pathlib import Path
+
+    from mosscode.context import ContextBudget
+    from mosscode.tools import LOCAL_SMALL_TOOLS
+
+    calc = tmp_path / "calc.py"
+    calc.write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    test_calc = tmp_path / "test_calc.py"
+    test_calc.write_text("from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8")
+
+    local_cfg = ProviderConfig(
+        "local",
+        "openai-chat-completions",
+        "qwen3-4b",
+        base_url="http://127.0.0.1:8080/v1",
+        auth_type="none",
+        context_window=16_384,
+        max_output_tokens=2_048,
+        explicit_limits=("context_window", "max_output_tokens"),
+    )
+    py_exe = Path(sys.executable).as_posix()
+    pytest_cmd = f'"{py_exe}" -m pytest -q test_calc.py'
+
+    class StuckLocalProvider:
+        def __init__(self):
+            self.config = local_cfg
+            self.step = 0
+
+        async def stream(self, messages, system, tools=(), *, allow_tools=True, max_output_tokens=None):
+            self.step += 1
+            if self.step == 1:
+                c = ToolCall("s1", "execute_command", json.dumps({"command": pytest_cmd}))
+                yield Completed(Message("assistant", (), tool_calls=(c,)), "tool_use")
+            elif self.step == 2:
+                c = ToolCall("s2", "read_file", json.dumps({"path": "calc.py"}))
+                yield Completed(Message("assistant", (), tool_calls=(c,)), "tool_use")
+            elif self.step == 3:
+                c = ToolCall(
+                    "s3",
+                    "edit_file",
+                    json.dumps({"path": "calc.py", "old_text": "    return a - b", "new_text": "    return (a - b)"}),
+                )
+                yield Completed(Message("assistant", (), tool_calls=(c,)), "tool_use")
+            elif self.step == 4:
+                c = ToolCall(
+                    "s4",
+                    "edit_file",
+                    json.dumps(
+                        {"path": "calc.py", "old_text": "    return (a - b)", "new_text": "    return ((a - b))"}
+                    ),
+                )
+                yield Completed(Message("assistant", (), tool_calls=(c,)), "tool_use")
+            else:
+                yield Completed(Message("assistant", (ContentBlock("text", "已确认专家补丁修复通过。"),)), "stop")
+
+        async def close(self):
+            return None
+
+    reg = create_default_registry(
+        tmp_path,
+        permission_mode="bypassPermissions",
+        load_permissions=False,
+        preset="local-small",
+    )
+    settings = Settings((local_cfg, EXPERT), "local", preset="local-small")
+    conv = Conversation(
+        StuckLocalProvider(),
+        registry=reg,
+        budget=ContextBudget.for_provider(16_384, 2_048, local=True),
+        provider_configs=settings.providers,
+        preset="local-small",
+    )
+    app = MossCodeApp(conv, "local", settings=settings, model=local_cfg.model)
+
+    expert_reply = "使用加法运算符替换减法：\n\n" + _patch_block("calc.py", "    return ((a - b))", "    return a + b")
+    wire[1].append(response(chat_frames(parts=(expert_reply,))))
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        assert conv.registry.names() == LOCAL_SMALL_TOOLS
+        assert "local-small" in app._banner_label()
+
+        await send(app, pilot, "修复 test_add")
+        await app._reply_task
+        await pilot.pause()
+
+        rendered_notes = "\n".join(str(w.render()) for w in app.query(".local-note"))
+        assert "无有效进展" in rendered_notes
+        assert "/expert" in rendered_notes and "Ctrl+G" in rendered_notes
+
+        screen = await enter_expert(app, pilot)
+        await pilot.press("ctrl+g")
+        await pilot.pause()
+        assert "test_calc.py::test_add" in screen.query_one(TextArea).text
+        assert screen.query_one("#expert-verify", Input).value == pytest_cmd
+
+        await pilot.press("ctrl+p", "ctrl+y")
+        await _wait_phase(screen, pilot, "result")
+        assert screen.advice is not None and screen.advice.patch.ok
+
+        await pilot.press("ctrl+a")
+        await _wait_phase(screen, pilot, "applied")
+        assert calc.read_text(encoding="utf-8") == "def add(a, b):\n    return a + b\n"
+
+        await pilot.press("ctrl+t")
+        await _wait_phase(screen, pilot, "applied", attempts=300)
+        assert screen.verification is not None and screen.verification.exit_code == 0
+
+        await pilot.press("ctrl+l")
+        await pilot.pause(0.1)
+        if app._reply_task is not None:
+            await app._reply_task
+        await pilot.pause()
+
+    assert len(wire[0]) == 1
+    assert conv.history[-1].text == "已确认专家补丁修复通过。"

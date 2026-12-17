@@ -38,7 +38,7 @@ Inline terminal UI · Headless `-p` scripting · PyCharm & Zed (ACP) · Repo map
 - **Reads your codebase before editing**: Maps repository structure by symbol relationships (`repo_map`), reads file outlines or individual functions, applies atomic multi-edits with syntax checks, and attaches files or line ranges via `@file` ([tools docs](docs/reference/tools.md)).
 - **Plans first, rolls back cleanly**: Use `/plan` for read-only investigation and plan approval before changing files, `/goal` to keep iterating until a condition is met, `/worktree` for isolated Git worktrees, and `Esc Esc` or `/rewind` to restore both files and chat history ([sessions docs](docs/reference/sessions.md)).
 - **Clear approvals and native OS sandboxing**: File edits show a colorized diff preview before applying, and `Shift+Tab` switches permission modes on the fly ([permissions docs](docs/reference/permissions.md)). Passing `--sandbox` uses native OS isolation (Windows MXC / Linux bubblewrap / macOS Seatbelt) to confine writes to your project, mask sensitive folders like `~/.ssh`, and control network domains ([sandbox docs](docs/reference/sandbox.md)).
-- **Zero-config startup with your existing API keys**: Supports Anthropic Messages, OpenAI Responses, and OpenAI Chat Completions ([providers docs](docs/reference/providers.md)). If a standard API key environment variable is already set, `moss` starts right away; otherwise the built-in setup wizard can reuse an existing Claude Code / Codex config, discover local Ollama / LM Studio, or save keys to your OS keyring.
+- **Zero-config startup with your existing API keys**: Supports Anthropic Messages, OpenAI Responses, and OpenAI Chat Completions ([providers docs](docs/reference/providers.md)). If a standard API key environment variable is already set, `moss` starts right away; otherwise the built-in setup wizard can reuse an existing Claude Code / Codex config, discover local Ollama / LM Studio / llama.cpp servers (with `--preset local-small` guardrails for 16K–48K local models and `/expert` one-shot cloud patch assistance), or save keys to your OS keyring.
 - **Built for long sessions and extensions**: Automatically compacts long conversations, keeps searchable cross-session [memory notes](docs/reference/memory.md), and supports [MCP tools](docs/reference/mcp.md), [Skills](docs/reference/skills.md), and [Hooks](docs/reference/hooks.md).
 
 ---
@@ -114,7 +114,7 @@ cd /path/to/project
 moss
 ```
 
-Run `moss doctor` (or `moss doctor --ping`) to verify your installation, config, and model connectivity. See [installation details](docs/usage.en.md#installation-details) for upgrading and platform notes.
+Run `moss doctor` (or `moss doctor --ping` / `--tool-check`) to verify your installation, config, model connectivity, and local tool-calling support. See [installation details](docs/usage.en.md#installation-details) for upgrading and platform notes.
 
 ---
 
@@ -125,7 +125,7 @@ If a standard API key environment variable is already set (`ANTHROPIC_API_KEY`, 
 Otherwise, the first run opens an interactive setup wizard (also reachable anytime via `/connect` or `moss setup --add`):
 
 - Follow an existing local Claude Code or Codex setup automatically;
-- Auto-detect running local Ollama or LM Studio servers;
+- Auto-detect running local Ollama, LM Studio, or llama.cpp servers;
 - Store credentials in your OS keyring by default (`moss key set`) and inspect active settings with `moss config`.
 
 Minimal `~/.mosscode/config.yaml` if configuring by hand (see [config.example.yaml](config.example.yaml) and [configuration](docs/usage.en.md#configuration)):

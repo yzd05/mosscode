@@ -49,7 +49,7 @@ def test_cli_import_does_not_eagerly_load_textual_mcp_or_httpx():
     assert loaded == {"textual": False, "mcp": False, "httpx": False}
 
 
-@pytest.mark.parametrize("key", ["gemini", "ollama", "lmstudio"])
+@pytest.mark.parametrize("key", ["gemini", "ollama", "lmstudio", "llamacpp"])
 def test_new_presets_expand_and_load_with_catalog_window(key, tmp_path):
     preset = PRESETS[key]
     raw = {"name": key, "preset": key}

@@ -311,7 +311,7 @@ class _ConnectMixin:
             title = "连接模型服务 · 中转（聚合与兼容中转站）"
         else:
             running = {srv.preset_key: srv for srv in self._connect_local_servers}
-            for key in ("ollama", "lmstudio"):
+            for key in ("ollama", "lmstudio", "llamacpp"):
                 preset = PRESETS[key]
                 srv = running.get(key)
                 if srv is not None:

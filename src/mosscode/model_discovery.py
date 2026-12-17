@@ -30,6 +30,7 @@ from .redaction import is_cleartext_remote_credential_url, redact
 LOCAL_SERVERS: tuple[tuple[str, str, str, str], ...] = (
     ("ollama", "Ollama", "http://127.0.0.1:11434/v1", "http://127.0.0.1:11434/api/tags"),
     ("lmstudio", "LM Studio", "http://127.0.0.1:1234/v1", "http://127.0.0.1:1234/v1/models"),
+    ("llamacpp", "llama.cpp", "http://127.0.0.1:8080/v1", "http://127.0.0.1:8080/v1/models"),
 )
 MAX_RECENT_MODELS = 12
 PREFS_FILE = "model_prefs.json"

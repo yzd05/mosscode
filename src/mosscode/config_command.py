@@ -29,6 +29,8 @@ def _status_report(
             return 1
         path = None
     write(f"配置文件：{path}" if path is not None else "配置文件：未创建（当前使用环境变量零配置模式）")
+    if settings.preset != "standard":
+        write(f"运行预设：{settings.preset}（6 工具本机小窗口护栏模式）")
     active_name = settings.default_provider or (settings.providers[0].name if len(settings.providers) == 1 else "")
     for provider in settings.providers:
         if provider.api_key_keyring:

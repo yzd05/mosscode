@@ -4,14 +4,14 @@ Provider 配置、协议、重试与无界面输出。
 
 ## 添加配置
 
-若环境中已设置 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`GEMINI_API_KEY`、`OPENROUTER_API_KEY` 等标准环境变量，无 `config.yaml` 也可直接零配置启动（见[配置查找](cli.md#配置查找)）。需要持久化多个服务或自定义参数时，在 `config.yaml` 的 `providers` 列表追加配置：在终端交互界面中可直接输入 `/connect` 使用交互向导（支持自动发现本机 Ollama / LM Studio、跟随外部 Claude Code / Codex 配置、在线探测连通性与 `/models` 列表，保存后立即热重载切换）；也可以在命令行运行 `moss setup --add` 写入用户级配置，并用 `moss config` 查看当前生效概要。同一服务的不同模型无需在 YAML 中重复配置：对话中可直接用 `/model`（或按 `Alt+M`）打开可搜索选择器，或用 `/model <提供商>/<模型>`、`/model <模型>`（目录未收录模型用 `/model :<模型>`）复用该提供商的凭据与 `base_url` 切换模型；经常切换或需要独立参数的模型也可以分别配置不同 `name`。
+若环境中已设置 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`GEMINI_API_KEY`、`OPENROUTER_API_KEY` 等标准环境变量，无 `config.yaml` 也可直接零配置启动（见[配置查找](cli.md#配置查找)）。需要持久化多个服务或自定义参数时，在 `config.yaml` 的 `providers` 列表追加配置：在终端交互界面中可直接输入 `/connect` 使用交互向导（支持自动发现本机 Ollama / LM Studio / llama.cpp、跟随外部 Claude Code / Codex 配置、在线探测连通性与 `/models` 列表，保存后立即热重载切换）；也可以在命令行运行 `moss setup --add` 写入用户级配置，并用 `moss config` 查看当前生效概要。同一服务的不同模型无需在 YAML 中重复配置：对话中可直接用 `/model`（或按 `Alt+M`）打开可搜索选择器，或用 `/model <提供商>/<模型>`、`/model <模型>`（目录未收录模型用 `/model :<模型>`）复用该提供商的凭据与 `base_url` 切换模型；经常切换或需要独立参数的模型也可以分别配置不同 `name`。
 
 凭据字段四选一：
 
 - `api_key_keyring: deepseek`（推荐）：密钥保存在系统凭据管理器中（Windows 凭据管理器、macOS 钥匙串、Linux Secret Service），用 `moss key set deepseek`、`moss setup` 或 `/connect` 保存，配置只写名称，见[命令行](cli.md#key)。保存后立即生效，不用重开终端。
 - `api_key_env: DEEPSEEK_API_KEY`：填写环境变量名称，并在启动进程的环境中设置该变量。例如 PowerShell 中先执行 `$env:DEEPSEEK_API_KEY = '你的密钥'` 再启动应用。`api_key_env` 不能填写 `sk-...`；误填时会给出字段说明，错误中不回显该值。
 - `api_key: '你的密钥'`：明文写在配置文件中。
-- `auth_type: none`（仅限本机回环地址）：适用于本机运行的 Ollama、LM Studio、vLLM 等无密钥兼容服务。出于安全边界限制，仅当 `base_url` 主机为 `localhost`、`127.0.0.1` 或 `::1` 时允许免密钥，指向非本机地址时拒绝加载（fail-closed）。
+- `auth_type: none`（仅限本机回环地址）：适用于本机运行的 Ollama、LM Studio、llama.cpp、vLLM 等无密钥兼容服务。出于安全边界限制，仅当 `base_url` 主机为 `localhost`、`127.0.0.1` 或 `::1` 时允许免密钥，指向非本机地址时拒绝加载（fail-closed）。
 
 Anthropic 端点需要 bearer 认证时设 `auth_type: bearer`（默认 `api_key`）。
 
@@ -48,6 +48,7 @@ Anthropic 端点需要 bearer 认证时设 `auth_type: bearer`（默认 `api_key
 | `gemini` | openai-chat-completions | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.5-flash` | `GEMINI_API_KEY` |
 | `ollama` | openai-chat-completions | `http://127.0.0.1:11434/v1` | `llama3.1` | 免密钥（`auth_type: none`） |
 | `lmstudio` | openai-chat-completions | `http://127.0.0.1:1234/v1` | `llama3.1` | 免密钥（`auth_type: none`） |
+| `llamacpp` | openai-chat-completions | `http://127.0.0.1:8080/v1` | `llama3.1` | 免密钥（`auth_type: none`） |
 
 配置中写出的字段优先，预设只填配置没写的部分；写了 `api_key`、`api_key_env` 或 `api_key_keyring` 时不再使用预设的变量名。默认模型都在[模型目录](#模型目录)中，上下文窗口和价格随之而来。
 
@@ -85,7 +86,7 @@ Anthropic 端点需要 bearer 认证时设 `auth_type: bearer`（默认 `api_key
 
 启动时优先使用 `--provider 配置名称`，其次使用显式设置的 `default_provider`，两者都会直接进入对话。都未设置时，只有一项配置直接进入；多项配置按 `name` 列出，用 ↑ / ↓ 移动、Enter 确认。需要每次启动手动选择时，删除或注释 `default_provider`。Esc、Ctrl+C 或 Ctrl+Q 可退出选择，确认前不创建模型客户端、不发起请求。进入对话后，启动区显示选中的 `name`，实际 API 请求仍使用该配置的 `model`。
 
-无界面 `--prompt` 模式不打开列表，优先使用显式 Provider、默认配置；两者都没有时使用列表第一项。对话中可用 `/model` 切换到其他已配置的提供商，或用 `/model <提供商>/<模型>`、`/model <模型>`（任意未收录模型可用 `/model :<模型>`）在不改动 `config.yaml` 的情况下切换同一服务下的模型，对话历史保留（见 [命令](commands.md#内置命令)）；选中[跟随](#跟随-claude-code-或-codex)的一项时重新读取它跟随的设置。
+无界面 `--prompt` 模式不打开列表，优先使用显式 Provider、默认配置；两者都没有时使用列表第一项。对话中可用 `/model` 切换到其他已配置的提供商，或用 `/model <提供商>/<模型>`、`/model <模型>`（任意未收录模型可用 `/model :<模型>`）在不改动 `config.yaml` 的情况下切换同一服务下的模型，对话历史保留（见 [命令](commands.md#内置命令)）；选中[跟随](#跟随-claude-code-或-codex)的一项时重新读取它跟随的设置。启用 `preset: local-small` 时，`/model` 允许在符合 `16K–48K` 回环窗口约束的本机模型之间切换，拒绝直接切换到远程或未显式声明窗口的模型（单次求助云端模型请使用 `/expert`）。
 
 ## 协议与兼容服务
 
@@ -226,7 +227,7 @@ run_budget:
 | 格式 | 输出 |
 | --- | --- |
 | `text`（默认） | 正文流式输出到 stdout，提示与 `--show-usage` 用量输出到 stderr，与以往一致；任务中的 `@路径`（见 [终端界面](interface.md#引用文件)）附上后，stderr 打印一行“已附上 …” |
-| `json` | 结束时输出一个结果对象：`type`、`subtype`（`completed`、`max_iterations`、`repeated_calls`、`finish_check_failed`、`error` 等停止原因；`repeated_calls` 见[重复调用检测](tools.md#重复调用检测)）、`is_error`、`result`（最终正文或错误说明）、`num_turns`、`duration_ms`、`usage`、`total_cost_usd`（按[模型目录](#费用估算)估算的美元费用，没有价格时为 null）、`compactions`（成功压缩上下文的次数）、`model`、`permission_mode` |
+| `json` | 结束时输出一个结果对象：`type`、`subtype`（`completed`、`max_iterations`、`repeated_calls`、`no_progress`、`finish_check_failed`、`error` 等停止原因；`repeated_calls` 见[重复调用检测](tools.md#重复调用检测)，`no_progress` 见[本机小窗口预设](tools.md#本机小窗口预设)）、`is_error`、`result`（最终正文或错误说明）、`num_turns`、`duration_ms`、`usage`、`total_cost_usd`（按[模型目录](#费用估算)估算的美元费用，没有价格时为 null）、`compactions`（成功压缩上下文的次数）、`model`、`permission_mode` |
 | `stream-json` | 每行一个 JSON 事件：`system`（init：cwd、model、permission_mode、tools）、`assistant`（text、tool_calls、stop_reason、usage）、`subagent_usage`（子 Agent 单次模型调用用量与累计请求数）、`tool_result`（有图片时带 `images`：文件名、媒体类型、宽、高，不含图片数据）、`retry`、`reply_retry`（没有可用内容的回复被丢弃并重发：`attempt`、`max_attempts`、`reason`）、`auto_continue`（回复写到一半碰到输出上限，自动续写：`attempt`、`max_attempts`）、`notice`、`files_attached`（`entries`：每个 `@` 引用附上了什么，与界面中的说明相同）、`compact`（subtype 为 started、finished、failed，见 [上下文管理](context.md#界面与无界面输出)），最后一行是与 json 格式相同的 `result`（收到 `SIGTERM` / 取消信号时亦会刷出 `subtype: cancelled` 的最终统计对象） |
 
 ```powershell

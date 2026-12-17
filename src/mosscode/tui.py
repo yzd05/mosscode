@@ -38,7 +38,7 @@ from .catalog import tokens_label
 from .choice_list import KeyboardOptions
 from .clipboard import read_clipboard_async
 from .commands import CommandRegistry, Hint, parse_input
-from .config import ProviderConfig, Settings, provider_display_name
+from .config import ProviderConfig, Settings, is_loopback_url, provider_display_name
 from .conversation import Conversation, MemoryUpdated, Notice
 from .goal import GOAL, GoalStep, elapsed_text
 from .images import ProcessedImage
@@ -430,16 +430,28 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
                 self._settings_stamp = (str(Path(source_init)), st.st_mtime_ns, st.st_size)
 
     def _banner_label(self) -> str:
-        """Human-facing `<provider> · <model>` subtitle for the top banner when backed by settings."""
+        preset_suffix = " · local-small" if getattr(self.conversation, "preset", "standard") == "local-small" else ""
         if self.settings is None:
-            return self.provider_name
+            return self.provider_name + preset_suffix
         cfg = getattr(self, "_installed_provider_config", None) or next(
             (item for item in self.settings.providers if item.name == self.provider_name),
             None,
         )
         label = provider_display_name(cfg) if cfg is not None else provider_display_name(self.provider_name)
         active_model = self.model or (cfg.model if cfg is not None else "")
-        return f"{label} · {active_model}" if active_model else label
+        base = f"{label} · {active_model}" if active_model else label
+        return base + preset_suffix
+
+    def _expert_stop_hint(self) -> str:
+        cfg = self.conversation.provider_config
+        if cfg is None or not is_loopback_url(cfg.base_url):
+            return ""
+        if self.settings is None or self.settings.sandbox.network == "none":
+            return ""
+        has_backup = any(item.name != self.provider_name for item in self.settings.providers)
+        if has_backup:
+            return "  提示：输入 /expert 并按 Ctrl+G 可提取本次脱敏失败证据，单次请求云端结构化补丁。"
+        return "  提示：如需云端单次协助，可先用 /connect 添加备用提供商，再运行 /expert（Ctrl+G 带入失败证据）。"
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="chat"):
@@ -1211,7 +1223,13 @@ class MossCodeApp(_PromptInputMixin, _CommandUIMixin, _ModelPickerMixin, _Connec
                                 self._record_tool(tool_rows[result.call_id])
                         if event.reason in STOPPED_EARLY:
                             await self._local_note("└ " + event.notice)
-                            self._status("已停止 · 可以继续提问")
+                            if event.reason == "no_progress" and (expert_hint := self._expert_stop_hint()):
+                                await self._local_note(expert_hint)
+                            self._status(
+                                "无有效进展已停止 · 可输入 /expert 求助或继续提问"
+                                if event.reason == "no_progress"
+                                else "已停止 · 可以继续提问"
+                            )
                     elif isinstance(event, Retrying):
                         self._retry_notice = f"{event.reason} · {event.delay:.0f} 秒后重试（{event.attempt}/{event.max_attempts}）· Esc 取消"
                         self._stage(self._retry_notice)

@@ -1240,7 +1240,7 @@ class RepairProgressTracker:
             if call.name in {"edit_file", "write_file"}:
                 target = self._target_label(call, result)
                 if result.is_error:
-                    if result.code == "no_change":
+                    if result.code == "no_change" and (compact_mode or self.last_failure_sig):
                         outcome = self._record_non_effective_edit(f"对 {target} 的编辑未产生任何内容变化")
                         if outcome.stop_notice:
                             return outcome
@@ -1277,12 +1277,13 @@ class RepairProgressTracker:
                         self.failed_states.add((target, before_hash))
 
                 if semantic in {"no_change", "ast_unchanged"}:
-                    outcome = self._record_non_effective_edit(
-                        f"对 {target} 的修改未改变可执行代码逻辑（仅改动注释、文档字符串或空白）"
-                    )
-                    if outcome.stop_notice:
-                        return outcome
-                    pending_reminder = outcome.reminder
+                    if compact_mode or self.last_failure_sig:
+                        outcome = self._record_non_effective_edit(
+                            f"对 {target} 的修改未改变可执行代码逻辑（仅改动注释、文档字符串或空白）"
+                        )
+                        if outcome.stop_notice:
+                            return outcome
+                        pending_reminder = outcome.reminder
                     continue
 
                 if semantic == "syntax_error":

@@ -218,7 +218,7 @@ class AcpSession:
         try:
             from ..config import validate_runtime_preset
 
-            validate_runtime_preset(settings.preset, provider_config, interactive=True)
+            validate_runtime_preset(settings.preset, provider_config, interactive=True, surface="acp")
         except ConfigError as exc:
             raise RequestError.invalid_params({"reason": str(exc)}) from None
 

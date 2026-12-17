@@ -10,7 +10,7 @@
 | --- | --- |
 | `read_file` | 以“右对齐行号 + Tab + 原文”格式读取 UTF-8 文本；offset 从 1 开始，limit 默认 2000 行，超过 2000 字符的行截断，翻页提示下一页 offset；支持 `outline: true` 提取 AST 符号大纲与行号范围（不标记已读）及 `symbol` 按名称或 `类名.方法名` 精确读取符号代码段（标记已读），见下文 [代码结构地图与符号读取](#代码结构地图与符号读取)；也能查看图片，见下文 [图片](#图片) |
 | `write_file` | 创建或覆盖文件，自动创建父目录；覆盖已有文件前须先读取 |
-| `edit_file` | 原文精确替换（支持 `edits` 一次原子应用多处顺序修改），默认要求唯一匹配；`replace_all: true` 替换全部；须先读取；兼容 CRLF 与混合换行，零匹配时按行尾空白与等量缩进偏移回退匹配；修改 `.py`、`.json`、`.sh`/`.bash` 引入语法错误时在结果中附带提示 |
+| `edit_file` | 原文精确替换（支持 `edits` 一次原子应用多处顺序修改），默认要求唯一匹配；`replace_all: true` 替换全部；须先读取；兼容 CRLF 与混合换行，零匹配时按行尾空白与等量缩进偏移回退匹配，仍未命中时诊断行号前缀、非等量缩进、空行或末尾换行差异并提示最近锚点行的 `read_file(offset, limit)`；修改 `.py`、`.json`、`.sh`/`.bash` 引入语法错误时在结果中附带提示 |
 | `execute_command` | 在 Git Bash / PowerShell / bash 中执行（见下文），返回 stdout/stderr/退出码；默认超时 120 秒、最大 600 秒；`run_in_background: true` 时在后台运行，见 [后台命令](#后台命令) |
 | `glob` | 按文件模式查找文件，如 `**/*.py`，支持花括号多选如 `*.{py,md}`、`{src,docs}/**/*`（`grep` 的 `glob` 参数同样支持）；遵守 `.gitignore`，按修改时间从新到旧 |
 | `grep` | 按正则搜索内容；`output_mode` 为 `files_with_matches`（默认）、`content` 或 `count`，支持 `glob`、`ignore_case`、`context`、`head_limit` |
@@ -88,6 +88,16 @@
 - **`-p`**：text 输出停止说明；json 和 stream-json 的最终结果为 `subtype: "repeated_calls"`、`is_error: true`，`result` 为原因说明，json 格式的进程退出码为 1。
 - **`/goal`**：暂停自动续跑并保留目标，等待你补充信息或继续。
 - **子 Agent**：使用同样的检测；子 Agent 返回未完成原因，任务标记为失败。
+
+## 本机小窗口预设
+
+面向本机 `16K`–`48K` 上下文窗口的回环模型（如 `llama.cpp`、Ollama、LM Studio 运行的 4B/8B 量化模型），可在用户级 `~/.mosscode/config.yaml` 顶层设置 `preset: local-small` 或启动时传入 `--preset local-small`（要求当前 Provider 指向本机回环地址，且显式配置 `16,000`–`48,999` 的 `context_window` 与合理的 `max_output_tokens`；支持交互界面与 `-p` 无界面模式，`moss acp` 保持拒绝）：
+
+- **6 工具精简前台面**：仅注册 `read_file`（默认单页上限收敛至 `250` 行，参数 Schema 不变）、`glob`、`grep`、`edit_file`、`write_file` 与同步前台 `execute_command`（关闭 `run_in_background`），固定工具 JSON Schema 约 `8.1 KiB`，不加载 MCP、Skill、子 Agent、后台任务和后台记忆提取，将有限窗口留给代码上下文与多轮测试修复；会话存档恢复（`-c`、`--resume`、`/resume`）照常可用，用户配置中的云端 Provider 亦保留在会话配置表中供 [`/expert`](commands.md#单次咨询专家) 按需单次调用。
+- **确定性失败证据保留与编辑诊断**：失败的 `execute_command` 输出超过单条存盘阈值时，存盘预览头部优先保留确定性提取的失败证据（失败测试标识、异常类型、过滤 `.venv`/`site-packages` 后的项目内栈帧、断言差异以及有界静态 Python AST 调用链摘要），避免关键报错被长日志冲掉；`edit_file` 未命中时返回行号前缀、非等量缩进、空行/末尾换行差异诊断与最近锚点行的 `offset`/`limit` 重读建议。
+- **有界无进展停止（`no_progress`）**：同一修复周期内，若连续 2 次有效失败验证命令产生相同失败签名且期间无实质语义代码修改（Python 文件按去除文档字符串后的 AST 结构比对），或同一失败签名跨越 3 个无效修改周期仍未改变（被权限拒绝、等待审批或沙箱拦截的调用不计入无进展），循环立即以 `no_progress` 有界停止，不再继续空转消耗轮数：
+  - **交互界面**：显示停止原因，并在本机回环模型下直接提示输入 `/expert`（按 `Ctrl+G` 自动填入脱敏失败证据草稿与本机复验命令）。
+  - **`-p`**：text 输出停止原因；json 和 stream-json 的最终结果为 `subtype: "no_progress"`、`is_error: true`，进程退出码为 1。
 
 ## 轮数上限与输出截断
 

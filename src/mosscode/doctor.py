@@ -174,12 +174,14 @@ def _catalog_match(provider) -> str:
 def check_config(config: str | None = None, cwd: Path | None = None, home: Path | None = None) -> list[Item]:
     from .catalog import load_catalog
     from .config import (
+        DEFAULT_RUNTIME_PRESET,
         ConfigError,
         find_config,
         load_settings,
         project_confirmed,
         project_notice,
         settings_from_env,
+        validate_runtime_preset,
     )
     from .setup import OFFICIAL
 
@@ -235,6 +237,25 @@ def check_config(config: str | None = None, cwd: Path | None = None, home: Path 
             )
             if note := provider.window_note():
                 items.append(Item(WARN, note, ""))
+        if settings.preset != DEFAULT_RUNTIME_PRESET:
+            try:
+                selected = settings.select()
+                validate_runtime_preset(settings.preset, selected)
+            except ConfigError as exc:
+                items.append(
+                    Item(
+                        ERROR,
+                        f"运行预设 {settings.preset}：{exc}",
+                        "为默认本机回环 Provider 显式填写 context_window（>=16000）与 max_output_tokens",
+                    )
+                )
+            else:
+                items.append(
+                    Item(
+                        OK,
+                        f"运行预设：{settings.preset}（6 工具精简面，发送前输入上限 {selected.budget().send_input_limit} Token）",
+                    )
+                )
         items.append(_web_search(settings.web_search))
     legacy = cwd / "config.yaml"
     if config is None and legacy.is_file():
@@ -529,12 +550,208 @@ def check_ping(
     return result
 
 
-def run(config: str | None = None, *, ping: bool = False, provider: str | None = None) -> list[Item]:
+def _tool_check_fix_hint(target) -> str:
+    url = (target.base_url or "").lower()
+    if ":8080" in url or getattr(target, "preset", None) == "llamacpp":
+        return "启动 llama-server 时加上 --jinja -c 16384（确保开启工具调用聊天模板与 >=16K 上下文窗口）"
+    if ":11434" in url or getattr(target, "preset", None) == "ollama":
+        return "确认所选 Ollama 模型支持 Tools，并将 num_ctx 配置为 >=16384"
+    if ":1234" in url or getattr(target, "preset", None) == "lmstudio":
+        return "在 LM Studio 中加载支持 Tool Use 的模型并将 Context Length 调至 >=16384"
+    return "确认服务端与模型支持工具调用（tools / tool_calls）及合法 JSON 参数输出"
+
+
+async def probe_tool_roundtrip(
+    config: str | None = None,
+    *,
+    provider: str | None = None,
+    cwd: Path | None = None,
+    home: Path | None = None,
+    provider_factory=None,
+    timeout: float = PING_TIMEOUT,
+    skip_on_config_error: bool = False,
+) -> list[Item]:
+    from .config import ConfigError, find_config, load_settings, project_confirmed, settings_from_env
+    from .credentials import protect, redact
+    from .messages import Completed, ContentBlock, Message, ProviderError, ToolDefinition
+    from .providers import _safe_error
+
+    cwd = Path.cwd() if cwd is None else cwd
+    try:
+        path = Path(config) if config is not None else find_config(cwd, home)
+        settings = load_settings(path, home)
+    except ConfigError as exc:
+        settings = settings_from_env(home=home) if config is None else None
+        if settings is None:
+            return [] if skip_on_config_error else [Item(ERROR, f"工具调用自检：{exc}", "修复配置文件后重试")]
+    if not project_confirmed(settings, home):
+        return [
+            Item(
+                ERROR,
+                "工具调用自检：项目配置尚未确认，未发送探测请求",
+                "启动 moss 确认项目配置，或用 --config 指定用户配置",
+            )
+        ]
+    protect(settings)
+    try:
+        target = settings.select(provider)
+    except ConfigError as exc:
+        return [Item(ERROR, f"工具调用自检：{redact(str(exc))}", "用 --list-providers 查看已配置的 Provider 名称")]
+
+    probe_tool = ToolDefinition(
+        name="echo_probe",
+        description="Synthetic tool-calling check: call this tool with value='ok'.",
+        parameters={
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+            "additionalProperties": False,
+        },
+    )
+    probe_config = replace(
+        target,
+        timeout=min(target.timeout, timeout),
+        max_retries=0,
+        max_output_tokens=min(256, target.max_output_tokens),
+    )
+    factory = create_provider if provider_factory is None else provider_factory
+    fix_hint = _tool_check_fix_hint(target)
+    started = time.perf_counter()
+    client = None
+    final = None
+    try:
+        async with asyncio.timeout(timeout):
+            probe_config.credential()
+            client = factory(probe_config)
+            message = Message(
+                "user",
+                (ContentBlock("text", '请立即调用工具 echo_probe，参数 JSON 为 {"value": "ok"}，不要输出额外解释。'),),
+            )
+            async with aclosing(client.stream((message,), "", (probe_tool,), allow_tools=True)) as events:
+                async for event in events:
+                    if isinstance(event, Completed):
+                        final = event
+            if final is None:
+                raise ProviderError("未收到完整响应。")
+    except TimeoutError:
+        return [
+            Item(
+                ERROR,
+                f"工具调用自检：{target.name} 请求超时（>{timeout:g} 秒）。",
+                fix_hint,
+            )
+        ]
+    except (ProviderError, ConfigError) as exc:
+        return [Item(ERROR, f"工具调用自检：{target.name} 请求失败：{redact(str(exc))}", fix_hint)]
+    except Exception as exc:
+        try:
+            safe = redact(str(_safe_error(exc)))
+        except Exception:
+            safe = f"连接或响应异常（{type(exc).__name__}）。"
+        return [Item(ERROR, f"工具调用自检：{target.name} 请求失败：{safe}", fix_hint)]
+    finally:
+        if client is not None:
+            try:
+                await client.close()
+            except Exception:
+                pass
+
+    calls = final.message.tool_calls
+    if not calls:
+        return [
+            Item(
+                ERROR,
+                f"工具调用自检：{target.name}（{target.model}）未返回 tool_calls（仅输出纯文本）。",
+                fix_hint,
+            )
+        ]
+    matched = next((c for c in calls if c.name == "echo_probe"), None)
+    if matched is None:
+        return [
+            Item(
+                ERROR,
+                f"工具调用自检：{target.name} 返回了非预期工具名 {calls[0].name!r}。",
+                fix_hint,
+            )
+        ]
+    try:
+        parsed_args = json.loads(matched.arguments)
+    except (TypeError, ValueError):
+        return [
+            Item(
+                ERROR,
+                f"工具调用自检：{target.name} 返回的工具参数不是合法 JSON。",
+                fix_hint,
+            )
+        ]
+    if not isinstance(parsed_args, dict) or not isinstance(parsed_args.get("value"), str):
+        return [
+            Item(
+                ERROR,
+                f"工具调用自检：{target.name} 返回的工具参数不符合 Schema（缺少字符串字段 value）。",
+                fix_hint,
+            )
+        ]
+    elapsed_ms = max(1, round((time.perf_counter() - started) * 1000))
+    usage_note = ""
+    if final.usage.input_tokens is not None:
+        usage_note = f"，服务端报告输入 {final.usage.input_tokens} Token"
+    return [Item(OK, f"工具调用自检：{target.name}（{target.model}）工具往返正常（{elapsed_ms} ms{usage_note}）")]
+
+
+def check_tool_roundtrip(
+    config: str | None = None,
+    *,
+    provider: str | None = None,
+    cwd: Path | None = None,
+    home: Path | None = None,
+    provider_factory=None,
+    timeout: float = PING_TIMEOUT,
+    skip_on_config_error: bool = False,
+) -> list[Item]:
+    coro = probe_tool_roundtrip(
+        config,
+        provider=provider,
+        cwd=cwd,
+        home=home,
+        provider_factory=provider_factory,
+        timeout=timeout,
+        skip_on_config_error=skip_on_config_error,
+    )
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    result: list[Item] = []
+    error: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            result.extend(asyncio.run(coro))
+        except BaseException as exc:
+            error.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    if error:
+        raise error[0]
+    return result
+
+
+def run(
+    config: str | None = None,
+    *,
+    ping: bool = False,
+    tool_check: bool = False,
+    provider: str | None = None,
+) -> list[Item]:
     return [
         *check_install(),
         *check_path(),
         *check_config(config),
         *(check_ping(config, provider=provider, skip_on_config_error=True) if ping else ()),
+        *(check_tool_roundtrip(config, provider=provider, skip_on_config_error=True) if tool_check else ()),
         *check_home(),
         *check_tools(),
         *check_sandbox(config),
@@ -561,11 +778,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     command.add_argument("--config", help="检查这个配置文件，而不是按默认顺序查找")
     command.add_argument("--ping", action="store_true", help="向默认或 --provider 指定的模型发送一次最小探测请求")
-    command.add_argument("--provider", help="与 --ping 配合使用，指定要探测的 Provider 名称")
+    command.add_argument(
+        "--tool-check",
+        action="store_true",
+        help="向默认或 --provider 指定的模型发送一次合成工具调用探测，验证工具 Schema 与 JSON 参数往返",
+    )
+    command.add_argument("--provider", help="与 --ping 或 --tool-check 配合使用，指定要探测的 Provider 名称")
     args = command.parse_args(argv)
-    if args.provider and not args.ping:
-        command.error("--provider 需要与 --ping 一起使用。")
-    items = run(args.config, ping=args.ping, provider=args.provider)
+    if args.provider and not (args.ping or args.tool_check):
+        command.error("--provider 需要与 --ping 或 --tool-check 一起使用。")
+    items = run(args.config, ping=args.ping, tool_check=args.tool_check, provider=args.provider)
     text = report(items)
     try:
         print(text)

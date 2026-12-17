@@ -321,6 +321,22 @@ async def test_no_progress_bounded_exit_and_successful_repair_flow(tmp_path: Pat
     assert any(m.synthetic == REMINDER and "未改变可执行代码逻辑" in m.text for m in provider_a.requests[2])
     await conv_a.close()
 
+    proj_std = tmp_path / "standard_comment_refactor_case"
+    proj_std.mkdir()
+    (proj_std / "mod.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    reg_std = create_default_registry(proj_std, permission_mode="bypassPermissions", load_permissions=False)
+    provider_std = _ScriptedProvider(
+        _tool_reply("read_file", "r1", path="mod.py"),
+        _tool_reply("edit_file", "e1", path="mod.py", old_text="    return a + b", new_text="    return (a + b)"),
+        _tool_reply("edit_file", "e2", path="mod.py", old_text="    return (a + b)", new_text="    return ((a + b))"),
+        _text_reply("已完成格式整理"),
+    )
+    conv_std = Conversation(provider_std, registry=reg_std)
+    events_std = [e async for e in conv_std.reply("整理表达式括号")]
+    assert isinstance(events_std[-1], RunStopped) and events_std[-1].reason == "completed"
+    assert not any(m.synthetic == REMINDER for m in conv_std.history)
+    await conv_std.close()
+
     proj_b = tmp_path / "revert_failed_patch_case"
     proj_b.mkdir()
     (proj_b / "calc.py").write_text("def double(x):\n    return x + 1\n", encoding="utf-8")

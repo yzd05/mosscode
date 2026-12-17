@@ -31,6 +31,7 @@ moss setup | config | doctor | models | key | sandbox | acp
 | `--resume [ID]` | 恢复指定会话；不带 ID 时在交互界面中打开会话列表（不能同时给 PROMPT，`-p` 中必须带 ID） |
 | `--config 路径` | 使用这个配置文件，不按默认顺序查找 |
 | `--provider 名称` | 指定 Provider，跳过启动选择；无界面模式默认用 `default_provider` |
+| `--preset 档位` | 覆盖本次运行预设：`standard`（默认）或 `local-small`（仅限显式配置了 16K–48K 窗口与输出上限的本机回环模型，启用 6 工具小窗口护栏模式，见 [本机小窗口预设](tools.md#本机小窗口预设)） |
 | `--permission-mode 档位` | `default`、`acceptEdits`、`plan`、`bypassPermissions`，见 [权限](permissions.md) |
 | `--output-format 格式` | 只用于 `-p`：`text`（默认）、`json`、`stream-json` |
 | `--show-usage` | `text` 格式在 stderr 显示每次请求的 Token 与缓存用量 |
@@ -47,7 +48,7 @@ moss setup | config | doctor | models | key | sandbox | acp
 
 `moss setup` 先让你选择接入类别（供应商预设、兼容中转、本机与跟随配置）：
 
-- 已有可用的 Claude Code 或 Codex 设置（例如由 CC Switch、Magpie 写入）或探测到本机运行中的 Ollama / LM Studio 时可直接选用；跟随外部设置写入 `follow: claude-code` 或 `follow: codex`，显示当前的协议、模型和服务地址，不询问也不写入密钥，见[跟随 Claude Code 或 Codex](providers.md#跟随-claude-code-或-codex)。
+- 已有可用的 Claude Code 或 Codex 设置（例如由 CC Switch、Magpie 写入）或探测到本机运行中的 Ollama / LM Studio / llama.cpp 时可直接选用；跟随外部设置写入 `follow: claude-code` 或 `follow: codex`，显示当前的协议、模型和服务地址，不询问也不写入密钥，见[跟随 Claude Code 或 Codex](providers.md#跟随-claude-code-或-codex)。
 - DeepSeek、Kimi、智谱 GLM、通义千问、OpenRouter、Anthropic、OpenAI、Gemini 这些[厂商预设](providers.md#厂商预设)只询问模型名（回车用预设的默认模型；模型目录中没有时提示）和凭据，配置中写 `preset`。
 - “其他服务”按下面的步骤逐项询问。
 
@@ -66,15 +67,15 @@ moss setup | config | doctor | models | key | sandbox | acp
 
 ### config
 
-`moss config [--config 路径]` 只读打印当前生效配置文件来源（或标准环境变量零配置来源）、默认 Provider 以及各 Provider 的协议、模型与凭据状态概要，隐藏所有密钥与令牌值。
+`moss config [--config 路径]` 只读打印当前生效配置文件来源（或标准环境变量零配置来源）、运行预设（启用 `local-small` 时注明 6 工具本机小窗口护栏模式）、默认 Provider 以及各 Provider 的协议、模型与凭据状态概要，隐藏所有密钥与令牌值。
 
 ### doctor
 
-`moss doctor [--config 路径] [--ping [--provider 名称]]` 默认只做本地离线检查，不启动会话，不发送任何网络请求；加 `--ping` 时在配置合法且已确认的前提下，向默认（或 `--provider` 指定的）Provider 发送一次不带工具的最小流式探测请求（15 秒超时），报告响应耗时或脱敏后的失败原因，失败时退出码为 1。每项一行，以 ✓、!（警告）、✗（错误）开头，! 和 ✗ 的下一行是修复建议：
+`moss doctor [--config 路径] [--ping [--provider 名称]] [--tool-check [--provider 名称]]` 默认只做本地离线检查，不启动会话，不发送任何网络请求；加 `--ping` 时在配置合法且已确认的前提下，向默认（或 `--provider` 指定的）Provider 发送一次不带工具的最小流式探测请求（15 秒超时），报告响应耗时或脱敏后的失败原因；加 `--tool-check` 时额外发送一次单工具最小往返探测请求，校验模型端点是否能够返回结构化工具调用（针对本机 `llama.cpp`、Ollama、LM Studio 未开启工具模板或窗口过小时，给出 `llama-server --jinja -c 16384`、`num_ctx >= 16384` 等具体修复参数），失败时退出码为 1。每项一行，以 ✓、!（警告）、✗（错误）开头，! 和 ✗ 的下一行是修复建议：
 
 - 版本、解释器、安装方式（uv tool、pipx、虚拟环境，是否可编辑安装）；
 - PATH 中的 `moss`、`mosscode`：找不到、不是当前运行的这一个、或有多个时提示；
-- 生效的配置文件（或标准环境变量零配置来源）和每个 Provider 的协议、模型、服务地址的主机名、凭据状态（“已设置”“环境变量 X 未设置”“系统凭据管理器 X 未找到”），从不显示密钥；工作目录下有不会被读取的 `config.yaml` 时提示；
+- 生效的配置文件（或标准环境变量零配置来源）、非默认运行预设（如 `local-small` 的回环地址与窗口/输出上限校验）和每个 Provider 的协议、模型、服务地址的主机名、凭据状态（“已设置”“环境变量 X 未设置”“系统凭据管理器 X 未找到”），从不显示密钥；工作目录下有不会被读取的 `config.yaml` 时提示；
 - 模型目录的条目数、数据日期和来源；每个 Provider 匹配到的目录条目和窗口、输出上限，如“目录：deepseek/deepseek-v4-flash（1M / 32K）”，没有匹配、按 128K 估算时给出警告和填写建议；
 - 网络搜索服务（`web_search`）及其凭据状态；未配置时说明搜索不可用，读取网页不受影响；
 - `~/.mosscode` 是否可写；
@@ -129,7 +130,7 @@ moss key set deepseek
 
 工作目录下的 `config.yaml` 不会被读取；需要时用 `--config` 指定。
 
-项目级配置生效时，`sandbox` 和 `command_env` 仍以用户级配置为准，项目级只能收紧，见 [项目配置只能收紧](sandbox.md#项目配置只能收紧)；其余部分整份代替用户级配置。
+项目级配置生效时，`sandbox` 和 `command_env` 仍以用户级配置为准，项目级只能收紧，见 [项目配置只能收紧](sandbox.md#项目配置只能收紧)；顶层运行预设 `preset` 仅从用户级配置或命令行 `--preset` 读取（项目配置中的顶层 `preset` 会被忽略）；其余部分整份代替用户级配置。
 
 ### 项目配置需要确认
 
