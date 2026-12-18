@@ -8,7 +8,7 @@
 
 **简体中文（当前）** | [English](README.en.md)
 
-终端内联界面 · 无界面脚本模式 · PyCharm / Zed 编辑器集成 · 代码地图与精准 Diff · 权限确认与系统沙箱 · 会话回退
+本机 16K 小模型护栏 · `/expert` 单次云端补丁 · 终端内联界面 · 无界面脚本模式 · PyCharm / Zed 编辑器集成 · 代码地图与精准 Diff · 权限确认与系统沙箱 · 会话回退
 
 [**使用指南**](docs/usage.md) · [**按键与命令**](docs/usage.md#按键与命令) · [**命令沙箱**](docs/reference/sandbox.md) · [**编辑器集成 (ACP)**](docs/reference/acp.md) · [**评测记录**](docs/reference/evaluations.md) · [**更新日志**](CHANGELOG.md)
 
@@ -34,11 +34,12 @@
 
 ## 主要功能
 
+- **本机小模型跑修复闭环，卡住时只向云端求助一次**：`--preset local-small` 面向 16K–48K 窗口的本机模型（Ollama / LM Studio / llama.cpp），只保留 6 个工具（Schema 约 8.1 KiB），每次发送前按「输入 + 输出上限 + 10% 余量 ≤ 实际窗口」硬性校验；长报错先提取失败测试、项目内栈帧与断言差异，连续无实质进展时以 `no_progress` 停止而不是空转（[本机小窗口预设](docs/reference/tools.md#本机小窗口预设)）。这时输入 `/expert`，按 `Ctrl+G` 生成脱敏失败证据（最多 8 KiB，发送前预览字节与费用），云端返回的 `SEARCH/REPLACE` 补丁先做词级 Diff 预演，再由本机原子应用、复验或一键回滚，源码与会话不会自动上传（[单次咨询专家](docs/reference/commands.md#单次咨询专家)）。
 - **终端、脚本、编辑器都能用**：在终端里以内联方式交互，保留原生滚动历史和鼠标选中（[界面说明](docs/reference/interface.md)）；自动化与批处理可用 [`moss -p` 无界面模式](docs/usage.md#无界面模式)；安装可选扩展 `mosscode[acp]` 后，还能直接接入 PyCharm、IntelliJ IDEA 与 Zed（[ACP 说明](docs/reference/acp.md)）。
 - **先看懂代码，再精准修改**：能按依赖关系梳理整个仓库的代码结构（`repo_map`），支持按类或函数名精准读取片段、多处原子替换并顺带检查语法；输入 `@文件` 即可附上指定文件或代码行（[工具说明](docs/reference/tools.md)）。
 - **先给方案再动手，改错了随时退回**：用 `/plan` 让助手只读排查并列出修改计划，确认后再开始改；长任务可以用 `/goal` 设定完成条件自动推进，或用 `/worktree` 开独立 Git 工作树做改动；改乱了按 `Esc Esc` 或 `/rewind` 可把文件和对话一起回退（[会话与回退](docs/reference/sessions.md)）。
 - **改前有确认，命令可进系统沙箱**：修改文件和运行命令默认都会弹出预览（含彩色 Diff）等待你确认，按 `Shift+Tab` 可随时切换权限档位（[权限说明](docs/reference/permissions.md)）；开启 `--sandbox` 后，由操作系统把命令写入限制在当前项目内，屏蔽 `~/.ssh` 等凭据目录并按域名控制联网（[沙箱说明](docs/reference/sandbox.md)）。
-- **配好环境变量就能直接用**：支持 Anthropic、OpenAI Responses 与 Chat Completions 三种常见接口（[模型服务商](docs/reference/providers.md)）；只要本机已有常见 API 密钥环境变量，无需配置文件就能启动，也可以通过向导复用已有的 Claude Code / Codex 配置，或连接本机 Ollama / LM Studio / llama.cpp（16K–48K 本机小模型可启用 `--preset local-small` 护栏模式并配合 `/expert` 按需单次求助云端）。
+- **配好环境变量就能直接用**：支持 Anthropic、OpenAI Responses 与 Chat Completions 三种常见接口（[模型服务商](docs/reference/providers.md)）；只要本机已有常见 API 密钥环境变量，无需配置文件就能启动，也可以通过向导复用已有的 Claude Code / Codex 配置，或连接本机 Ollama / LM Studio / llama.cpp；`moss doctor --tool-check` 会向当前模型发一次单工具往返，检查推理后端的工具模板与上下文配置。
 - **长对话自动整理，支持按需扩展**：对话变长时自动折叠和整理上下文，支持跨会话记住项目习惯与笔记（[记忆说明](docs/reference/memory.md)），并可按需接入外部 [MCP 工具](docs/reference/mcp.md)、[Skills](docs/reference/skills.md) 与 [Hooks](docs/reference/hooks.md)。
 
 ---
@@ -87,6 +88,8 @@
 | **日常交互开发** | `moss` | 启动内联终端界面，保留原生滚动与复制 |
 | **直接下达任务** | `moss "梳理这个项目的核心模块"` | 启动并立刻发送首条指令 |
 | **恢复上次进度** | `moss -c` / `moss --resume` | 续接当前目录最近的会话，或从列表选择 |
+| **本机小模型** | `moss --preset local-small` | 16K–48K 回环模型使用 6 工具护栏与发包前窗口门禁 |
+| **检查工具调用** | `moss doctor --tool-check` | 单工具往返探测，给出 llama.cpp / Ollama / LM Studio 修复建议 |
 | **开启系统沙箱** | `moss --sandbox` | 由 Windows MXC / Linux bwrap / macOS Seatbelt 限制命令边界 |
 | **脚本与自动化** | `moss -p "运行测试并总结失败原因"` | 无界面模式，支持 `text` / `json` / `stream-json` 输出 |
 | **接入 IDE 编辑器** | `moss acp` | 通过 ACP 协议接入 PyCharm、IntelliJ IDEA 或 Zed（需安装 `mosscode[acp]`） |
@@ -148,7 +151,7 @@ providers:
 | :--- | :--- |
 | `/plan [任务]` | 只读排查代码并提交计划，你批准后再动手修改 |
 | `/model` 或 `Alt+M` | 搜索并切换模型服务，保留当前对话上下文 |
-| [`/expert`](docs/reference/commands.md#单次咨询专家) | 使用本机模型时，预览并确认一次咨询，再决定是否交给本机继续 |
+| [`/expert`](docs/reference/commands.md#单次咨询专家) | 本机模型卡住时：`Ctrl+G` 填入脱敏失败证据，预览字节与费用后单次发送，词级 Diff 预演后 `Ctrl+A` 应用、`Ctrl+T` 本机复验、`Ctrl+Z` 回滚或 `Ctrl+L` 交回本机继续 |
 | `/thinking` | 调节思考强度（`off` / `low` / `medium` / `high`） |
 | `/rewind` 或 `Esc Esc` | 选一条历史消息，把文件和对话一起退回到当时 |
 | `/goal [条件]` | 设好验收条件，助手每轮完成后自查，未达成则继续推进 |
@@ -164,14 +167,26 @@ providers:
 
 ## 架构
 
-在冻结的 **Terminal-Bench 2.1**（Harbor 0.26.0，官方 `deepseek-flash` / `DeepSeek-V4.1-Flash-1017`，标准 1× 时限、`repeat=1`、`max_retries=0`，全量 89 题作分母）评测中，MossCode 完成了两轮全量基线与根因闭环验证：
+以下数据均来自冻结的 **Terminal-Bench 2.1**（Harbor 0.26.0，标准 1× 时限、`repeat=1`、`max_retries=0`），一律以全量 89 题为分母，不利结果照常公开。它们使用的都是 **200K 窗口的云端模型**，证明的是 Agent 运行时本身的工程质量；`local-small` 与 `/expert` 目前只经过机制层面的离线测试与单例真实验收，本机小模型与端云协同的受控对照正在进行，结果会补入[评测记录](docs/reference/evaluations.md)。
+
+**同一模型下与 Terminus 2 对照**（`openai/gpt-6.1-terra`，双方各跑全量 89 题）：
+
+| 指标 | MossCode v2（`a2c29fa`） | Terminus 2（`2.0.0`） |
+| :--- | :--- | :--- |
+| Full-89 严格零异常通过 | 64 / 89 (71.9%) | **76 / 89 (85.4%)** |
+| Holdout-77 未见集 | 54 / 77 (70.1%) | **65 / 77 (84.4%)** |
+| 实际 API 花费 | 约 `$15`（含一题失控子 Agent 约 `$7`） | **`$5.51`** |
+
+- Terminus 2 领先 12 题。逐题审计 15 道「Terminus 2 通过、MossCode 未通过」的题，其中 10 道源于 MossCode 自身 3 处通用缺陷：无头模式提示词让模型自我设限、OpenAI 流内 `server_error` 未重试、子 Agent 缺少轮数与 Token 上限。修复后的 v3（`d3550f2`）在相同条件下复验这 10 题，从 **0/10 提升到 8/10**；定向复验单独报告，不回填全量成绩。v3 在这 10 题上花费 `$2.13`，仍高于 Terminus 2 的 `$1.03`，差距来自每次请求携带的结构化工具定义与子 Agent 首轮写缓存。详见[同模型对照与 v3 复验](docs/reference/evaluations.md#同模型-22-横向对照与-v3-根因闭环验收)。
+
+**DeepSeek 两轮全量与根因修复**（`deepseek-flash` / `DeepSeek-V4.1-Flash-1017`）：
 
 | 评测批次 | Full-89 通过率 | Holdout-77 未见集 | 自身 Harness/Runtime 故障 | 容器初始化均值 | KV 缓存命中率 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **全量 v1**（`1b3e4c0` · 16K） | **66 / 89 (74.2%)** | 57 / 77 (74.0%) | 8 / 89（6 报错 + 2 守护进程挂起） | 29.4s | 97.3% |
-| **全量 v2**（`a2c29fa` · 64K + POSIX 修复） | **65 / 89 (73.0%)** | **58 / 77 (75.3%)**（严格 +2.6pp） | **0 / 89 (0.0%)** | **9.9s (-66.3%)** | **97.5%** |
+| **全量 v1**（`1b3e4c0` · 16K 输出） | **66 / 89 (74.2%)** | 57 / 77 (74.0%) | 8 / 89（6 报错 + 2 守护进程挂起） | 29.4s | 97.3% |
+| **全量 v2**（`a2c29fa` · 64K 输出 + POSIX 修复） | **65 / 89 (73.0%)** | **58 / 77 (75.3%)** | **0 / 89 (0.0%)** | **9.9s (-66.3%)** | **97.5%** |
 
-- 两轮并集覆盖 **76 / 89（85.4%）**，均摊离峰估算成本约 `$0.03`/题；v2 针对 16K 思考截断（4 题 4/4 翻盘）与 POSIX 后台守护进程管道死锁（2 题提速 **5.8×–7.8×** 并零异常通过）完成闭环修复（前期冻结 12 题同条件对照中 MossCode 9/12 对比 Terminus 2 的 7/12）。完整实验条件、16 类任务分布与上游镜像 404 / 采样波动说明见[评测与版本对照](docs/reference/evaluations.md#全量-89-题评测与闭环归因)。
+- 两轮并集覆盖 **76 / 89（85.4%）**，均摊离峰估算成本约 `$0.03`/题；v2 修复了 16K 输出上限下的思考截断（4 题全部转为通过）与 POSIX 后台守护进程管道死锁（2 题提速 **5.8×–7.8×**），自身故障从 8 题降到 0 题。单次采样的标准误约 ±4.6 pp，两轮通过率的差异在波动范围内。完整条件、16 类任务分布与上游镜像 404 说明见[评测与版本对照](docs/reference/evaluations.md#全量-89-题评测与闭环归因)。
 
 <details>
 <summary><strong>架构分层、源码结构与本地开发测试（点击展开）</strong></summary>
@@ -180,10 +195,10 @@ providers:
 
 ```mermaid
 flowchart TB
-    L3["L3 交互入口：tui.py（终端） · cli.py（-p 无界面） · acp/（编辑器服务）"]
-    L2["L2 能力与扩展：tools/ · repomap.py · permissions.py · sandbox/ · memory/ · mcp_client.py · skills/ · hooks/ · agents/ · worktree/"]
+    L3["L3 交互入口：tui.py · tui_expert.py（终端） · cli.py（-p 无界面） · acp/（编辑器服务）"]
+    L2["L2 能力与扩展：tools/ · failure_evidence.py · expert.py · repomap.py · permissions.py · sandbox/ · memory/ · mcp_client.py · skills/ · hooks/ · agents/ · worktree/"]
     L1["L1 会话与执行核心：conversation.py · agent.py · compaction.py · session.py"]
-    L0["L0 协议与基础层：providers.py · messages.py · catalog.py · redaction.py"]
+    L0["L0 协议与基础层：providers.py · messages.py · context.py（发包前窗口预算） · catalog.py · redaction.py"]
     L3 --> L2 --> L1 --> L0
 ```
 
