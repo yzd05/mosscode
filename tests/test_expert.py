@@ -647,3 +647,31 @@ def test_handoff_helpers_strip_expanded_source_blocks_and_bound_payload():
     )
     assert "SKU_LINE" not in applied
     assert "退出码 0" in applied
+
+
+async def test_apply_and_rollback_patch_invalidate_same_second_same_size_pyc(tmp_path):
+    import py_compile
+    import subprocess
+    from pathlib import Path
+
+    mod = tmp_path / "calc.py"
+    mod.write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    compiled = Path(py_compile.compile(str(mod), doraise=True))
+    assert compiled.is_file()
+
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    plan = inspect_patch(registry, _patch_block("calc.py", "    return a - b", "    return a + b"))
+    assert plan.ok
+    applied = await apply_patch(registry, plan)
+    assert not compiled.exists()
+
+    check_run = subprocess.run(
+        [sys.executable, "-c", "import calc; assert calc.add(2, 3) == 5"],
+        cwd=tmp_path,
+        check=False,
+    )
+    assert check_run.returncode == 0
+    assert compiled.is_file()
+
+    await rollback_patch(registry, applied)
+    assert not compiled.exists()

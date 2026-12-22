@@ -132,6 +132,19 @@ def read_text(path: Path) -> str:
     return text
 
 
+def _invalidate_pyc(path: Path) -> None:
+    if path.suffix.lower() != ".py":
+        return
+    pycache = path.parent / "__pycache__"
+    if not pycache.is_dir():
+        return
+    for pyc in pycache.glob(f"{path.stem}.*.pyc"):
+        try:
+            pyc.unlink()
+        except OSError:
+            pass
+
+
 def atomic_write(path: Path, content: str | bytes) -> None:
     if path.is_dir():
         raise IsADirectoryError()
@@ -155,6 +168,7 @@ def atomic_write(path: Path, content: str | bytes) -> None:
                 if os.name != "nt" or attempt == 4:
                     raise
                 time.sleep(0.01 * (attempt + 1))
+        _invalidate_pyc(path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
