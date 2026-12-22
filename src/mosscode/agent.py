@@ -17,6 +17,7 @@ from .compaction import (
     COLLAPSE_TARGET,
     NOTHING,
     CompactionError,
+    _group_start,
     clear_results,
     clearable_tokens,
     collapse_end,
@@ -802,19 +803,19 @@ class AgentLoop:
     def estimate(self, extra: Sequence[Message] = (), env_text: str = "") -> int:
         return self.context_snapshot(extra, env_text).tokens
 
-    def _clear(self, cut: int, estimate: int) -> ResultsCleared | None:
+    def _clear(self, cut: int, estimate: int, *, target: int | None = None) -> ResultsCleared | None:
         """Older tool results become notes when that alone brings the context far enough down.
 
         Done only when compaction is due anyway: the cached prefix is about to be rewritten either way,
         and unlike a summary this costs no request and keeps every word of the conversation.
         cut is an index into the history; collapsed messages are not sent, so they are left as they are.
         """
-        target = int(self.budget.auto_threshold * CLEAR_TARGET)
+        goal = int(self.budget.auto_threshold * CLEAR_TARGET) if target is None else target
         start = self._collapsed
-        if estimate - clearable_tokens(self.history, cut, start) > target:
+        if cut <= start or estimate - clearable_tokens(self.history, cut, start) > goal:
             return None
         done = clear_results(self.history, cut, self.session, start)
-        if not done.results or estimate - done.tokens > target:
+        if not done.results or estimate - done.tokens > goal:
             return None
         self.history = done.history
         self._emit(self.policies.records.clear, done.results)
@@ -915,6 +916,11 @@ class AgentLoop:
                 limits=self.run_budget,
             )
         except CompactionError as exc:
+            if not manual and failure is None and estimate is not None and estimate > self.budget.send_input_limit:
+                emergency = self._clear(history_cut, estimate, target=self.budget.send_input_limit)
+                if emergency is not None:
+                    yield emergency
+                    return
             if failure is not None:
                 yield CompactFailed(failure.format(exc), self.compact_failures, self.auto_paused, "restore")
                 return
@@ -1057,6 +1063,14 @@ class AgentLoop:
                     reminder, standing = self._reminder(iteration, notes)
                     outgoing = [*fresh, *([reminder] if reminder is not None else [])]
                     size = self.estimate(outgoing, env.text)
+                if size > self.budget.send_input_limit and self.history:
+                    emergency_cut = (
+                        _group_start(self.history, len(self.history) - 1) if committed else len(self.history)
+                    )
+                    cleared = self._clear(emergency_cut, size, target=self.budget.send_input_limit)
+                    if cleared is not None:
+                        yield cleared
+                        size = self.estimate(outgoing, env.text)
                 if size > self.budget.send_input_limit:
                     raise ProviderError(self._overflow_gate_message(size), code="context_overflow")
                 if committed:

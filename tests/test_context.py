@@ -1289,3 +1289,46 @@ async def test_summary_requests_enforce_independent_input_and_output_budgets():
             assert sent_body[limit_key] == 1_024
         finally:
             await provider.close()
+
+
+async def test_compact_mode_fits_deep_multi_read_history_without_analysis_overhead():
+    budget_16k = ContextBudget.for_provider(16_384, 2_048, local=True)
+    calls = (ToolCall("r", "read_file", '{"path":"catalog.py"}'),)
+    history = [text("user", "修复 catalog 折扣问题")]
+    for idx in range(14):
+        history.append(Message("assistant", (), tool_calls=calls))
+        history.append(
+            Message(
+                "tool",
+                (),
+                tool_results=(ToolResult("r", "read_file", f"page {idx}\n" + ("SKU = ('garden', 19.99)\n" * 180)),),
+            )
+        )
+    history += chat(2)
+    provider = SequenceProvider(summary_reply("已定位 catalog 折扣常量异常"))
+    compacted = await compact_history(provider, history, budget_16k)
+    assert compacted.removed > 10
+    assert len(provider.requests) == 1
+    sent_prompt = provider.requests[0][0][0].text
+    assert "不要输出 <analysis>" in sent_prompt
+    assert sum(estimate_message(m) for m in compacted.history) < budget_16k.send_input_limit
+
+
+async def test_emergency_clear_relieves_send_limit_on_follow_up_turn_with_bulky_reads():
+    from mosscode.messages import ResultsCleared
+
+    budget_16k = ContextBudget.for_provider(16_384, 2_048, local=True)
+    calls = (ToolCall("r1", "read_file", '{"path":"catalog.py"}'),)
+    bulky = ToolResult("r1", "read_file", "SKU_ROW = 12345\n" * 2_400, details={"path": "catalog.py"})
+    history = [
+        text("user", "排查大文件"),
+        Message("assistant", (), tool_calls=calls),
+        Message("tool", (), tool_results=(bulky,)),
+    ]
+    provider = SequenceProvider(summary_reply("已排查大文件前段"), response("已根据外部建议继续修复"))
+    conv = Conversation(provider, budget=budget_16k)
+    conv._agent.history = history
+    events = [e async for e in conv.reply("外部建议交回：" + ("补充上下文 " * 900))]
+    assert any(isinstance(e, ResultsCleared) for e in events)
+    assert conv.history[-1].text == "已根据外部建议继续修复"
+    await conv.close()

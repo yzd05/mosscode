@@ -23,10 +23,10 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.webp" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.webp" />
-  <img src="docs/images/hero-dark.webp" width="100%" alt="MossCode showcase: read-only planning, diff approval, OS command sandbox, model switching and shortcuts" />
+  <img src="docs/images/hero-dark.webp" width="100%" alt="MossCode 3-act showcase: 16K local guardrails & early stop, one-shot /expert patch & local verification, diff approval, OS sandbox & model switching" />
 </picture>
 
-<sub>Rendered frame by frame from this repository's real terminal UI (adapts to GitHub dark & light themes; 4-part loop: <code>/plan</code> read-only planning → diff preview & approval → permissions & OS sandbox → <code>/model</code> switching & shortcuts). Demo workspace is fictional; UI strings are shown in Chinese.</sub>
+<sub>Rendered frame by frame from this repository's real terminal UI (adapts to GitHub dark & light themes; 3-part loop: 16K local guardrails & <code>no_progress</code> stop → one-shot <code>/expert</code> ≤8 KiB patch & local verification → diff approval, OS sandbox & <code>/model</code> hot-switch). Demo workspace is fictional; UI strings are shown in Chinese.</sub>
 
 </div>
 
@@ -74,11 +74,11 @@ Type `/` for command hints, open `/model` (`Alt+M`) to search and switch provide
     <td width="50%" valign="top"><img src="docs/images/tui-approval.png" width="100%" alt="Diff preview and approval card" /></td>
   </tr>
   <tr>
-    <th width="50%">Inline Edit Diff & Status Bar</th>
+    <th width="50%">One-Shot Patch Preview & Local Verify (<code>/expert</code>)</th>
     <th width="50%">Multi-Provider Model Picker (<code>/model</code>)</th>
   </tr>
   <tr>
-    <td width="50%" valign="top"><img src="docs/images/tui-diff.png" width="100%" alt="Inline diff and status bar" /></td>
+    <td width="50%" valign="top"><img src="docs/images/tui-expert.png" width="100%" alt="Expert structured patch diff and local verification" /></td>
     <td width="50%" valign="top"><img src="docs/images/tui-model.png" width="100%" alt="Searchable model picker" /></td>
   </tr>
 </table>
@@ -167,7 +167,23 @@ See [keys and commands](docs/usage.en.md#keys-and-commands) for the full list.
 
 ## Architecture
 
-All numbers below come from the frozen **Terminal-Bench 2.1** benchmark (Harbor 0.26.0, standard 1× timeouts, `repeat=1`, `max_retries=0`), always over the full 89 tasks, unfavorable results included. They all use **200K-window cloud models** and measure the agent runtime itself. `local-small` and `/expert` are so far validated by offline mechanism tests and a single live acceptance run; controlled local-model and edge-cloud comparisons are in progress and will be added to [evaluations](docs/reference/evaluations.md).
+Benchmarks cover **controlled 8 GiB consumer-GPU local & edge-cloud evaluations** and **full-suite Terminal-Bench 2.1 cloud evaluations**, both locked to frozen commits with positive and negative findings reported in full (see [evaluations](docs/reference/evaluations.md), in Chinese).
+
+**8 GiB Laptop GPU Local 16K Guardrails & `/expert` Edge-Cloud Matrix** (RTX 4060 Laptop 8 GiB · Windows Balanced power mode · `llama.cpp b13435` `Q4_K_M` · 25 unseen formal tasks × 3 seeds = 75 isolated trials/group, `dev-*` excluded; reproducible via [scripts/run_evals.py](scripts/run_evals.py) and [evals/tasks/](evals/tasks/)):
+
+| Group | `T1–T4` Majority Solve w/ Repro Test (12) | Full-25 Majority Solve | Per-Attempt Strict Pass (75) | Loaded VRAM / Mean Time | Mean Outbound Bytes/Task | 3-Seed Cloud Spend |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`A0_deepseek`** (128K `standard` full cloud) | **12 / 12 (100.0%)** | **25 / 25 (100.0%)** | **74 / 75 (98.7%)** | — / `6.5s` | `156.1 KB` | `$0.1569` |
+| **`L0_4b`** (`Qwen3-4B` · 49K `standard`) | 4 / 12 (33.3%) | 7 / 25 (28.0%) | 18 / 75 (24.0%) | `7.5 GiB` / `62.9s` | **`0 B`** | **`$0`** |
+| **`L1_4b`** (`Qwen3-4B` · 16K `local-small`) | 4 / 12 (33.3%) | 5 / 25 (20.0%) | 18 / 75 (24.0%) | **`5.0 GiB` / `34.9s`** | **`0 B`** | **`$0`** |
+| **`L1_self_4b`** (16K + same-model self-consult) | 5 / 12 (41.7%) | 6 / 25 (24.0%) | 14 / 75 (18.7%) | `5.2 GiB` / `59.5s` | **`0 B`** | **`$0`** |
+| **`L2_4b`** (16K + one-shot `≤ 8 KiB` `/expert`) | **11 / 12 (91.7%)** | **12 / 25 (48.0%)** | **36 / 75 (48.0%)** | `5.2 GiB` / `48.1s` | **`1.51 KB` (-99.0%)** | **`$0.0401` (-74.4%)** |
+| **`L2_8b`** (`Qwen3-8B` 16K + one-shot `/expert`) | **10 / 12 (83.3%)** | **11 / 25 (44.0%)** | **32 / 75 (42.7%)** | `7.3 GiB` / `42.7s` | **`1.59 KB` (-99.0%)** | **`$0.0408` (-74.0%)** |
+
+- **Where it helps**: Across 525 local main-loop trials, **`context_overflow` was `0`**. `16K local-small` matched `49K standard` per-attempt accuracy (`18/75`) while saving ~`2.5 GiB` VRAM and running `44.5%` faster (`Qwen3-8B` cannot run `49K standard` on 8 GiB due to VRAM overflow and its `40,960` training window cap). `L2_4b` doubled `L1_4b` (`p = 0.0009`) and beat same-model self-consultation `L1_self_4b` (`18.7%`, `p < 0.0001`), cutting outbound bytes by **99.0%** and cloud API cost by **74.4%** versus full-cloud `A0`; `no_progress` saved `175.6s` and `90K` tokens across 7 triggered runs with `0/7` false kills.
+- **Honest boundaries**: On the 13 `T0` micro-tasks that carry no local test in `repo/`, zero-leakage trigger rules never consult `/expert` when the local model finishes without an error, leaving full-25 solve rate at `48.0%` versus `100.0%` for full-cloud `A0` — **`local-small + /expert` relies on local test or error signals and does not replace a cloud session when no local check exists**. Also, under 8 GiB VRAM, native non-thinking `Qwen3-4B-Instruct-2507` (`24.0%`) outperformed reasoning-disabled `Qwen3-8B` (`8.0%`) on pure local tool loops. Details in [local & edge-cloud evaluations](docs/reference/evaluations.md#本机小窗口与边云协同受控评测).
+
+**Terminal-Bench 2.1 Full-Suite Cloud Benchmarks** (Harbor 0.26.0, 200K-window cloud models, standard 1× timeouts, `repeat=1`, `max_retries=0`, full 89 tasks in denominator):
 
 **Same model, head to head with Terminus 2** (`openai/gpt-6.1-terra`, full 89 tasks each):
 

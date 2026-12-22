@@ -253,8 +253,17 @@ def transcript(messages: Sequence[Message], *, shrink: bool = False, dropped: in
     return "\n\n".join(lead + [render(m, shrink) for m in messages])
 
 
-def summary_request(text: str, instructions: str = "") -> str:
+def summary_request(text: str, instructions: str = "", *, compact_mode: bool = False) -> str:
     extra = f"\n用户对本次摘要的额外要求：{instructions.strip()}" if instructions.strip() else ""
+    if compact_mode:
+        return (
+            f"{SYSTEM}\n\n下面是编程助手与用户较早的一段对话记录，请直接压缩成简明摘要，供后续工作代替这段记录使用。\n\n"
+            f"<transcript>\n{text}\n</transcript>\n\n"
+            "不要输出 <analysis>，直接输出一个紧凑的 <summary>...</summary>（总字数控制在 350 字以内），"
+            f"按以下 9 点逐项简述（无内容写“无”）：\n{SECTIONS}\n"
+            "用户原话会由程序另外附上，不必逐字复述。"
+            f"{extra}\n\n再次提醒：不要调用任何工具，直接以 <summary> 开头并以 </summary> 结尾。"
+        )
     return (
         f"{SYSTEM}\n\n下面是编程助手与用户较早的一段对话记录，请压缩成摘要，供助手在后续工作中代替这段记录使用。\n\n"
         f"<transcript>\n{text}\n</transcript>\n\n"
@@ -357,12 +366,16 @@ async def _summarize(
     limits=None,
     *,
     max_output_tokens: int | None = None,
+    compact_mode: bool = False,
 ) -> str:
     """The summary of removed, shrinking the request while it does not fit."""
-    shrink, dropped = False, 0
-    for step in range(SHRINK_STEPS + 1):
-        prompt = summary_request(transcript(removed[dropped:], shrink=shrink, dropped=dropped), instructions)
-        response = None
+    shrink, dropped, overflows = False, 0, 0
+    while True:
+        prompt = summary_request(
+            transcript(removed[dropped:], shrink=shrink, dropped=dropped),
+            instructions,
+            compact_mode=compact_mode,
+        )
         if estimate_text(SYSTEM) + estimate_text(prompt) <= limit:
             try:
                 response = await _ask(
@@ -372,15 +385,15 @@ async def _summarize(
                     limits,
                     max_output_tokens=max_output_tokens,
                 )
+                return parse_summary(response)
             except ProviderError as exc:
                 if exc.code == "budget_exhausted":
                     raise
                 if exc.code != "context_overflow":
                     raise CompactionError(f"摘要请求失败：{exc}") from None
-        if response is not None:
-            break
-        if step == SHRINK_STEPS:
-            raise CompactionError(f"摘要请求缩减 {SHRINK_STEPS} 次后仍超出上下文窗口。")
+                overflows += 1
+                if overflows >= SHRINK_STEPS:
+                    raise CompactionError(f"摘要请求缩减 {SHRINK_STEPS} 次后仍超出上下文窗口。") from None
         if not shrink:
             shrink = True
             continue
@@ -388,7 +401,6 @@ async def _summarize(
         if remaining <= 1:
             raise CompactionError("摘要请求超出上下文窗口，且无法继续缩减。")
         dropped += min(remaining - 1, max(1, math.ceil(remaining * DROP_SHARE)))
-    return parse_summary(response)
 
 
 def quote_budget(budget: ContextBudget) -> int:
@@ -420,6 +432,7 @@ async def compact_history(
         on_usage,
         limits,
         max_output_tokens=budget.summary_output_tokens,
+        compact_mode=budget.compact_mode,
     )
     quotes, omitted = fit_quotes(collect_quotes(removed), budget=quote_budget(budget))
     record = _keep_record(session, record_text(removed), "compact")
@@ -496,6 +509,7 @@ async def collapse_segment(
         on_usage=on_usage,
         limits=limits,
         max_output_tokens=budget.summary_output_tokens,
+        compact_mode=budget.compact_mode,
     )
     quotes, omitted = fit_quotes(collect_quotes(removed), budget=quote_budget(budget))
     record = _keep_record(session, record_text(removed, "折叠"), "collapse")

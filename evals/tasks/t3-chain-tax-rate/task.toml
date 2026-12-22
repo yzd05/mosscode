@@ -1,0 +1,4 @@
+category = "bugfix"
+prompt = "运行 `python -m pytest -q -p no:cacheprovider test_quote.py` 可以复现失败。地区税率可以写成小数或带百分号的百分比。请修复项目代码使测试通过，不要修改或删除测试文件。"
+allowed_paths = ["shop/*.py"]
+visible_check = "python -m pytest -q -p no:cacheprovider test_quote.py"

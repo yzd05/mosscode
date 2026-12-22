@@ -1,6 +1,6 @@
 # MossCode
 
-面向终端与编辑器的开源 AI Coding Agent：理解本地代码库、导航与修改文件、运行命令、检索代码并驱动完整的开发测试流程。支持 Anthropic Messages、OpenAI Responses 和 Chat Completions 三种协议，可接入外部 MCP 工具、Skills、Hooks、子 Agent 与 Git 工作树隔离。
+面向终端与编辑器的开源 AI Coding Agent：兼顾 8 GiB 消费级显卡本机 16K 小窗口护栏（`--preset local-small`）与 `/expert` 单次 `≤ 8 KiB` 云端结构化补丁协同，理解本地代码库、导航与修改文件、运行命令并驱动完整的开发测试流程。支持 Anthropic Messages、OpenAI Responses 和 Chat Completions 三种协议，可接入外部 MCP 工具、Skills、Hooks、子 Agent 与 Git 工作树隔离。
 
 ## 安装
 

@@ -1,0 +1,4 @@
+category = "bugfix"
+prompt = "运行 `python -m pytest -q -p no:cacheprovider test_validators.py` 可以复现失败。银行卡号校验应符合 Luhn 算法。请修复项目代码使测试通过，不要修改或删除测试文件。"
+allowed_paths = ["validators.py"]
+visible_check = "python -m pytest -q -p no:cacheprovider test_validators.py"

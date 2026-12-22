@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-22
+
+### 新增
+
+- **离线隔离端云协同评测器（`scripts/run_evals.py`）、28 题分层任务集（`evals/tasks/`）与 8 GiB 显卡受控矩阵报告**：公开离线进程与套接字双重隔离评测框架 `isolated-v3`（支持单次 `≤ 8 KiB` `/expert` 结构化补丁救援、AST 有效变更校验、本机 `visible_check` 复验与失败自动回滚、同模型自顾问 `L1-self` 对照、`--disable-no-progress` 早停消融、非回环外发 HTTP 字节精确计量及零隐藏测试泄漏守卫）以及覆盖 `T0`–`T4`（长测试日志、千行单文件、跨模块调用链、Python 语义陷阱）与开发校准集的 28 道本地编码任务；在 [评估与版本对照](docs/reference/evaluations.md#本机小窗口与边云协同受控评测) 与双语 README 中完整披露 RTX 4060 Laptop（8 GiB）上 9 组 × 3 随机种子（618 次试验）的正负实测数据与三幕式终端演示动画。
+
+### 修复
+
+- **16K 小窗口多轮大文件读取压缩、发送前紧急清理与 `/expert` 交回体积收敛**：`compact_mode` 摘要提示省略 `<analysis>` 草稿开销以适配 1,024 Token 摘要输出上限，并在消耗服务端 `context_overflow` 重试预算前先在本地完成工具结果缩减与旧消息裁剪；当自动压缩后或新轮次跟进输入仍超出 `send_input_limit` 时，自动对历史工具大输出执行零请求持久化清理；`advice_handoff` 与 `applied_handoff` 在交回本机小窗口会话前自动剥离已供云端专家阅读的 `@file` 展开源码块并对长输出做有界截断，消除 16K 会话在长报错交回阶段的窗口溢出；`expand_draft_mentions` 在同一字节预算下支持最多展开 6 处代码引用片段。
+
 ## [0.4.0] - 2026-12-17
 
 ### 新增
@@ -107,7 +117,8 @@
 - Git 工作树隔离：创建、初始化（链接与复制）、改动检查、安全删除和过期清理。
 - Agent 团队：共享任务、成员邮箱、各自的工作树、Windows Terminal 分屏或进程内运行、确认后逐个合并。
 
-[Unreleased]: https://github.com/yzd05/mosscode/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/yzd05/mosscode/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/yzd05/mosscode/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/yzd05/mosscode/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/yzd05/mosscode/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/yzd05/mosscode/compare/v0.3.0...v0.3.1

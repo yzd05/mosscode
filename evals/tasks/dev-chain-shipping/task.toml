@@ -1,0 +1,4 @@
+category = "bugfix"
+prompt = "运行 `python -m pytest -q -p no:cacheprovider test_ship.py` 可以复现失败。邮编在比较前应忽略空白与大小写。请修复项目代码使测试通过，不要修改或删除测试文件。"
+allowed_paths = ["ship/*.py"]
+visible_check = "python -m pytest -q -p no:cacheprovider test_ship.py"

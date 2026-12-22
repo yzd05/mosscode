@@ -23,10 +23,10 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.webp" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.webp" />
-  <img src="docs/images/hero-dark.webp" width="100%" alt="MossCode 四幕演示：只读规划、改前 Diff 确认、权限与系统沙箱、模型切换与快捷操作" />
+  <img src="docs/images/hero-dark.webp" width="100%" alt="MossCode 三幕演示：本机 16K 小窗口护栏与早停、/expert 单次脱敏补丁与本机复验、改前审批与系统沙箱及模型热切" />
 </picture>
 
-<sub>以上动画由本仓库真实终端界面离线逐帧生成（自动跟随 GitHub 深色 / 浅色模式，四幕循环：<code>/plan</code> 只读规划 → 改前 Diff 确认 → 权限与系统沙箱 → <code>/model</code> 切换与快捷操作）。演示项目为虚构示例。</sub>
+<sub>以上动画由本仓库真实终端界面离线逐帧生成（自动跟随 GitHub 深色 / 浅色模式，三幕循环：本机 16K 护栏与无进展早停 → <code>/expert</code> ≤8 KiB 单次补丁与本机复验 → 改前审批、系统沙箱与 <code>/model</code> 热切）。演示项目为虚构示例。</sub>
 
 </div>
 
@@ -74,11 +74,11 @@
     <td width="50%" valign="top"><img src="docs/images/tui-approval.png" width="100%" alt="改前彩色 Diff 与分级授权界面" /></td>
   </tr>
   <tr>
-    <th width="50%">精准修改结果与上下文状态栏</th>
+    <th width="50%">单次专家补丁预演与本机复验（<code>/expert</code>）</th>
     <th width="50%">多服务商与本地模型切换（<code>/model</code>）</th>
   </tr>
   <tr>
-    <td width="50%" valign="top"><img src="docs/images/tui-diff.png" width="100%" alt="精准修改 Diff 与状态栏" /></td>
+    <td width="50%" valign="top"><img src="docs/images/tui-expert.png" width="100%" alt="单次专家补丁预演与本机复验界面" /></td>
     <td width="50%" valign="top"><img src="docs/images/tui-model.png" width="100%" alt="多服务商模型选择界面" /></td>
   </tr>
 </table>
@@ -167,7 +167,23 @@ providers:
 
 ## 架构
 
-以下数据均来自冻结的 **Terminal-Bench 2.1**（Harbor 0.26.0，标准 1× 时限、`repeat=1`、`max_retries=0`），一律以全量 89 题为分母，不利结果照常公开。它们使用的都是 **200K 窗口的云端模型**，证明的是 Agent 运行时本身的工程质量；`local-small` 与 `/expert` 目前只经过机制层面的离线测试与单例真实验收，本机小模型与端云协同的受控对照正在进行，结果会补入[评测记录](docs/reference/evaluations.md)。
+评测分为**消费级 8 GiB 显卡本机 / 边云协同受控矩阵**与 **Terminal-Bench 2.1 云端全量基准**两部分，均固定代码提交并公开全部正负结果（完整实验协议与逐层数据见[评测记录](docs/reference/evaluations.md)）。
+
+**消费级 8 GiB 显卡本机 16K 护栏与 `/expert` 边云协同实测**（RTX 4060 Laptop 8 GiB · Windows 平衡电源模式 · `llama.cpp b13435` `Q4_K_M` · 25 道未见正式题 × 3 随机种子 = 每组 75 次隔离评测，排除 `dev-*`，复现脚本见 [scripts/run_evals.py](scripts/run_evals.py) 与 [evals/tasks/](evals/tasks/)）：
+
+| 实验组 | `T1–T4` 带复现集多数解题（12 题） | 全集多数解题（25 题） | 单次严格通过（75 次） | 加载显存 / 单题均耗 | 非回环外发均值/题 | 三轮云端总花费 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`A0_deepseek`**（128K `standard` 全云端） | **12 / 12 (100.0%)** | **25 / 25 (100.0%)** | **74 / 75 (98.7%)** | — / `6.5s` | `156.1 KB` | `$0.1569` |
+| **`L0_4b`**（`Qwen3-4B` · 49K `standard`） | 4 / 12 (33.3%) | 7 / 25 (28.0%) | 18 / 75 (24.0%) | `7.5 GiB` / `62.9s` | **`0 B`** | **`$0`** |
+| **`L1_4b`**（`Qwen3-4B` · 16K `local-small`） | 4 / 12 (33.3%) | 5 / 25 (20.0%) | 18 / 75 (24.0%) | **`5.0 GiB` / `34.9s`** | **`0 B`** | **`$0`** |
+| **`L1_self_4b`**（16K + 同模型自顾问对照） | 5 / 12 (41.7%) | 6 / 25 (24.0%) | 14 / 75 (18.7%) | `5.2 GiB` / `59.5s` | **`0 B`** | **`$0`** |
+| **`L2_4b`**（16K + 单次 `≤ 8 KiB` `/expert`） | **11 / 12 (91.7%)** | **12 / 25 (48.0%)** | **36 / 75 (48.0%)** | `5.2 GiB` / `48.1s` | **`1.51 KB` (-99.0%)** | **`$0.0401` (-74.4%)** |
+| **`L2_8b`**（`Qwen3-8B` 16K + 单次 `/expert`） | **10 / 12 (83.3%)** | **11 / 25 (44.0%)** | **32 / 75 (42.7%)** | `7.3 GiB` / `42.7s` | **`1.59 KB` (-99.0%)** | **`$0.0408` (-74.0%)** |
+
+- **有效增益与成本边界**：全部 525 次本地主循环尝试实现 **`0` 次窗口溢出**；`16K local-small` 与强开 `49K standard` 单次通过率持平（`18/75`），但省下约 `2.5 GiB` 显存并提速 `44.5%`（`Qwen3-8B` 在 49K 下则因显存溢出及 `40,960` 训练窗口上限无法按 `standard` 运行）。`L2_4b` 显著优于纯端侧 `L1_4b`（配对 `p = 0.0009`）及同模型额外轮次对照 `L1_self_4b`（`p < 0.0001`），外发流量减少 **99.0%**、云端花费减少 **74.4%**；`no_progress` 熔断在 7 次触发中省下 `175.6s` 与 `90K` Token 且误杀率为 `0/7`。
+- **真实局限说明**：在无自带测试文件的 `T0` 微任务（13 题）上，零泄漏规则禁止依据隐藏测试求助云端，本机小模型写错后直接结束导致 `L2` 在全集 25 题上为 `48.0%`，**在缺乏本机测试/报错信号的场景下不能替代全会话云端模型（`A0` `100.0%`）**；此外 8 GiB 显存下强行关闭思考的 `Qwen3-8B` 纯端侧通过率（`8.0%`）低于原生非思考指令模型 `Qwen3-4B-Instruct-2507`（`24.0%`）。详见[本机小窗口与边云协同受控评测](docs/reference/evaluations.md#本机小窗口与边云协同受控评测)。
+
+**Terminal-Bench 2.1 云端全量基准**（Harbor 0.26.0，200K 窗口云端模型，标准 1× 时限、`repeat=1`、`max_retries=0`，全量 89 题为分母）：
 
 **同一模型下与 Terminus 2 对照**（`openai/gpt-6.1-terra`，双方各跑全量 89 题）：
 

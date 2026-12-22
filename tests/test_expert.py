@@ -622,3 +622,28 @@ async def test_tui_local_small_no_progress_guides_to_expert_ctrl_g_patch_closed_
 
     assert len(wire[0]) == 1
     assert conv.history[-1].text == "已确认专家补丁修复通过。"
+
+
+def test_handoff_helpers_strip_expanded_source_blocks_and_bound_payload():
+    from mosscode.expert import advice_handoff, applied_handoff
+    from mosscode.user_command import CommandRun
+
+    short = advice_handoff("修复 add 函数", "把 a - b 改为 a + b")
+    assert "问题：修复 add 函数" in short and "外部建议：把 a - b 改为 a + b" in short
+
+    expanded_question = (
+        "问题描述：\n修复折扣计算\n\n最近报错：\nassert -5982 == 37.98"
+        "\n\n相关源码：\ncatalog.py\n```\n" + ("SKU_LINE = ('garden', 42.0)\n" * 240) + "```"
+    )
+    handoff = advice_handoff(expanded_question, "将 garden 折扣从 15 改为 0.15")
+    assert "修复折扣计算" in handoff
+    assert "SKU_LINE" not in handoff
+    assert len(handoff.encode("utf-8")) < 5_500
+
+    applied = applied_handoff(
+        expanded_question,
+        "- 'garden': 15\n+ 'garden': 0.15",
+        CommandRun("pytest -q", "1 passed", 0, None),
+    )
+    assert "SKU_LINE" not in applied
+    assert "退出码 0" in applied

@@ -1,0 +1,4 @@
+category = "bugfix"
+prompt = "运行 `python -m pytest -q -p no:cacheprovider test_invoice.py` 可以复现失败。金额按十进制保留两位小数，0.5 分向远离零的方向进位，结果返回 Decimal；输入可能是数字或字符串。请修复项目代码使测试通过，不要修改或删除测试文件。"
+allowed_paths = ["invoice.py"]
+visible_check = "python -m pytest -q -p no:cacheprovider test_invoice.py"

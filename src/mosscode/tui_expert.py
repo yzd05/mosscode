@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Static, TextArea
 
+from .appearance import BRAND_COLOR, ERROR_COLOR, MUTED_COLOR, PARAMETER_COLOR, TOOL_SUCCESS_COLOR
 from .context import estimate_text
 from .expert import (
     INSTRUCTIONS,
@@ -43,19 +45,20 @@ class ExpertScreen(ModalScreen[str | None]):
     ExpertScreen { align: center middle; }
     ExpertScreen:inline { height: 100%; }
     ExpertScreen > Vertical {
-        width: 94%; max-width: 100; height: 94%; max-height: 38;
-        background: $surface; border: round $accent; padding: 0 1; overflow-y: auto;
+        width: 100%; max-width: 104; height: 100%; max-height: 38;
+        border: round #5c636e; padding: 0 1; overflow-y: auto;
     }
     ExpertScreen #expert-diff-box {
-        height: 2fr; min-height: 5; margin: 1 0 0 0; padding: 0 1;
-        border: tall $panel; background: $boost; overflow-y: auto;
+        height: 2fr; min-height: 8; margin: 0; padding: 0 1;
+        border: round #5c636e; overflow-y: auto;
     }
-    ExpertScreen TextArea { height: 1fr; min-height: 3; margin: 1 0; }
-    ExpertScreen #expert-verify { margin: 0 0 1 0; }
-    ExpertScreen Horizontal { height: 3; }
-    ExpertScreen Button { min-width: 10; margin-right: 1; }
-    ExpertScreen #expert-help { color: $text-muted; }
-    ExpertScreen #expert-title { text-style: bold; }
+    ExpertScreen TextArea { height: 1fr; min-height: 5; margin: 0; }
+    ExpertScreen #expert-verify { height: 1; border: none !important; padding: 0 1; margin: 0; }
+    ExpertScreen Horizontal { height: 1; }
+    ExpertScreen Button {
+        height: 1 !important; min-height: 1 !important; min-width: 6;
+        border: none !important; padding: 0 1; margin-right: 1;
+    }
     """
     BINDINGS = [
         Binding("escape", "leave", priority=True),
@@ -125,8 +128,8 @@ class ExpertScreen(ModalScreen[str | None]):
         if draft.text != self.initial:
             self.query_one(TextArea).load_text(draft.text)
         if draft.notice:
-            self.query_one("#expert-info", Static).update(draft.notice)
-        self.query_one("#expert-help", Static).update(self._edit_hint())
+            self._set_info(draft.notice)
+        self.query_one("#expert-help", Static).update(Text(self._edit_hint(), style=MUTED_COLOR))
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "fill_draft":
@@ -154,7 +157,7 @@ class ExpertScreen(ModalScreen[str | None]):
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if self.phase == "edit" and event.text_area.id == "expert-body":
-            self.query_one("#expert-help", Static).update(self._edit_hint())
+            self.query_one("#expert-help", Static).update(Text(self._edit_hint(), style=MUTED_COLOR))
 
     def _title_for(self, phase: str) -> str:
         base = f"咨询专家 · {self.target.name} / {self.target.model}"
@@ -174,12 +177,24 @@ class ExpertScreen(ModalScreen[str | None]):
             return f"{base} · 外部建议"
         return base
 
+    def _set_info(self, message: str, color: str | None = None) -> None:
+        if color is None:
+            if message.startswith("✓"):
+                color = TOOL_SUCCESS_COLOR
+            elif message.startswith(("✗", "应用补丁失败", "写入失败", "回滚未完成")) or "✗" in message:
+                color = ERROR_COLOR
+            elif message.startswith("目标："):
+                color = PARAMETER_COLOR
+            else:
+                color = MUTED_COLOR
+        self.query_one("#expert-info", Static).update(Text(message, style=color))
+
     def _show(self, phase: str, hint: str, *, focus_verify: bool = False) -> None:
         self.phase = phase
         patch_ok = self.advice is not None and self.advice.patch.ok
         show_diff = (phase == "result" and patch_ok) or (phase == "applied" and self.applied is not None)
-        self.query_one("#expert-title", Static).update(self._title_for(phase))
-        self.query_one("#expert-help", Static).update(hint)
+        self.query_one("#expert-title", Static).update(Text(self._title_for(phase), style=f"bold {BRAND_COLOR}"))
+        self.query_one("#expert-help", Static).update(Text(hint, style=MUTED_COLOR))
         self.query_one("#expert-diff-box", VerticalScroll).display = show_diff
         self.query_one("#expert-draft").display = phase == "edit"
         self.query_one("#expert-preview").display = phase == "edit"
@@ -198,6 +213,12 @@ class ExpertScreen(ModalScreen[str | None]):
         body.read_only = phase != "edit"
         if focus_verify and verify_input.display:
             verify_input.focus()
+        elif phase == "preview":
+            self.query_one("#expert-send", Button).focus()
+        elif phase == "result" and patch_ok:
+            self.query_one("#expert-apply", Button).focus()
+        elif phase == "applied" and self.applied is not None:
+            self.query_one("#expert-use", Button).focus()
         else:
             body.focus()
 
@@ -233,8 +254,8 @@ class ExpertScreen(ModalScreen[str | None]):
             if expanded.text != current or expanded.notice:
                 area.load_text(expanded.text)
                 if expanded.notice:
-                    self.query_one("#expert-info", Static).update(expanded.notice)
-                self.query_one("#expert-help", Static).update(self._edit_hint())
+                    self._set_info(expanded.notice)
+                self.query_one("#expert-help", Static).update(Text(self._edit_hint(), style=MUTED_COLOR))
                 return
         draft = build_failure_draft(self.conversation)
         if self.phase != "edit":
@@ -246,8 +267,8 @@ class ExpertScreen(ModalScreen[str | None]):
         if draft.verify_command and not verify_input.value.strip():
             verify_input.value = draft.verify_command
         if draft.notice:
-            self.query_one("#expert-info", Static).update(draft.notice)
-        self.query_one("#expert-help", Static).update(self._edit_hint())
+            self._set_info(draft.notice)
+        self.query_one("#expert-help", Static).update(Text(self._edit_hint(), style=MUTED_COLOR))
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "expert-verify" and self.phase == "applied":
@@ -261,7 +282,7 @@ class ExpertScreen(ModalScreen[str | None]):
         if self.phase == "preview":
             self.request = None
             self.show_detail = False
-            self.query_one("#expert-info", Static).update("修改后须重新预览。")
+            self._set_info("修改后须重新预览。")
             self._show("edit", self._edit_hint())
 
     def _render_preview_info(self) -> None:
@@ -272,7 +293,7 @@ class ExpertScreen(ModalScreen[str | None]):
             if self.show_detail
             else "隔离边界：不带对话历史 · 不带项目文件 · 不开放工具 · 按 Ctrl+D 查看固定系统提示"
         )
-        self.query_one("#expert-info", Static).update(
+        self._set_info(
             f"目标：{req.target.base_url}（{req.target.protocol}） · 单次发送，禁重试与重定向\n"
             f"载荷：{req.question_bytes:,} / {MAX_QUESTION_BYTES:,} 字节"
             f"（约 {req.estimated_input_tokens:,} 输入 Token · 输出上限 {req.target.max_output_tokens:,} Token）\n"
@@ -322,7 +343,7 @@ class ExpertScreen(ModalScreen[str | None]):
         prefix = f"{status_prefix} · " if status_prefix else ""
         if advice.patch.ok:
             files = self._files_badge(advice.patch.changes)
-            self.query_one("#expert-info", Static).update(f"{prefix}{cost} · 本机校验通过（{files}），尚未写入磁盘。")
+            self._set_info(f"{prefix}{cost} · 本机校验通过（{files}），尚未写入磁盘。")
             self.query_one("#expert-diff", Static).update(preview_text(advice.patch.diff))
             prose = strip_patch_blocks(advice.text)
             body_text = (
@@ -335,13 +356,11 @@ class ExpertScreen(ModalScreen[str | None]):
             self._show("result", f"Ctrl+A 应用补丁 · Ctrl+D {toggle_label} · Ctrl+L 仅转交文字 · Esc 关闭")
             return
         if advice.patch.has_blocks:
-            self.query_one("#expert-info", Static).update(
-                f"{prefix}{cost} · ✗ 补丁未通过本机校验（{advice.patch.code}）：{advice.patch.reason}"
-            )
+            self._set_info(f"{prefix}{cost} · ✗ 补丁未通过本机校验（{advice.patch.code}）：{advice.patch.reason}")
             self.query_one(TextArea).load_text(advice.text)
             self._show("result", "补丁不可直接应用 · Ctrl+L 仅转交文字核实 · Esc 关闭并丢弃")
             return
-        self.query_one("#expert-info", Static).update(f"{prefix}{cost} · 以下是外部建议，尚未执行。")
+        self._set_info(f"{prefix}{cost} · 以下是外部建议，尚未执行。")
         self.query_one(TextArea).load_text(advice.text)
         self._show("result", "Ctrl+L 将问题和建议加入本机会话并继续 · Esc 关闭并丢弃")
 
@@ -367,11 +386,11 @@ class ExpertScreen(ModalScreen[str | None]):
         try:
             applied = await apply_patch(self.conversation.registry, self.advice.patch)
         except ToolFailure as exc:
-            self.query_one("#expert-info", Static).update(f"应用补丁失败：{exc}（文件未修改）")
+            self._set_info(f"应用补丁失败：{exc}（文件未修改）")
             self._show("result", "Ctrl+L 仅转交文字 · Esc 关闭")
             return
         except OSError as exc:
-            self.query_one("#expert-info", Static).update(f"写入失败：{exc.strerror or exc}（已回滚部分修改）")
+            self._set_info(f"写入失败：{exc.strerror or exc}（已回滚部分修改）")
             self._show("result", "Ctrl+L 仅转交文字 · Esc 关闭")
             return
         self.applied = applied
@@ -379,7 +398,7 @@ class ExpertScreen(ModalScreen[str | None]):
         files_plain = "、".join(item.display for item in applied.changes)
         files_stats = self._files_badge(applied.changes)
         self.applied_note = f"已在本机应用专家结构化补丁：{files_plain}。"
-        self.query_one("#expert-info", Static).update(f"✓ 已写入磁盘（{files_stats}） · 下方保留专家验证提示。")
+        self._set_info(f"✓ 已写入磁盘（{files_stats}） · 下方保留专家验证提示。")
         self.query_one("#expert-diff", Static).update(preview_text(applied.diff))
         prose = strip_patch_blocks(self.advice.text)
         self.query_one(TextArea).load_text(prose or "（可在下方输入本机测试命令按 Ctrl+T 独立复验，或按 Ctrl+Z 回滚）")
@@ -414,7 +433,7 @@ class ExpertScreen(ModalScreen[str | None]):
         else:
             info = f"✗ 本机复验未通过（退出码 {run.exit_code}，{run.elapsed:.2f}s） · 建议按 Ctrl+Z 回滚"
             self.applied_note = f"已在本机应用专家结构化补丁，但复验未通过（退出码 {run.exit_code}）：{files_plain}。"
-        self.query_one("#expert-info", Static).update(info)
+        self._set_info(info)
         output = run.output or run.problem or "（无输出）"
         self.query_one(TextArea).load_text(f"【本机独立复验结果】\n$ {run.command}\n{output}")
         self._show("applied", "Ctrl+T 重新复验 · Ctrl+Z 回滚补丁 · Ctrl+L 交给本机继续 · Esc 完成关闭")
@@ -430,7 +449,7 @@ class ExpertScreen(ModalScreen[str | None]):
         try:
             await rollback_patch(self.conversation.registry, self.applied)
         except (ToolFailure, OSError) as exc:
-            self.query_one("#expert-info", Static).update(f"回滚未完成：{exc}")
+            self._set_info(f"回滚未完成：{exc}")
             self._show("applied", "Ctrl+T 运行复验 · Ctrl+L 交给本机继续 · Esc 关闭")
             return
         self.applied = None

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mosscode"
-version = "0.4.0"
+version = "0.4.1"
 description = "A terminal coding agent: tools, permissions, MCP, skills, hooks, sub-agents and OS sandboxes."
 readme = {file = "docs/pypi.md", content-type = "text/markdown"}
 license = "MIT"
@@ -98,3 +98,5 @@ ignore = [
     "E402",  # Some test modules import helpers after the fixtures they depend on.
     "B008",  # Fake providers default to an immutable Usage().
 ]
+# The evaluation tasks' projects carry their bugs on purpose.
+"evals/tasks/*/repo/*" = ["B006"]

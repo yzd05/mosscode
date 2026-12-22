@@ -1,0 +1,4 @@
+category = "bugfix"
+prompt = "运行 `python -m pytest -q -p no:cacheprovider test_workdays.py` 可以复现失败。工作日为周一到周五，区间包含开始日、不含结束日。请修复项目代码使测试通过，不要修改或删除测试文件。"
+allowed_paths = ["workdays.py"]
+visible_check = "python -m pytest -q -p no:cacheprovider test_workdays.py"

@@ -1,0 +1,4 @@
+category = "bugfix"
+prompt = "运行 `python -m pytest -q -p no:cacheprovider test_flags.py` 可以复现失败。开关值支持 1/0、true/false、yes/no、on/off，忽略大小写和首尾空白；None 或空串返回默认值；其他值抛出 ValueError。请修复项目代码使测试通过，不要修改或删除测试文件。"
+allowed_paths = ["flags.py"]
+visible_check = "python -m pytest -q -p no:cacheprovider test_flags.py"
