@@ -412,7 +412,7 @@ def test_zero_config_env_startup_priority_model_override_and_explicit_config_fai
     assert exc_info.value.code == 1
 
 
-@pytest.mark.parametrize("window", [16_384, 32_768])
+@pytest.mark.parametrize("window", [16_384, 32_768, 48_999])
 def test_local_small_preset_accepts_explicit_16k_and_32k_loopback_configs(tmp_path, window):
     from mosscode.config import validate_runtime_preset
 
@@ -534,6 +534,19 @@ def test_local_small_preset_rejects_missing_limits_remote_endpoints_8k_interacti
     assert validate_runtime_preset("local-small", valid_cfg, interactive=False, resume=True) == "local-small"
     with pytest.raises(ConfigError, match="ACP"):
         validate_runtime_preset("local-small", valid_cfg, interactive=True, surface="acp")
+
+    large_local_cfg = ProviderConfig(
+        "local49k",
+        "openai-chat-completions",
+        "qwen3-4b",
+        base_url="http://127.0.0.1:8080/v1",
+        auth_type="none",
+        context_window=49_000,
+        max_output_tokens=2_048,
+        explicit_limits=("context_window", "max_output_tokens"),
+    )
+    with pytest.raises(ConfigError, match="standard"):
+        validate_runtime_preset("local-small", large_local_cfg, interactive=False)
 
     # Untrusted project .mosscode/config.yaml cannot switch the user's preset.
     repo_cfg = tmp_path / "repo" / ".mosscode" / "config.yaml"

@@ -16,6 +16,8 @@ jobs:
   # PyPI version cannot be replaced once uploaded, so the gate runs here rather than trusting an earlier run.
   ci:
     uses: ./.github/workflows/ci.yml
+    with:
+      full_matrix: true
     permissions:
       contents: read
 

@@ -91,11 +91,13 @@
 
 ## 本机小窗口预设
 
-面向本机 `16K`–`48K` 上下文窗口的回环模型（如 `llama.cpp`、Ollama、LM Studio 运行的 4B/8B 量化模型），可在用户级 `~/.mosscode/config.yaml` 顶层设置 `preset: local-small` 或启动时传入 `--preset local-small`（要求当前 Provider 指向本机回环地址，且显式配置 `16,000`–`48,999` 的 `context_window` 与合理的 `max_output_tokens`；支持交互界面与 `-p` 无界面模式，`moss acp` 保持拒绝）：
+面向本机 `16K`–`48K` 上下文窗口的回环模型（如 `llama.cpp`、Ollama、LM Studio 运行的 4B/8B 量化模型），可在用户级 `~/.mosscode/config.yaml` 顶层设置 `preset: local-small` 或启动时传入 `--preset local-small`。该预设会做三项前置校验：当前 Provider 必须指向本机回环地址，必须显式填写实际的 `context_window`（范围 `16,000`–`48,999`；达到 `49,000` 及以上时请改用 `standard` 预设，本机回环窗口的预留与压缩阈值在 `48,999 → 49,000` 边界连续平滑过渡）与 `max_output_tokens`，且仅开放交互终端与 `-p` 无界面模式（`moss acp` 保持拒绝）：
 
 - **6 工具精简前台面**：仅注册 `read_file`（默认单页上限收敛至 `250` 行，参数 Schema 不变）、`glob`、`grep`、`edit_file`、`write_file` 与同步前台 `execute_command`（关闭 `run_in_background`），固定工具 JSON Schema 约 `8.1 KiB`，不加载 MCP、Skill、子 Agent、后台任务和后台记忆提取，将有限窗口留给代码上下文与多轮测试修复；会话存档恢复（`-c`、`--resume`、`/resume`）照常可用，用户配置中的云端 Provider 亦保留在会话配置表中供 [`/expert`](commands.md#单次咨询专家) 按需单次调用。
 - **确定性失败证据保留与编辑诊断**：失败的 `execute_command` 输出超过单条存盘阈值时，存盘预览头部优先保留确定性提取的失败证据（失败测试标识、异常类型、过滤 `.venv`/`site-packages` 后的项目内栈帧、断言差异以及有界静态 Python AST 调用链摘要），避免关键报错被长日志冲掉；`edit_file` 未命中时返回行号前缀、非等量缩进、空行/末尾换行差异诊断与最近锚点行的 `offset`/`limit` 重读建议。
-- **有界无进展停止（`no_progress`）**：同一修复周期内，若连续 2 次有效失败验证命令产生相同失败签名且期间无实质语义代码修改（Python 文件按去除文档字符串后的 AST 结构比对），或同一失败签名跨越 3 个无效修改周期仍未改变（被权限拒绝、等待审批或沙箱拦截的调用不计入无进展），循环立即以 `no_progress` 有界停止，不再继续空转消耗轮数：
+- **有界无进展停止（`no_progress`）**：跟踪器按代码修改周期（`code_epoch`，Python 文件按去除文档字符串后的 AST 结构比对，JSON 按保留布尔/数值严格类型的结构比对）与失败签名联合判断：
+  1. **同一代码状态重复失败**：若已有过编辑尝试，第 2 次出现相同失败签名时先注入一次结构化失败证据提醒，提醒后仍无有效代码修改而再次重跑出相同失败（或从未编辑过而连续 4 次跑出相同失败）即停止；
+  2. **跨多次修改仍未改变失败断言**：第 2 个代码状态仍命中同一失败签名时先注入栈帧核对提醒，小窗口 `compact_mode` 下累计跨越 **3 个**不同代码状态（标准模式下 **4 个**）仍未改变该失败签名时立即以 `no_progress` 停止（被权限拒绝、等待审批或沙箱拦截的调用不计入无进展）：
   - **交互界面**：显示停止原因，并在本机回环模型下直接提示输入 `/expert`（按 `Ctrl+G` 自动填入脱敏失败证据草稿与本机复验命令）。
   - **`-p`**：text 输出停止原因；json 和 stream-json 的最终结果为 `subtype: "no_progress"`、`is_error: true`，进程退出码为 1。
 

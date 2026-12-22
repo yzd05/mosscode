@@ -448,6 +448,91 @@ async def test_multi_file_atomic_apply_and_toctou_guards(tmp_path):
     assert file_b.read_text(encoding="utf-8") == "def b():\n    return 2\n"
 
 
+@pytest.mark.parametrize(
+    "undo, code, dirty",
+    [(False, "partial_write_unrecovered", "a.py"), (True, "partial_rollback_unrecovered", "b.py")],
+)
+async def test_partial_patch_failure_reports_unrecovered_files(tmp_path, monkeypatch, undo, code, dirty):
+    from mosscode import expert
+
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    names = ("a.py", "b.py")
+    for name in names:
+        (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+    plan = inspect_patch(registry, "\n".join(_patch_block(name, "x = 1", "x = 2") for name in names))
+    assert plan.ok
+    applied = await apply_patch(registry, plan) if undo else None
+    write = expert.atomic_write
+    attempts = []
+
+    def fail_after_first(path, content):
+        attempts.append(path.name)
+        if len(attempts) > 1:
+            raise OSError("disk full")
+        write(path, content)
+
+    monkeypatch.setattr(expert, "atomic_write", fail_after_first)
+    with pytest.raises(ToolFailure, match="disk full") as error:
+        if applied is None:
+            await apply_patch(registry, plan)
+        else:
+            await rollback_patch(registry, applied)
+    assert attempts == [dirty, "a.py" if undo else "b.py", dirty]
+    assert error.value.code == code
+    assert error.value.details["dirty_files"] == (dirty,)
+    assert dirty in str(error.value)
+    assert [(tmp_path / name).read_text(encoding="utf-8") for name in names] == ["x = 2\n", "x = 1\n"]
+
+
+@pytest.mark.parametrize(
+    "before, after, changed",
+    [
+        ('{"enabled": true}', '{"enabled": 1}', True),
+        ('{"nested": [false]}', '{"nested": [0]}', True),
+        ('{"x": 1}', '{"x": 1.0}', True),
+        ('{"a": 1, "b": true}', '{\n  "b": true,\n  "a": 1\n}', False),
+    ],
+)
+def test_json_patch_preserves_value_types_and_ignores_formatting(tmp_path, before, after, changed):
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    (tmp_path / "data.json").write_text(before + "\n", encoding="utf-8")
+    plan = inspect_patch(registry, _patch_block("data.json", before, after))
+    assert plan.ok is changed
+    if not changed:
+        assert plan.code == "no_change"
+
+
+@pytest.mark.parametrize("undo", [False, True])
+async def test_expert_screen_keeps_partial_failure_visible_until_closed(monkeypatch, tmp_path, undo):
+    from unittest.mock import AsyncMock
+
+    from mosscode.expert import Advice
+
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    text = _patch_block("a.py", "x = 1", "x = 2")
+    plan = inspect_patch(registry, text)
+    applied = await apply_patch(registry, plan) if undo else None
+    operation = "rollback_patch" if undo else "apply_patch"
+    code = "partial_rollback_unrecovered" if undo else "partial_write_unrecovered"
+    message = "disk full，未恢复 a.py，请检查工作区。"
+    failure = ToolFailure(code, message, dirty_files=("a.py",))
+    monkeypatch.setattr(f"mosscode.tui_expert.{operation}", AsyncMock(side_effect=failure))
+    app = app_for(registry=registry)
+    async with app.run_test(size=(105, 34)) as pilot:
+        screen = await enter_expert(app, pilot)
+        screen.advice = Advice(text, None, plan)
+        screen.applied = applied
+        if undo:
+            await screen._undo()
+        else:
+            await screen._apply()
+        info = str(screen.query_one("#expert-info", Static).render())
+        assert message in info and "文件未修改" not in info
+        assert screen.applied_note == message and screen.applied is applied
+        assert screen.phase == "error"
+
+
 async def test_ctrl_g_failure_draft_and_mention_argument_stay_explicit_and_redacted(wire, tmp_path):
     from mosscode.messages import ToolResult
 

@@ -386,7 +386,12 @@ class ExpertScreen(ModalScreen[str | None]):
         try:
             applied = await apply_patch(self.conversation.registry, self.advice.patch)
         except ToolFailure as exc:
-            self._set_info(f"应用补丁失败：{exc}（文件未修改）")
+            if exc.code == "partial_write_unrecovered":
+                self.applied_note = str(exc)
+                self._set_info(f"应用补丁失败：{exc}")
+                self._show("error", "请检查未恢复的文件 · Esc 关闭")
+                return
+            self._set_info(f"应用补丁失败：{exc}")
             self._show("result", "Ctrl+L 仅转交文字 · Esc 关闭")
             return
         except OSError as exc:
@@ -450,6 +455,11 @@ class ExpertScreen(ModalScreen[str | None]):
             await rollback_patch(self.conversation.registry, self.applied)
         except (ToolFailure, OSError) as exc:
             self._set_info(f"回滚未完成：{exc}")
+            if isinstance(exc, ToolFailure) and exc.code == "partial_rollback_unrecovered":
+                self.applied_note = str(exc)
+                self.verification = None
+                self._show("error", "请检查部分恢复的文件 · Esc 关闭")
+                return
             self._show("applied", "Ctrl+T 运行复验 · Ctrl+L 交给本机继续 · Esc 关闭")
             return
         self.applied = None

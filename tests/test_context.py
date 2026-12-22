@@ -1332,3 +1332,22 @@ async def test_emergency_clear_relieves_send_limit_on_follow_up_turn_with_bulky_
     assert any(isinstance(e, ResultsCleared) for e in events)
     assert conv.history[-1].text == "已根据外部建议继续修复"
     await conv.close()
+
+
+def test_local_budget_thresholds_scale_monotonically_across_49k_boundary():
+    windows = [16_384, 32_768, 48_998, 48_999, 49_000, 49_001, 49_152, 65_536, 131_072, 160_000]
+    budgets = [ContextBudget.for_provider(w, 2_048, local=True) for w in windows]
+    assert [b.compact_mode for b in budgets[:4]] == [True, True, True, True]
+    assert all(not b.compact_mode for b in budgets[4:])
+    for earlier, later in zip(budgets, budgets[1:]):
+        assert later.auto_threshold >= earlier.auto_threshold
+        assert later.manual_limit >= earlier.manual_limit
+        assert later.send_input_limit >= earlier.send_input_limit
+    b_48999 = ContextBudget.for_provider(48_999, 2_048, local=True)
+    b_49000 = ContextBudget.for_provider(49_000, 2_048, local=True)
+    assert 0 <= b_49000.auto_threshold - b_48999.auto_threshold <= 2
+    b_160k = ContextBudget.for_provider(160_000, 16_384, local=True)
+    cloud_160k = ContextBudget.for_provider(160_000, 16_384, local=False)
+    assert b_160k.auto_threshold == cloud_160k.auto_threshold
+    assert b_160k.manual_limit == cloud_160k.manual_limit
+    assert b_160k.send_input_limit == cloud_160k.send_input_limit

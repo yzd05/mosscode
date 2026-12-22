@@ -10,7 +10,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from .context import ContextBudget, estimate_message, estimate_messages, estimate_text
 from .images import ImageRef
@@ -66,7 +66,7 @@ SECTIONS = """1. 主要请求和意图：用户要完成什么，包括后来补
 class CompactionError(Exception):
     """A safe, user-facing reason. code "nothing" means there was nothing to compact (not a failure)."""
 
-    def __init__(self, reason: str, code: str = "failed"):
+    def __init__(self, reason: str, code: Literal["failed", "nothing", "restore"] = "failed"):
         super().__init__(reason)
         self.code = code
 

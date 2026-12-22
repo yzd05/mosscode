@@ -61,7 +61,7 @@ def store(
             path = session.persist_result(call_id, text)
         except OSError:
             path = None
-    extra = {"persisted": str(path)} if path else {"truncated": True}
+    extra: dict[str, Any] = {"persisted": str(path)} if path else {"truncated": True}
     extra["budgeted"] = True
     merged = {**details, **extra}
     rendered = preview(text, tokens, path)

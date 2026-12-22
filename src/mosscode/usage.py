@@ -30,7 +30,7 @@ def parse_usage(value, protocol: str) -> Usage:
             total = uncached
             uncached = None
         else:
-            total = uncached + read + write if all(v is not None for v in (uncached, read, write)) else None
+            total = uncached + read + write if uncached is not None and read is not None and write is not None else None
         return Usage(total, output, read, write, uncached)
     chat = protocol == "openai-chat-completions"
     total = counter(data, "prompt_tokens" if chat else "input_tokens")
@@ -55,7 +55,14 @@ def price_of(provider) -> "ModelInfo | None":
 
 def request_cost(usage: Usage, info: "ModelInfo | None") -> float | None:
     """US dollars for one request at base prices; None when the price or the counts are unknown."""
-    if info is None or not info.priced or usage.input_tokens is None or usage.output_tokens is None:
+    if (
+        info is None
+        or not info.priced
+        or info.input_price is None
+        or info.output_price is None
+        or usage.input_tokens is None
+        or usage.output_tokens is None
+    ):
         return None
     read, write = usage.cached_input_tokens or 0, usage.cache_write_tokens or 0
     uncached = usage.uncached_input_tokens

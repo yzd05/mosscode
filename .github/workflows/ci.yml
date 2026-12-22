@@ -5,7 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  workflow_call:  # The release runs it on the tagged commit before uploading anything.
+  workflow_call:
+    inputs:
+      full_matrix:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,6 +34,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3  # Publishes no major-version tag.
       - run: uvx ruff@0.17.3 check --output-format=github .
       - run: uvx ruff@0.17.3 format --check .
+      - run: uvx mypy@1.15.0
       - name: Enforce shrink-only layer allowlist
         if: github.event_name == 'pull_request'
         env:
@@ -82,12 +87,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
-      fail-fast: ${{ github.event_name == 'push' }}
+      fail-fast: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && !inputs.full_matrix }}
       matrix:
-        # Routine pushes run Linux + Windows on 3.12 to avoid macOS/matrix runner bursts;
-        # PRs, releases (workflow_call) and manual dispatches run the full 3-OS x 2-Python matrix.
-        os: ${{ github.event_name == 'push' && fromJSON('["ubuntu-latest", "windows-latest"]') || fromJSON('["windows-latest", "ubuntu-latest", "macos-26-intel"]') }}
-        python: ${{ github.event_name == 'push' && fromJSON('["3.12"]') || fromJSON('["3.12", "3.14"]') }}
+        os: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && !inputs.full_matrix) && fromJSON('["ubuntu-latest", "windows-latest"]') || fromJSON('["windows-latest", "ubuntu-latest", "macos-26-intel"]') }}
+        python: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && !inputs.full_matrix) && fromJSON('["3.12"]') || fromJSON('["3.12", "3.14"]') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -117,7 +120,7 @@ jobs:
       - run: moss --version
 
   test-without-ripgrep:
-    if: github.event_name != 'push'
+    if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && !inputs.full_matrix) }}
     name: test (ubuntu-latest, py3.12, no ripgrep)
     runs-on: ubuntu-latest
     timeout-minutes: 30

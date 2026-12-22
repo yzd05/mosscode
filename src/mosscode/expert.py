@@ -467,6 +467,16 @@ def _diff_counts(diff: str) -> tuple[int, int]:
     return added, removed
 
 
+def _json_strict_equal(left: Any, right: Any) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_json_strict_equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_json_strict_equal(a, b) for a, b in zip(left, right, strict=True))
+    return left == right
+
+
 def _validate_semantic_change(path: Path, before: str, after: str, display: str) -> tuple[str, str] | None:
     """Reject newline-only, whitespace-only, comment-only (unchanged Python AST), or syntax-breaking patches."""
     before_lf = before.replace("\r\n", "\n")
@@ -492,7 +502,7 @@ def _validate_semantic_change(path: Path, before: str, after: str, display: str)
 
     if suffix == ".json":
         try:
-            if json.loads(before_lf) == json.loads(after_lf):
+            if _json_strict_equal(json.loads(before_lf), json.loads(after_lf)):
                 return "no_change", f"{display}：补丁仅调整空白格式，JSON 数据未变化，未修改文件。"
         except json.JSONDecodeError:
             pass
@@ -681,13 +691,22 @@ async def apply_patch(
                 atomic_write(change.path, change.after)
                 written.append(change)
                 edit_tool.state.record(change.path)
-        except Exception:
+        except Exception as exc:
+            dirty_files: list[str] = []
             for prev in reversed(written):
                 try:
                     atomic_write(prev.path, prev.before)
                     edit_tool.state.record(prev.path)
                 except OSError:
-                    pass
+                    dirty_files.append(prev.display)
+            if dirty_files:
+                raise ToolFailure(
+                    "partial_write_unrecovered",
+                    f"补丁写入中断（{exc}），且以下文件未能自动恢复原状：{', '.join(dirty_files)}。请检查工作区或使用 git 恢复。",
+                    dirty_files=tuple(dirty_files),
+                ) from exc
+            if isinstance(exc, OSError):
+                raise ToolFailure("write_failed", f"写入补丁失败，已回滚：{exc}") from exc
             raise
 
     await file_io(write_all)
@@ -745,13 +764,20 @@ async def rollback_patch(registry: ToolRegistry | None, applied: AppliedPatch) -
                 atomic_write(change.path, change.before)
                 restored.append(change)
                 edit_tool.state.record(change.path)
-        except Exception:
+        except Exception as exc:
+            dirty_files: list[str] = []
             for prev in reversed(restored):
                 try:
                     atomic_write(prev.path, prev.after)
                     edit_tool.state.record(prev.path)
                 except OSError:
-                    pass
+                    dirty_files.append(prev.display)
+            if dirty_files:
+                raise ToolFailure(
+                    "partial_rollback_unrecovered",
+                    f"回滚补丁中断（{exc}），且以下文件处于部分恢复状态：{', '.join(dirty_files)}。",
+                    dirty_files=tuple(dirty_files),
+                ) from exc
             raise
 
     await file_io(restore_all)

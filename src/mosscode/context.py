@@ -66,6 +66,7 @@ class ContextBudget:
     compact_threshold: int | None = None
     configured: bool = True
     compact_mode: bool = False
+    local: bool = False
 
     @classmethod
     def for_provider(
@@ -77,36 +78,44 @@ class ContextBudget:
         local: bool = False,
     ) -> "ContextBudget":
         window = context_window or DEFAULT_CONTEXT_WINDOW
-        small_local = bool(local and context_window is not None and window < STANDARD_MIN_WINDOW)
+        local_configured = bool(local and context_window is not None)
+        small_local = bool(local_configured and window < STANDARD_MIN_WINDOW)
         return cls(
             window,
             max_output_tokens,
             compact_threshold,
             context_window is not None,
             small_local,
+            local_configured,
         )
 
     @property
+    def _scaled_local(self) -> bool:
+        return self.local or self.compact_mode
+
+    @property
     def _summary_reserve(self) -> int:
-        if self.compact_mode:
-            return max(self.max_output_tokens, min(SUMMARY_RESERVE, max(2_048, self.window // 8)))
+        if self._scaled_local:
+            return max(self.max_output_tokens, min(SUMMARY_RESERVE, max(2_048, (self.window + 7) // 8)))
         return max(self.max_output_tokens, SUMMARY_RESERVE)
 
     @property
     def _auto_margin(self) -> int:
-        if self.compact_mode:
+        if self._scaled_local:
             return min(AUTO_MARGIN, max(1_536, self.window // 10))
         return AUTO_MARGIN
 
     @property
     def _manual_margin(self) -> int:
-        if self.compact_mode:
+        if self._scaled_local:
             return min(MANUAL_MARGIN, max(512, self.window // 16))
         return MANUAL_MARGIN
 
     @property
     def min_threshold(self) -> int:
-        return LOCAL_MIN_THRESHOLD if self.compact_mode else MIN_THRESHOLD
+        if self._scaled_local:
+            return min(MIN_THRESHOLD, max(LOCAL_MIN_THRESHOLD, self.window // 4))
+        return MIN_THRESHOLD
 
     @property
     def effective(self) -> int:
@@ -177,7 +186,7 @@ class ContextSnapshot:
 class ContextMeter:
     """Size of the next request: last reported input + output, plus an estimate of what changed after."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.anchor: int | None = None
         self.anchor_length = 0
         self.anchor_extra = 0

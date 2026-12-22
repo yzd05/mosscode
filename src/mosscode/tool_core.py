@@ -8,7 +8,6 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -39,7 +38,9 @@ class ToolPermissions(Protocol):
     resume_mode: str
     session_dir: Path | None
     requests: asyncio.Queue[Any]
-    pending: Mapping[str, Any]
+
+    @property
+    def pending(self) -> Mapping[str, Any]: ...
 
     def set_mode(self, mode: str) -> None: ...
 
@@ -233,9 +234,17 @@ class ExecutionCancelled(asyncio.CancelledError):
         self.result = result
 
 
-@lru_cache(maxsize=128)
+_SCHEMA_CACHE: dict[type[Params], dict[str, Any]] = {}
+
+
 def _params_json_schema(model: type[Params]) -> dict[str, Any]:
-    return model.model_json_schema()
+    schema = _SCHEMA_CACHE.get(model)
+    if schema is None:
+        schema = model.model_json_schema()
+        if len(_SCHEMA_CACHE) >= 128:
+            _SCHEMA_CACHE.pop(next(iter(_SCHEMA_CACHE)))
+        _SCHEMA_CACHE[model] = schema
+    return schema
 
 
 class Tool(ABC):
@@ -243,6 +252,8 @@ class Tool(ABC):
     description: str
     params_model: type[Params]
     prompt_summary = ""
+    state: Any = None
+    checkpoints: Any = None
     prompt_guidelines: tuple[str, ...] = ()
     timeout = 30.0
     read_only = False

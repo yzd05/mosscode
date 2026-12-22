@@ -40,12 +40,25 @@ def estimate_cost(usage, prices):
     cached = usage.get("cached_input_tokens")
     if cached is None and prices["input"] != prices["cached_input"]:
         return None
-    cached = cached or 0
-    if cached < 0 or cached > usage["input_tokens"]:
+    cached = 0 if cached is None else cached
+    write_price = prices.get("cache_write")
+    written = 0
+    if write_price is not None:
+        written = usage.get("cache_write_tokens")
+        if written is None:
+            if write_price != prices["input"]:
+                return None
+            written = 0
+    else:
+        write_price = prices["input"]
+    if type(cached) is not int or type(written) is not int or min(cached, written) < 0:
+        return None
+    if cached + written > usage["input_tokens"]:
         return None
     return (
-        (usage["input_tokens"] - cached) * prices["input"]
+        (usage["input_tokens"] - cached - written) * prices["input"]
         + cached * prices["cached_input"]
+        + written * write_price
         + usage["output_tokens"] * prices["output"]
     ) / 1_000_000
 
@@ -160,6 +173,7 @@ def normalize_trial(data, path, manifest):
         "cache_write_tokens": info.get("cache_write_tokens"),
     }
     cost = estimate_cost(usage, manifest.get("prices")) if manifest.get("prices") else context.get("cost_usd")
+    passed = bool(valid and rewards and rewards.get("reward") == 1)
     return {
         "id": str(data["id"]),
         "task": planned.get("task", data["task_name"]),
@@ -169,7 +183,8 @@ def normalize_trial(data, path, manifest):
         "task_checksum": data["task_checksum"],
         "reward": rewards,
         "reward_valid": valid,
-        "passed": bool(valid and rewards and rewards.get("reward") == 1),
+        "passed": passed,
+        "strict_passed": bool(passed and stop == "completed" and not error),
         "finished": bool(data.get("finished_at")) and stop != "cancelled",
         "stop": stop,
         "error": error,
@@ -212,6 +227,7 @@ def summary(document, label):
         "planned": len(plan),
         "finished": len(finished),
         "passed": successes,
+        "strict_passed": sum(r.get("strict_passed", False) for r in finished),
         "coverage": len(finished) / len(plan) if plan else 0,
         "pass_rate": sum(rates) / len(rates) if rates else None,
         "cost_usd": sum(costs) if costs and all(c is not None for c in costs) else None,

@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .catalog import Catalog, ModelInfo, load_catalog, lookup, tokens_label
-from .context import STANDARD_MIN_WINDOW, ContextBudget
+from .context import LOCAL_MIN_WINDOW, STANDARD_MIN_WINDOW, ContextBudget
 from .prompts import DEFAULT_SYSTEM_PROMPT, stable_prompt
 from .redaction import (
     CLEARTEXT_CREDENTIAL_URL_ERROR,
@@ -397,6 +397,11 @@ def validate_runtime_preset(
     problem = provider_config.budget().problem()
     if problem:
         raise ConfigError(f"Provider {provider_config.name}：{problem}")
+    if provider_config.context_window is not None and provider_config.context_window >= STANDARD_MIN_WINDOW:
+        raise ConfigError(
+            f"Provider {provider_config.name}：预设 local-small 适用于 {LOCAL_MIN_WINDOW}–{STANDARD_MIN_WINDOW - 1} "
+            f"上下文窗口，当前 context_window（{provider_config.context_window}）请改用 standard 预设。"
+        )
     return checked
 
 

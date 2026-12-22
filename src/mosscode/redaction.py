@@ -189,7 +189,7 @@ def redact(text: str) -> str:
                                     matched = [secret]
                                 else:
                                     matched.append(secret)
-                            elif secret not in seen_in_bucket:
+                            elif secret not in seen_in_bucket and matched is not None:
                                 seen_in_bucket.add(secret)
                                 matched.append(secret)
             pos = text.find(prefix, pos + 1)

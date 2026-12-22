@@ -8,7 +8,7 @@ import os
 import random
 import sys
 import threading
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import replace
@@ -207,7 +207,8 @@ def _with_images(messages: Sequence[Message], accepts: bool, encode: Encode) -> 
 
 def _blocks(message: Message, protocol: str, encode: Encode) -> list[dict[str, Any]]:
     if message.role == "tool":
-        blocks, failed = [], []
+        blocks: list[dict[str, Any]] = []
+        failed: list[ImageRef] = []
         for r in message.tool_results:
             content: Any = r.model_text()
             if r.images and not r.is_error:
@@ -341,8 +342,9 @@ def _retry_reason(exc) -> str | None:
     if isinstance(exc, _errors("APIConnectionError")):
         return "连接中断"
     if isinstance(exc, _errors("APIStatusError")):
-        if exc.status_code in RETRYABLE_STATUS or exc.status_code >= 500:
-            return "服务限流" if exc.status_code == 429 else f"服务暂时不可用（HTTP {exc.status_code}）"
+        status = getattr(exc, "status_code", None)
+        if isinstance(status, int) and (status in RETRYABLE_STATUS or status >= 500):
+            return "服务限流" if status == 429 else f"服务暂时不可用（HTTP {status}）"
     if isinstance(exc, _errors("APIError")) and (kind := _body_type(exc)) in RETRYABLE_BODY_TYPES:
         return _body_retry_label(kind)
     return None
@@ -472,7 +474,7 @@ def _safe_error(exc) -> ProviderError:
         suffix = f"（HTTP {status}）" if status else ""
         return ProviderError(f"请求超出模型的上下文窗口{suffix}。", code="context_overflow")
     if isinstance(exc, _errors("APIStatusError")):
-        status = exc.status_code
+        status = getattr(exc, "status_code", None)
         if status in {401, 403}:
             detail = "认证或权限失败，请检查凭据与端点。"
         elif status == 429:
@@ -614,7 +616,7 @@ class SDKProvider:
         *,
         allow_tools: bool = True,
         max_output_tokens: int | None = None,
-    ) -> AsyncIterator[StreamEvent]:
+    ) -> AsyncGenerator[StreamEvent, None]:
         raise NotImplementedError
         yield
 
@@ -630,7 +632,7 @@ class AnthropicProvider(SDKProvider):
         *,
         allow_tools: bool = True,
         max_output_tokens: int | None = None,
-    ) -> AsyncIterator[StreamEvent]:
+    ) -> AsyncGenerator[StreamEvent, None]:
         config = self.config
         prompt = as_prompt(system)
         output_limit = config.max_output_tokens if max_output_tokens is None else max_output_tokens
@@ -764,7 +766,7 @@ class AnthropicProvider(SDKProvider):
         try:
             return await self.client.messages.create(**options)
         except Exception as exc:
-            refused = isinstance(exc, _errors("APIStatusError")) and exc.status_code in {400, 422}
+            refused = isinstance(exc, _errors("APIStatusError")) and getattr(exc, "status_code", None) in {400, 422}
             if not marked or not refused or not _names_cache(exc):
                 raise
         for block in marked:
@@ -786,7 +788,7 @@ class ResponsesProvider(SDKProvider):
         try:
             return await self.client.responses.create(**options)
         except Exception as exc:
-            refused = isinstance(exc, _errors("APIStatusError")) and exc.status_code in {400, 422}
+            refused = isinstance(exc, _errors("APIStatusError")) and getattr(exc, "status_code", None) in {400, 422}
             if (
                 not fallback_cache_key
                 or "prompt_cache_key" not in options
@@ -807,7 +809,7 @@ class ResponsesProvider(SDKProvider):
         *,
         allow_tools: bool = True,
         max_output_tokens: int | None = None,
-    ) -> AsyncIterator[StreamEvent]:
+    ) -> AsyncGenerator[StreamEvent, None]:
         prompt = as_prompt(system)
         inputs: list[dict[str, Any]] = [
             {"role": "developer", "content": s.render()} for s in prompt.supplements if s.kind in PREFIX_KINDS
@@ -824,8 +826,8 @@ class ResponsesProvider(SDKProvider):
                 inputs.extend(deepcopy(message.native))
             else:
                 if any(b.image is not None for b in message.content):
-                    content = _parts(message, self.config.protocol, self._encode)
-                    inputs.append({"role": message.role, "content": content})
+                    part_blocks = _parts(message, self.config.protocol, self._encode)
+                    inputs.append({"role": message.role, "content": part_blocks})
                 elif message.text or not message.tool_calls:
                     inputs.append({"role": message.role, "content": message.text})
                 inputs.extend(
@@ -962,7 +964,7 @@ class ChatCompletionsProvider(SDKProvider):
         try:
             return await self.client.chat.completions.create(**options)
         except Exception as exc:
-            refused = isinstance(exc, _errors("APIStatusError")) and exc.status_code in {400, 422}
+            refused = isinstance(exc, _errors("APIStatusError")) and getattr(exc, "status_code", None) in {400, 422}
             if not refused:
                 raise
             if fallback_cache_key and "prompt_cache_key" in options and _names_cache_key_rejection(exc):
@@ -985,9 +987,11 @@ class ChatCompletionsProvider(SDKProvider):
         *,
         allow_tools: bool = True,
         max_output_tokens: int | None = None,
-    ) -> AsyncIterator[StreamEvent]:
+    ) -> AsyncGenerator[StreamEvent, None]:
         prompt = as_prompt(system)
-        history = [{"role": "system", "content": s.render()} for s in prompt.supplements if s.kind in PREFIX_KINDS]
+        history: list[dict[str, Any]] = [
+            {"role": "system", "content": s.render()} for s in prompt.supplements if s.kind in PREFIX_KINDS
+        ]
         for message in messages:
             if message.role == "tool":
                 history.extend(

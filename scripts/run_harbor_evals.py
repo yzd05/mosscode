@@ -243,13 +243,16 @@ def prepare(args):
     if prices:
         import math
 
+        fields = ("input", "cached_input", "output")
+        if "cache_write" in prices:
+            fields += ("cache_write",)
         if (
             any(
                 isinstance(prices.get(k), bool)
                 or not isinstance(prices.get(k), (int, float))
                 or not math.isfinite(prices[k])
                 or prices[k] < 0
-                for k in ("input", "cached_input", "output")
+                for k in fields
             )
             or not prices.get("source")
             or not prices.get("date")

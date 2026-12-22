@@ -399,9 +399,9 @@ def _lookup_uncached(
     if rest and (info := catalog.get(rest)) is not None and info.provider == prefix:
         return info
     if model.startswith("models/"):
-        bare = model.removeprefix("models/")
-        if bare:
-            return _lookup_uncached(bare, base_url=base_url, protocol=protocol, alias=None, catalog=catalog)
+        stripped = model.removeprefix("models/")
+        if stripped:
+            return _lookup_uncached(stripped, base_url=base_url, protocol=protocol, alias=None, catalog=catalog)
     return None
 
 
@@ -420,7 +420,7 @@ def lookup(
         cache = models._lookup_cache
         key = (model, base_url, protocol, alias)
         cached = cache.get(key, _MISS)
-        if cached is not _MISS:
+        if isinstance(cached, ModelInfo) or cached is None:
             return cached
         result = _lookup_uncached(model, base_url=base_url, protocol=protocol, alias=alias, catalog=catalog)
         if len(cache) < 512:

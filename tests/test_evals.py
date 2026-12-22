@@ -1,5 +1,7 @@
 import json
 import tomllib
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from scripts import run_evals
@@ -149,7 +151,9 @@ def test_report_compares_providers_by_pass_rate_tokens_and_hit_rate():
     assert first["hit_rate"] == 0.8 and first["cost_usd"] == 0.02
     assert second["pass_rate"] == 1.0 and second["hit_rate"] is None and second["cost_usd"] is None
     text = run_evals.report(rows)
-    assert "| deepseek | deepseek-model | 1/2 | 50.0% | 5.0 | 10,000 | 300 | 80.0% | 12.0 秒 | $0.0200 | 0 |" in text
+    assert (
+        "| deepseek | deepseek-model | 1/2 | 1/2 | 50.0% | 5.0 | 10,000 | 300 | 80.0% | 12.0 秒 | $0.0200 | 0 |" in text
+    )
     assert "| a | bugfix | ✓ 1/1 · 4.0 次请求 | ✓ 1/1 · 4.0 次请求 |" in text
     assert "| b | bugfix | ✗ 0/1 · 6.0 次请求 | ✓ 1/1 · 4.0 次请求 |" in text
 
@@ -157,6 +161,26 @@ def test_report_compares_providers_by_pass_rate_tokens_and_hit_rate():
 def test_tasks_can_be_narrowed_by_pattern():
     names = [t.name for t in run_evals.load_tasks(patterns=("refactor-*",))]
     assert names and all(n.startswith("refactor-") for n in names)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_allowed_paths_hint_is_explicit_in_cli_and_fingerprint(monkeypatch, enabled):
+    cfg = settings()
+    monkeypatch.setattr(run_evals, "load_settings", lambda _: cfg)
+    captured = []
+
+    async def evaluate(settings, providers, tasks, **options):
+        captured.append(options["use_allowed_paths_hint"])
+        return []
+
+    monkeypatch.setattr(run_evals, "evaluate", evaluate)
+    args = ["--config", "unused"]
+    if enabled:
+        args.append("--use-allowed-paths-hint")
+    run_evals.main(args)
+    assert captured == [enabled]
+    meta, _ = run_evals.build_run_fingerprint(cfg, [None], TASKS[:1], options={"use_allowed_paths_hint": enabled})
+    assert meta["options"]["use_allowed_paths_hint"] is enabled
 
 
 def test_original_tests_are_required_even_if_the_hidden_check_passes(tmp_path):
@@ -183,6 +207,9 @@ async def test_checkpoint_resume_reuses_finished_attempts_and_keeps_failed_cost(
     tasks = TASKS[:2]
     first = await run_evals.evaluate(settings(), [None], tasks, checkpoint=output, budget_usd=0.03, estimate_usd=0.02)
     assert len(first) == 1 and json.loads(output.read_text(encoding="utf-8"))["rows"][0]["passed"] is False
+    assert json.loads(output.read_text(encoding="utf-8"))["metadata"]["options"]["use_allowed_paths_hint"] is False
+    with pytest.raises(ValueError, match="不相容"):
+        await run_evals.evaluate(settings(), [None], tasks, checkpoint=output, resume=True, use_allowed_paths_hint=True)
     second = await run_evals.evaluate(
         settings(), [None], tasks, checkpoint=output, resume=True, budget_usd=0.05, estimate_usd=0.02
     )
@@ -892,8 +919,63 @@ async def test_expert_rescue_applies_a_verified_patch_once_without_seeing_hidden
     assert row["expert_question_bytes"] == len(question.encode("utf-8")) and row["expert_cost_usd"] == 0.0042
     assert row["patch_applied"] and row["verify_exit"] == 0 and not row["rolled_back"]
     assert row["handback_requests"] == 0 and row["cloud_request_bytes"] == 0
+    assert row["expert_is_loopback"] and not row["missing_expert_cost"]
+    assert run_evals.summarize([row])[0]["outbound_bytes"] == 0
     assert row["final_stop"] == "completed" and row["passed"] and row["strict_passed"]
     assert HIDDEN_SENTINEL not in json.dumps(row, ensure_ascii=False)
+
+
+async def test_visible_and_patch_checks_share_the_offline_environment(monkeypatch, tmp_path):
+    import sys
+    from pathlib import Path
+
+    from mosscode.expert import Advice, inspect_patch
+    from mosscode.messages import SHELL
+
+    _scratch(monkeypatch, tmp_path)
+    py = Path(sys.executable).as_posix()
+    task = replace(_visible_task(tmp_path / "tasks", py), visible_check=f'"{py}" probe.py')
+    (task.path / "repo/probe.py").write_text(
+        "import errno, os, socket, sys\n"
+        "from pathlib import Path\n"
+        "from calc import add\n"
+        "base = Path.cwd().parent\n"
+        "assert Path(os.environ['HOME']).resolve() == base / 'exec-home'\n"
+        "assert Path(os.environ['TMP']).resolve() == base / 'exec-tmp'\n"
+        "assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'\n"
+        "assert 'HOST_ONLY_PROBE' not in os.environ\n"
+        "assert Path(sys.modules['sitecustomize'].__file__).parent == base / 'exec-netguard'\n"
+        "with socket.socket() as sock:\n"
+        "    try:\n"
+        "        sock.connect(('192.0.2.1', 80))\n"
+        "    except OSError as exc:\n"
+        "        assert exc.errno == errno.ENETUNREACH and 'Isolated evaluation' in str(exc)\n"
+        "    else:\n"
+        "        raise AssertionError('network allowed')\n"
+        "print('offline probe passed')\n"
+        "assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOST_ONLY_PROBE", "private")
+    cfg = _rescue_settings()
+
+    async def ask(conversation, consultation, *, request_hooks):
+        assert conversation.history[-1].synthetic == SHELL
+        assert "offline probe passed" in conversation.history[-1].text
+        text = "calc.py\n<<<<<<< SEARCH\n    return a - b\n=======\n    return a + b\n>>>>>>> REPLACE\n"
+        return Advice(text, None, inspect_patch(conversation.registry, text))
+
+    result = await run_evals.run_task(
+        task,
+        cfg,
+        cfg.select(),
+        offline=True,
+        expert_provider="self",
+        ask=ask,
+        provider_factory=lambda _: SequenceProvider(response("done")),
+    )
+    assert result["visible_exit"] == 1 and result["verify_exit"] == 0
+    assert result["strict_passed"] and not result["rolled_back"]
 
 
 async def test_expert_rescue_without_a_patch_hands_back_under_the_request_cap(monkeypatch, tmp_path):
@@ -934,6 +1016,139 @@ async def test_expert_rescue_without_a_patch_hands_back_under_the_request_cap(mo
     assert row["handback_requests"] == 2 and row["final_stop"] == "handback_limit"
     assert len(provider.requests) == 3
     assert row["passed"] is False and row["strict_passed"] is False
+
+
+@pytest.mark.parametrize("stage", ["visible", "expert", "verify", "handback"])
+async def test_rescue_stages_share_the_attempt_deadline(monkeypatch, tmp_path, stage):
+    from mosscode.expert import Advice, inspect_patch
+    from mosscode.user_command import CommandRun
+
+    _scratch(monkeypatch, tmp_path)
+    task = _visible_task(tmp_path / "tasks", "python")
+    cfg = _rescue_settings()
+    now = [100.0]
+    stages = []
+    monkeypatch.setattr(run_evals, "monotonic", lambda: now[0])
+    monkeypatch.setattr(run_evals, "check", lambda *args, **kwargs: (True, ""))
+
+    async def check(registry, command, *, deadline):
+        assert deadline == 110
+        current = "verify" if stages else "visible"
+        stages.append(current)
+        now[0] = 110 if current == stage else 104
+        return CommandRun(command, "failure", 0 if current == "verify" else 1)
+
+    async def ask(conversation, consultation, *, request_hooks):
+        stages.append("expert")
+        for hook in request_hooks:
+            await hook(SimpleNamespace(content=b"{}"))
+        now[0] = 111 if stage == "expert" else 108
+        if stage == "verify":
+            text = "calc.py\n<<<<<<< SEARCH\n    return a - b\n=======\n    return a + b\n>>>>>>> REPLACE\n"
+            return Advice(text, None, inspect_patch(conversation.registry, text))
+        return Advice("check calc", None)
+
+    async def handback(conversation, text, *, limit, timeout, out):
+        stages.append("handback")
+        assert timeout == 2
+        raise TimeoutError
+
+    monkeypatch.setattr(run_evals, "_confined_check", check)
+    monkeypatch.setattr(run_evals, "_handback", handback)
+    result = await run_evals.run_task(
+        task,
+        cfg,
+        cfg.select(),
+        timeout=10,
+        expert_provider="self",
+        ask=ask,
+        provider_factory=lambda _: SequenceProvider(response("done")),
+    )
+    assert stages[-1] == stage and result["final_stop"] == "timeout"
+    assert result["passed"] and not result["strict_passed"]
+    assert result["rolled_back"] is (stage == "verify")
+    assert result["expert_requests"] == int(stage != "visible")
+
+
+async def test_handback_preserves_and_restores_the_parent_request_limit(tmp_path):
+    cfg = _rescue_settings()
+    provider = SequenceProvider(response("done"))
+    runtime = run_evals.assemble_eval_runtime(
+        tmp_path, tmp_path / "home", cfg, cfg.select(), provider_factory=lambda _: provider
+    )
+    conversation = runtime.conversation
+    parent = conversation.run_budget
+    parent.requests = 1
+    parent.enter()
+    try:
+        metrics = {}
+        stop, _ = await run_evals._handback(conversation, "check", limit=2, timeout=10, out=metrics)
+        assert stop == "budget_exceeded" and metrics["handback_requests"] == 0
+        assert conversation.run_budget is parent and parent.used_requests == 1
+        assert not provider.requests and run_evals._handback_http.get() is None
+    finally:
+        await conversation.close()
+
+
+async def test_handback_caps_http_retries_inside_one_provider_stream(monkeypatch, tmp_path):
+    import httpx2
+    import openai
+
+    from mosscode.expert import Advice
+    from mosscode.providers import SDKProvider
+    from mosscode.user_command import CommandRun
+    from test_providers import SSEBody, chat_frames
+
+    _scratch(monkeypatch, tmp_path)
+    task = _visible_task(tmp_path / "tasks", "python")
+    cfg = _rescue_settings()
+    requests = []
+    client = openai.DefaultAsyncHttpxClient
+
+    async def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=SSEBody(chat_frames()))
+        return httpx2.Response(503, json={"error": {"message": "unavailable"}})
+
+    async def check(registry, command, *, deadline):
+        return CommandRun(command, "failure", 1)
+
+    async def ask(conversation, consultation, *, request_hooks):
+        return Advice("check calc", None)
+
+    monkeypatch.setattr(
+        openai, "DefaultAsyncHttpxClient", lambda **kw: client(transport=httpx2.MockTransport(handler), **kw)
+    )
+    monkeypatch.setattr(SDKProvider, "retry_base_delay", 0)
+    monkeypatch.setattr(run_evals, "_confined_check", check)
+    monkeypatch.setattr(run_evals, "check", lambda *args, **kwargs: (False, "failed"))
+    result = await run_evals.run_task(
+        task, cfg, replace(cfg.select(), max_retries=4), expert_provider="self", ask=ask, handback_requests=2
+    )
+    assert result["final_stop"] == "handback_limit"
+    assert result["handback_requests"] == 2 and len(requests) == 3
+
+
+def test_unknown_remote_spend_and_strict_outcomes_remain_visible():
+    local = dict(row("a", "test", True), expert_is_loopback=True, expert_requests=1, expert_request_bytes=100)
+    remote = dict(
+        row("b", "test", True),
+        strict_passed=False,
+        final_stop="timeout",
+        expert_requests=1,
+        expert_request_bytes=30,
+        cloud_request_bytes=10,
+        expert_cost_usd=None,
+    )
+    (got,) = run_evals.summarize([local, remote])
+    assert got["unknown_cost_runs"] == got["missing_expert_cost"] == 1
+    assert got["expert_cost_usd"] is None and got["cost_usd"] is None
+    assert got["outbound_bytes"] == 40
+    assert (got["strict_passed"], got["passed"]) == (1, 2)
+    report = run_evals.report([local, remote])
+    assert "严格通过 | 判定通过" in report and "| 1/2 | 2/2 | 50.0% |" in report and "未知（1 次）" in report
+    assert "| b | bugfix | ✗ 0/1" in report
 
 
 async def test_no_progress_ablation_counts_the_suppressed_stop_and_keeps_running(monkeypatch, tmp_path):
@@ -996,6 +1211,32 @@ def test_unknown_task_fields_are_rejected(tmp_path):
     (task_dir / "task.toml").write_text('category = "bugfix"\nprompt = "x"\nhidden_hint = "y"\n', encoding="utf-8")
     with pytest.raises(ValueError, match="未知字段"):
         run_evals.load_tasks(tmp_path)
+
+
+def test_snippet_discovery_uses_history_before_small_workspace_and_needs_opt_in_for_hints(tmp_path):
+    from mosscode.messages import Message, ToolResult
+
+    task = run_evals.Task("demo", "bugfix", "fix", tmp_path, allowed_paths=("hint.py",))
+    conv = SimpleNamespace(history=[])
+    for name in ("b.py", "a.py", "c.py", "d.py", "test_calc.py"):
+        (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+    assert run_evals._snippet_mentions(conv, task, tmp_path, "") == ["@a.py", "@b.py", "@c.py", "@d.py"]
+    (tmp_path / "hint.py").write_text("x = 2\n", encoding="utf-8")
+    assert run_evals._snippet_mentions(conv, task, tmp_path, "") == []
+    assert run_evals._snippet_mentions(conv, task, tmp_path, "", use_allowed_paths_hint=True) == ["@hint.py"]
+    conv.history = [
+        Message("assistant", (), tool_calls=(call("read_file", path="a.py"), call("write_file", path="test_calc.py"))),
+        Message(
+            "tool",
+            (),
+            tool_results=(
+                ToolResult("b", "edit_file", "", details={"path": str(tmp_path / "b.py"), "line_range": [50, 51]}),
+                ToolResult("c", "grep", "c.py:36: x = 1\nmissing.py:2: x = 2"),
+                ToolResult("d", "glob", "d.py\ntest_calc.py\n../outside.py"),
+            ),
+        ),
+    ]
+    assert run_evals._snippet_mentions(conv, task, tmp_path, "") == ["@b.py#L20-L80", "@c.py#L6-L66", "@d.py", "@a.py"]
 
 
 def test_snippet_mentions_pinpoints_imported_callable_inside_large_module(tmp_path):

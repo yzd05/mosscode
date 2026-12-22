@@ -43,8 +43,8 @@ def image_to_json(image: ImageRef) -> dict:
     }
 
 
-def _block_to_json(block: ContentBlock) -> dict:
-    data = {"kind": block.kind, "text": block.text}
+def _block_to_json(block: ContentBlock) -> dict[str, Any]:
+    data: dict[str, Any] = {"kind": block.kind, "text": block.text}
     if block.image is not None:
         data["image"] = image_to_json(block.image)
     return data
@@ -93,6 +93,12 @@ def _string(value: Any, field: str, *, optional: bool = False) -> str | None:
     return value
 
 
+def _required_str(value: Any, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"字段不合法：{field}")
+    return value
+
+
 def _list(data: dict, key: str) -> list:
     value = data.get(key, [])
     _check(isinstance(value, list), key)
@@ -107,9 +113,9 @@ def _size(value: Any, field: str) -> int:
 def image_from_json(data: Any, images: Path | None = None) -> ImageRef:
     """images is the session's images directory; without it the reference has no bytes (display only)."""
     _check(isinstance(data, dict), "image")
-    name = _string(data.get("name"), "image.name")
+    name = _required_str(data.get("name"), "image.name")
     _check(IMAGE_NAME.fullmatch(name) is not None, "image.name")
-    media_type = _string(data.get("media_type"), "image.media_type")
+    media_type = _required_str(data.get("media_type"), "image.media_type")
     _check(EXTENSIONS.get(media_type) == name.rsplit(".", 1)[1], "image.media_type")
     return ImageRef(
         name,
@@ -117,7 +123,7 @@ def image_from_json(data: Any, images: Path | None = None) -> ImageRef:
         _size(data.get("width"), "image.width"),
         _size(data.get("height"), "image.height"),
         _size(data.get("size"), "image.size"),
-        _string(data.get("alt"), "image.alt"),
+        _required_str(data.get("alt"), "image.alt"),
         path=None if images is None else images / name,
     )
 
@@ -142,7 +148,7 @@ def message_from_json(data: Any, images: Path | None = None, lost: list | None =
     content = []
     for block in _list(data, "content"):
         _check(isinstance(block, dict) and block.get("kind") in KINDS, "content.kind")
-        text = _string(block.get("text"), "content.text")
+        text = _required_str(block.get("text"), "content.text")
         if block["kind"] != "image":
             content.append(ContentBlock(block["kind"], text))
             continue
@@ -158,9 +164,9 @@ def message_from_json(data: Any, images: Path | None = None, lost: list | None =
         _check(isinstance(item, dict), "tool_calls")
         calls.append(
             ToolCall(
-                _string(item.get("id"), "tool_calls.id"),
-                _string(item.get("name"), "tool_calls.name"),
-                _string(item.get("arguments"), "tool_calls.arguments"),
+                _required_str(item.get("id"), "tool_calls.id"),
+                _required_str(item.get("name"), "tool_calls.name"),
+                _required_str(item.get("arguments"), "tool_calls.arguments"),
             )
         )
     results = []
@@ -168,7 +174,7 @@ def message_from_json(data: Any, images: Path | None = None, lost: list | None =
         _check(isinstance(item, dict) and isinstance(item.get("is_error"), bool), "tool_results")
         details = item.get("details", {})
         _check(isinstance(details, dict), "tool_results.details")
-        output = _string(item.get("output"), "tool_results.output")
+        output = _required_str(item.get("output"), "tool_results.output")
         kept = []
         for image in (image_from_json(value, images) for value in _list(item, "images")):
             if _missing(image, lost):
@@ -177,8 +183,8 @@ def message_from_json(data: Any, images: Path | None = None, lost: list | None =
                 kept.append(image)
         results.append(
             ToolResult(
-                _string(item.get("call_id"), "tool_results.call_id"),
-                _string(item.get("name"), "tool_results.name"),
+                _required_str(item.get("call_id"), "tool_results.call_id"),
+                _required_str(item.get("name"), "tool_results.name"),
                 output,
                 item["is_error"],
                 _string(item.get("code"), "tool_results.code", optional=True),

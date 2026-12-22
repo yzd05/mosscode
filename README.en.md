@@ -10,7 +10,7 @@
 
 16K local-model guardrails · One-shot `/expert` cloud patches · Inline terminal UI · Headless `-p` scripting · PyCharm & Zed (ACP) · Repo map & exact diffs · Approval & OS sandboxing · Session rewind
 
-[**Usage Guide**](docs/usage.en.md) · [**Keys & Commands**](docs/usage.en.md#keys-and-commands) · [**Command Sandbox**](docs/reference/sandbox.md) · [**IDE Integration (ACP)**](docs/reference/acp.md) · [**Evaluations**](docs/reference/evaluations.md) · [**Changelog**](CHANGELOG.md)
+[**Usage Guide**](docs/usage.en.md) · [**Keys & Commands**](docs/usage.en.md#keys-and-commands) · [**Command Sandbox**](docs/reference/sandbox.md) · [**IDE Integration (ACP)**](docs/reference/acp.md) · [**Evaluations**](docs/evaluations.en.md) · [**Changelog**](CHANGELOG.md)
 
 <p>
   <a href="https://pypi.org/project/mosscode/"><img src="https://img.shields.io/pypi/v/mosscode?style=flat-square&label=PyPI&color=006dad" alt="PyPI" /></a>
@@ -167,9 +167,37 @@ See [keys and commands](docs/usage.en.md#keys-and-commands) for the full list.
 
 ## Architecture
 
-Benchmarks cover **controlled 8 GiB consumer-GPU local & edge-cloud evaluations** and **full-suite Terminal-Bench 2.1 cloud evaluations**, both locked to frozen commits with positive and negative findings reported in full (see [evaluations](docs/reference/evaluations.md), in Chinese).
+The inline terminal UI (`tui.py`), headless CLI (`cli.py -p`), and IDE server (`acp/`) share one runtime core. All 131 source modules follow a strict four-layer one-way dependency graph enforced by `tests/test_layers.py` (0 upward imports, empty exception allowlist), with all 17 core `L0 + L1` modules checked by `mypy` in CI:
 
-**8 GiB Laptop GPU Local 16K Guardrails & `/expert` Edge-Cloud Matrix** (RTX 4060 Laptop 8 GiB · Windows Balanced power mode · `llama.cpp b13435` `Q4_K_M` · 25 unseen formal tasks × 3 seeds = 75 isolated trials/group, `dev-*` excluded; reproducible via [scripts/run_evals.py](scripts/run_evals.py) and [evals/tasks/](evals/tasks/)):
+```mermaid
+flowchart TB
+    L3["L3 Surfaces: tui.py · tui_expert.py · cli.py (-p) · doctor.py · acp/"]
+    L2["L2 Session, Policies & Capabilities: conversation.py · session.py · agent_policies.py · failure_evidence.py · expert.py · repomap.py · permissions.py · sandbox/ · memory.py · mcp_client.py · skills/ · hooks/ · agents/ · tools/ · worktree/"]
+    L1["L1 Pure Runtime Core: agent.py · compaction.py · tool_budget.py · tool_core.py · tool_execution.py"]
+    L0["L0 Protocol & Context Foundation: providers.py · messages.py · context.py · catalog.py · limits.py · paths.py · redaction.py · serialization.py · usage.py"]
+    L3 --> L2 --> L1 --> L0
+```
+
+**OS Sandbox & Surface Scope** (command sandboxing is opt-in via `--sandbox` or `sandbox.mode: on`; see [sandbox docs](docs/reference/sandbox.md), in Chinese):
+
+- **Full write + read + domain-proxy isolation**: Linux `bubblewrap` (with seccomp Unix-socket blocking), macOS `Seatbelt` (`sandbox-exec`), and Windows `MXC` (requires Microsoft `wxc-exec.exe`). When sandboxing is enabled and a requested backend is unavailable, commands fail closed (`sandbox_unavailable`) rather than running unsandboxed.
+- **Zero-install Windows fallback (Restricted Token)**: When `wxc-exec.exe` is absent under `sandbox.backend: auto`, Windows falls back to Restricted Tokens (shown as `沙箱·部分` in the status bar) — enforcing kernel write boundaries and `.git/hooks` protection while keeping normal approval prompts for reads and network access.
+- **Surface scope**: `--preset local-small` (`16,000–48,999` context window) and interactive `/expert` target terminal workflows; `moss acp` targets standard cloud or large-window setups in IDEs.
+
+Run and test from source (2,100+ offline unit and integration tests; no API key or network access required):
+
+```bash
+uv venv --python 3.12
+uv pip install -e ".[dev]"
+python -m pytest -q
+ruff check && ruff format --check && mypy
+```
+
+### Benchmarks & Scope Boundaries
+
+Evaluations cover **controlled 8 GiB laptop-GPU local & edge-cloud experiments** and **full-suite Terminal-Bench 2.1 cloud benchmarks**, reporting both wins and failure modes. All 618 sanitized raw trial rows for the local/edge-cloud matrix are checked into [evals/results/local_matrix_v041.json.gz](evals/results/local_matrix_v041.json.gz) and can be audited offline with `python scripts/summarize_local_matrix.py` (English summary: [docs/evaluations.en.md](docs/evaluations.en.md); full Chinese archive: [docs/reference/evaluations.md](docs/reference/evaluations.md)).
+
+**1. 8 GiB Laptop GPU Local 16K Guardrails & `/expert` Edge-Cloud Matrix** (RTX 4060 Laptop 8 GiB · Windows Balanced power mode · `llama.cpp b13435` `Q4_K_M` · 25 unseen formal tasks × 3 seeds = 75 isolated trials/group, `dev-*` excluded; harness in [scripts/run_evals.py](scripts/run_evals.py) and [evals/tasks/](evals/tasks/)):
 
 | Group | `T1–T4` Majority Solve w/ Repro Test (12) | Full-25 Majority Solve | Per-Attempt Strict Pass (75) | Loaded VRAM / Mean Time | Mean Outbound Bytes/Task | 3-Seed Cloud Spend |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -180,57 +208,32 @@ Benchmarks cover **controlled 8 GiB consumer-GPU local & edge-cloud evaluations*
 | **`L2_4b`** (16K + one-shot `≤ 8 KiB` `/expert`) | **11 / 12 (91.7%)** | **12 / 25 (48.0%)** | **36 / 75 (48.0%)** | `5.2 GiB` / `48.1s` | **`1.51 KB` (-99.0%)** | **`$0.0401` (-74.4%)** |
 | **`L2_8b`** (`Qwen3-8B` 16K + one-shot `/expert`) | **10 / 12 (83.3%)** | **11 / 25 (44.0%)** | **32 / 75 (42.7%)** | `7.3 GiB` / `42.7s` | **`1.59 KB` (-99.0%)** | **`$0.0408` (-74.0%)** |
 
-- **Where it helps**: Across 525 local main-loop trials, **`context_overflow` was `0`**. `16K local-small` matched `49K standard` per-attempt accuracy (`18/75`) while saving ~`2.5 GiB` VRAM and running `44.5%` faster (`Qwen3-8B` cannot run `49K standard` on 8 GiB due to VRAM overflow and its `40,960` training window cap). `L2_4b` doubled `L1_4b` (`p = 0.0009`) and beat same-model self-consultation `L1_self_4b` (`18.7%`, `p < 0.0001`), cutting outbound bytes by **99.0%** and cloud API cost by **74.4%** versus full-cloud `A0`; `no_progress` saved `175.6s` and `90K` tokens across 7 triggered runs with `0/7` false kills.
-- **Honest boundaries**: On the 13 `T0` micro-tasks that carry no local test in `repo/`, zero-leakage trigger rules never consult `/expert` when the local model finishes without an error, leaving full-25 solve rate at `48.0%` versus `100.0%` for full-cloud `A0` — **`local-small + /expert` relies on local test or error signals and does not replace a cloud session when no local check exists**. Also, under 8 GiB VRAM, native non-thinking `Qwen3-4B-Instruct-2507` (`24.0%`) outperformed reasoning-disabled `Qwen3-8B` (`8.0%`) on pure local tool loops. Details in [local & edge-cloud evaluations](docs/reference/evaluations.md#本机小窗口与边云协同受控评测).
+- **Where it helps**: Main-loop `context_overflow` was **`0 / 525`**. `16K local-small` matched `49K standard` per-attempt accuracy (`18/75`) while saving ~`2.5 GiB` VRAM and running `44.5%` faster (`Qwen3-8B` cannot run `49K standard` on 8 GiB due to VRAM overflow and its `40,960` training window cap). `L2_4b` doubled `L1_4b` (`p = 0.0009`) and beat same-model self-consultation `L1_self_4b` (`18.7%`, `p < 0.0001`), cutting outbound bytes by **99.0%** and cloud spend by **74.4%** (`$0.00112` vs `$0.00212` per strict pass); `no_progress` saved `175.6s` and `90K` tokens across 7 triggered runs with `0/7` false kills.
+- **Where it doesn't**: On the 13 `T0` micro-tasks without a configured `visible_check`, the local model often finishes confidently with buggy code, so zero-leakage trigger rules never consult `/expert` (`48.0%` full-25 solve rate vs `100.0%` for full-cloud `A0`) — **`local-small + /expert` relies on local test or error signals and does not replace a cloud session on unverified generation tasks**. Also note that `run_evals.py` triggers rescue automatically on failure, whereas in the interactive TUI the user reviews and sends the `Ctrl+G` draft manually (see [English evaluation summary](docs/evaluations.en.md)).
 
-**Terminal-Bench 2.1 Full-Suite Cloud Benchmarks** (Harbor 0.26.0, 200K-window cloud models, standard 1× timeouts, `repeat=1`, `max_retries=0`, full 89 tasks in denominator):
+**2. Terminal-Bench 2.1 Full-Suite Cloud Benchmarks** (Harbor 0.26.0, 200K-window cloud models, standard 1× timeouts, `repeat=1`, `max_retries=0`, full 89 tasks in denominator):
 
-**Same model, head to head with Terminus 2** (`openai/gpt-6.1-terra`, full 89 tasks each):
+- **Same-model comparison against Terminus 2** (`openai/gpt-6.1-terra` via OpenAI Responses; config in [job.openai-responses.yaml](evals/harbor/job.openai-responses.yaml)):
 
 | Metric | MossCode v2 (`a2c29fa`) | Terminus 2 (`2.0.0`) |
 | :--- | :--- | :--- |
 | Full-89 strict pass | 64 / 89 (71.9%) | **76 / 89 (85.4%)** |
 | Unseen Holdout-77 | 54 / 77 (70.1%) | **65 / 77 (84.4%)** |
-| Actual API spend | ~`$15` (incl. ~`$7` from one runaway sub-agent) | **`$5.51`** |
+| Actual API spend | ~`$15` (incl. ~`$7` from one uncapped sub-agent) | **`$5.51`** |
 
-- Terminus 2 leads by 12 tasks. Auditing all 15 tasks Terminus 2 passed and MossCode failed, 10 trace back to three generic MossCode defects: headless prompts that made the model restrict itself, OpenAI in-stream `server_error` not retried, and sub-agents without turn or token caps. The fixed v3 (`d3550f2`) re-ran those 10 under identical conditions and went from **0/10 to 8/10**; the targeted re-test is reported separately and never folded back into the full-suite score. v3 spent `$2.13` on those 10 tasks versus `$1.03` for Terminus 2, the gap coming from structured tool definitions sent on every request and sub-agent cache writes. See [same-model comparison and v3 re-test](docs/reference/evaluations.md#同模型-22-横向对照与-v3-根因闭环验收) (in Chinese).
+  Auditing all 15 tasks where Terminus 2 passed and MossCode v2 failed traced 10 of them to three generic runtime bugs: headless prompts that caused self-imposed path/confirmation restrictions (6 tasks), unretried OpenAI in-stream `server_error` events (3 tasks), and uncapped `general` sub-agent turns/tokens (1 task). Re-testing those 10 tasks on fixed v3 (`d3550f2`) under identical settings lifted strict pass rate from **0/10 to 8/10** (reported separately, never folded back into Full-89). v3 spent `$2.13` vs `$1.03` for Terminus 2 on those 10 tasks due to structured tool schemas and sub-agent cache writes versus Terminus 2's ~700-token bare `tmux` loop.
 
-**Two DeepSeek full-suite runs with root-cause fixes** (`deepseek-flash` / `DeepSeek-V4.1-Flash-1017`):
+- **Two DeepSeek full-suite runs** (`deepseek-flash` / `DeepSeek-V4.1-Flash-1017`):
 
 | Run | Full-89 Pass Rate | Unseen Holdout-77 | MossCode Harness/Runtime Failures | Mean Setup Time | KV Cache Hit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Full v1** (`1b3e4c0` · 16K output) | **66 / 89 (74.2%)** | 57 / 77 (74.0%) | 8 / 89 (6 errors + 2 daemon hangs) | 29.4s | 97.3% |
 | **Full v2** (`a2c29fa` · 64K output + POSIX fix) | **65 / 89 (73.0%)** | **58 / 77 (75.3%)** | **0 / 89 (0.0%)** | **9.9s (-66.3%)** | **97.5%** |
 
-- Union coverage across both single-trial runs is **76 / 89 (85.4%)** at ~`$0.03`/task estimated off-peak cost. v2 fixed thinking truncation under the 16K output cap (all 4 affected tasks now pass) and POSIX detached-daemon pipe deadlocks (**5.8×–7.8×** faster on 2 tasks), taking harness failures from 8 to 0. Single-trial standard error is about ±4.6 pp, so the pass-rate difference between runs is within noise. See [evaluations](docs/reference/evaluations.md#全量-89-题评测与闭环归因) (in Chinese) for methodology, the 16-category breakdown, and notes on upstream Debian 11 verifier 404s.
-
-<details>
-<summary><strong>Layered architecture & running from source (click to expand)</strong></summary>
-
-The terminal UI (`tui.py`), headless CLI (`cli.py`), and IDE server (`acp/`) share a single session and execution core with a strictly one-way dependency graph checked by tests:
-
-```mermaid
-flowchart TB
-    L3["L3 Surfaces: tui.py · tui_expert.py (Terminal) · cli.py (-p Headless) · acp/ (IDE Server)"]
-    L2["L2 Capabilities: tools/ · failure_evidence.py · expert.py · repomap.py · permissions.py · sandbox/ · memory/ · mcp_client.py · skills/ · hooks/ · agents/ · worktree/"]
-    L1["L1 Agent Core: conversation.py · agent.py · compaction.py · session.py"]
-    L0["L0 Protocol & Foundation: providers.py · messages.py · context.py (pre-send window budget) · catalog.py · redaction.py"]
-    L3 --> L2 --> L1 --> L0
-```
-
-Run and test from source (2,000+ offline unit and integration tests; no API key required):
-
-```bash
-uv venv --python 3.12
-uv pip install -e ".[dev]"
-python -m pytest -q
-ruff check && ruff format --check
-```
-
-</details>
+  Union coverage across both single-trial runs is **76 / 89 (85.4%)** at ~`$0.03`/task off-peak estimated cost; v2 resolved thinking truncation under the 16K output cap (`4/4` flipped to pass) and POSIX detached-daemon pipe deadlocks (**5.8×–7.8×** faster on 2 tasks), eliminating all 8 harness failures (single-trial binomial SE is ~±4.6 pp). See [docs/evaluations.en.md](docs/evaluations.en.md).
 
 ### Documentation
 
-- **Guides**: [Usage Guide](docs/usage.en.md) · [CLI](docs/reference/cli.md) · [Interface](docs/reference/interface.md) · [Providers](docs/reference/providers.md) · [Tools](docs/reference/tools.md) · [Permissions](docs/reference/permissions.md) · [Sandbox](docs/reference/sandbox.md)
+- **Guides**: [Usage Guide](docs/usage.en.md) · [Evaluations (EN)](docs/evaluations.en.md) · [CLI](docs/reference/cli.md) · [Interface](docs/reference/interface.md) · [Providers](docs/reference/providers.md) · [Tools](docs/reference/tools.md) · [Permissions](docs/reference/permissions.md) · [Sandbox](docs/reference/sandbox.md)
 - **Extensions & Workflows**: [ACP IDE Integration](docs/reference/acp.md) · [Sessions & Rewind](docs/reference/sessions.md) · [Memory](docs/reference/memory.md) · [MCP](docs/reference/mcp.md) · [Skills](docs/reference/skills.md) · [Hooks](docs/reference/hooks.md) · [Sub-Agents](docs/reference/subagents.md) · [Worktrees](docs/reference/worktree.md)
-- **Project**: [Evaluations](docs/reference/evaluations.md) · [Contributing](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [MIT License](LICENSE)
+- **Project**: [Evaluations Archive (ZH)](docs/reference/evaluations.md) · [Contributing](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [MIT License](LICENSE)

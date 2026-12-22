@@ -167,9 +167,37 @@ providers:
 
 ## 架构
 
-评测分为**消费级 8 GiB 显卡本机 / 边云协同受控矩阵**与 **Terminal-Bench 2.1 云端全量基准**两部分，均固定代码提交并公开全部正负结果（完整实验协议与逐层数据见[评测记录](docs/reference/evaluations.md)）。
+终端交互界面（`tui.py`）、无界面脚本入口（`cli.py -p`）与 IDE 服务端（`acp/`）共用同一套会话和循环核心。全仓 131 个源码模块划分为严格自上而下的四层单向依赖，由 `tests/test_layers.py` 在每次测试中做 AST 静态检查（0 反向依赖、例外白名单为空），其中 `L0` 与 `L1` 全部 17 个核心协议和运行时模块同时纳入 `mypy` 静态类型门禁：
 
-**消费级 8 GiB 显卡本机 16K 护栏与 `/expert` 边云协同实测**（RTX 4060 Laptop 8 GiB · Windows 平衡电源模式 · `llama.cpp b13435` `Q4_K_M` · 25 道未见正式题 × 3 随机种子 = 每组 75 次隔离评测，排除 `dev-*`，复现脚本见 [scripts/run_evals.py](scripts/run_evals.py) 与 [evals/tasks/](evals/tasks/)）：
+```mermaid
+flowchart TB
+    L3["L3 交互与服务入口：tui.py · tui_expert.py · cli.py (-p) · doctor.py · acp/"]
+    L2["L2 会话策略与能力层：conversation.py · session.py · agent_policies.py · failure_evidence.py · expert.py · repomap.py · permissions.py · sandbox/ · memory.py · mcp_client.py · skills/ · hooks/ · agents/ · tools/ · worktree/"]
+    L1["L1 纯运行时执行核心：agent.py · compaction.py · tool_budget.py · tool_core.py · tool_execution.py"]
+    L0["L0 协议与上下文基础层：providers.py · messages.py · context.py · catalog.py · limits.py · paths.py · redaction.py · serialization.py · usage.py"]
+    L3 --> L2 --> L1 --> L0
+```
+
+**系统沙箱与运行面边界**（系统命令沙箱默认关闭，传入 `--sandbox` 或配置 `sandbox.mode: on` 开启，详见[命令沙箱](docs/reference/sandbox.md)）：
+
+- **完整读写 + 域名代理隔离**：Linux `bubblewrap`（含 seccomp 套接字拦截）、macOS `Seatbelt`（`sandbox-exec`）与 Windows `MXC`（需安装微软 `wxc-exec.exe`）；当启用沙箱但指定后端不可用时，命令一律失败关闭（`sandbox_unavailable`），不会静默降级为无沙箱裸跑。
+- **Windows 免安装回退档（受限令牌）**：本机未安装 `wxc-exec.exe` 且 `sandbox.backend: auto` 时，自动回退到 Windows 受限令牌（状态栏标注 `沙箱·部分`）——仅在内核层限制写入路径与保护 `.git/hooks`，读取与联网仍保留常规权限审批。
+- **运行面分工**：`--preset local-small`（`16,000–48,999` 窗口）与交互式 `/expert` 面向终端开发与本地调试，`moss acp` 编辑器服务端面向常规云端或大窗口模型。
+
+从源码运行与测试（2,100+ 项离线单元与集成测试，不读取本机密钥、不发起外网请求）：
+
+```bash
+uv venv --python 3.12
+uv pip install -e ".[dev]"
+python -m pytest -q
+ruff check && ruff format --check && mypy
+```
+
+### 评测与适用边界
+
+评测分为**消费级 8 GiB 显卡本机 / 边云协同受控矩阵**与 **Terminal-Bench 2.1 云端全量基准**两部分，均锁定版本快照并如实报告正负结果。618 次本机与边云实验的脱敏逐题原始记录已随仓附在 [evals/results/local_matrix_v041.json.gz](evals/results/local_matrix_v041.json.gz)，运行 `python scripts/summarize_local_matrix.py` 即可离线复算全部指标（完整方法与实验档案见[评测记录](docs/reference/evaluations.md)）。
+
+**1. 消费级 8 GiB 显卡本机 16K 护栏与 `/expert` 边云协同实测**（RTX 4060 Laptop 8 GiB · Windows 平衡电源模式 · `llama.cpp b13435` `Q4_K_M` · 25 道未见正式题 × 3 随机种子 = 每组 75 次隔离评测，排除 `dev-*`，评测脚本见 [scripts/run_evals.py](scripts/run_evals.py) 与 [evals/tasks/](evals/tasks/)）：
 
 | 实验组 | `T1–T4` 带复现集多数解题（12 题） | 全集多数解题（25 题） | 单次严格通过（75 次） | 加载显存 / 单题均耗 | 非回环外发均值/题 | 三轮云端总花费 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -180,54 +208,29 @@ providers:
 | **`L2_4b`**（16K + 单次 `≤ 8 KiB` `/expert`） | **11 / 12 (91.7%)** | **12 / 25 (48.0%)** | **36 / 75 (48.0%)** | `5.2 GiB` / `48.1s` | **`1.51 KB` (-99.0%)** | **`$0.0401` (-74.4%)** |
 | **`L2_8b`**（`Qwen3-8B` 16K + 单次 `/expert`） | **10 / 12 (83.3%)** | **11 / 25 (44.0%)** | **32 / 75 (42.7%)** | `7.3 GiB` / `42.7s` | **`1.59 KB` (-99.0%)** | **`$0.0408` (-74.0%)** |
 
-- **有效增益与成本边界**：全部 525 次本地主循环尝试实现 **`0` 次窗口溢出**；`16K local-small` 与强开 `49K standard` 单次通过率持平（`18/75`），但省下约 `2.5 GiB` 显存并提速 `44.5%`（`Qwen3-8B` 在 49K 下则因显存溢出及 `40,960` 训练窗口上限无法按 `standard` 运行）。`L2_4b` 显著优于纯端侧 `L1_4b`（配对 `p = 0.0009`）及同模型额外轮次对照 `L1_self_4b`（`p < 0.0001`），外发流量减少 **99.0%**、云端花费减少 **74.4%**；`no_progress` 熔断在 7 次触发中省下 `175.6s` 与 `90K` Token 且误杀率为 `0/7`。
-- **真实局限说明**：在无自带测试文件的 `T0` 微任务（13 题）上，零泄漏规则禁止依据隐藏测试求助云端，本机小模型写错后直接结束导致 `L2` 在全集 25 题上为 `48.0%`，**在缺乏本机测试/报错信号的场景下不能替代全会话云端模型（`A0` `100.0%`）**；此外 8 GiB 显存下强行关闭思考的 `Qwen3-8B` 纯端侧通过率（`8.0%`）低于原生非思考指令模型 `Qwen3-4B-Instruct-2507`（`24.0%`）。详见[本机小窗口与边云协同受控评测](docs/reference/evaluations.md#本机小窗口与边云协同受控评测)。
+- **有效增益**：525 次本地主循环尝试实现 **`0` 次上下文窗口溢出**；`16K local-small` 与强开 `49K standard` 单次通过率持平（`18/75`），但显存占用降低约 `2.5 GiB`、平均耗时缩短 `44.5%`（`Qwen3-8B` 在 49K 下则因显存溢出与 `40,960` 训练窗口上限无法按 `standard` 运行）。`L2_4b` 显著优于纯端侧 `L1_4b`（精确配对 `p = 0.0009`）与同模型自顾问 `L1_self_4b`（`p < 0.0001`），外发流量减少 **99.0%**、云端总费用减少 **74.4%**（每次严格通过均摊云端成本 `$0.00112` vs 全云端 `$0.00212`）；`no_progress` 熔断在 7 次触发中省下 `175.6s` 与 `90K` Token 且误杀率为 `0/7`。
+- **真实边界**：在未配置 `visible_check` 的 13 道 `T0` 微任务上，本机小模型写错后自信正常结束，零泄漏规则不会向云端求助，导致全集 25 题多数解题率为 `48.0%`（远低于全云端 `A0` 的 `100.0%`）——**`local-small + /expert` 依赖本机测试或报错信号驱动修复，在缺乏本地验证反馈的生成任务上不能替代全会话云端模型**；此外评测器在失败后会自动触发单次救援，而真实 TUI 中由开发者按 `Ctrl+G` 审阅确认后发送（详表见[边云受控评测](docs/reference/evaluations.md#本机小窗口与边云协同受控评测)）。
 
-**Terminal-Bench 2.1 云端全量基准**（Harbor 0.26.0，200K 窗口云端模型，标准 1× 时限、`repeat=1`、`max_retries=0`，全量 89 题为分母）：
+**2. Terminal-Bench 2.1 云端全量基准**（Harbor 0.26.0，200K 窗口云端模型，标准 1× 时限、`repeat=1`、`max_retries=0`，全量 89 题为分母）：
 
-**同一模型下与 Terminus 2 对照**（`openai/gpt-6.1-terra`，双方各跑全量 89 题）：
+- **同一模型横向对照 Terminus 2**（`openai/gpt-6.1-terra` OpenAI Responses，配置见 [job.openai-responses.yaml](evals/harbor/job.openai-responses.yaml)）：
 
 | 指标 | MossCode v2（`a2c29fa`） | Terminus 2（`2.0.0`） |
 | :--- | :--- | :--- |
 | Full-89 严格零异常通过 | 64 / 89 (71.9%) | **76 / 89 (85.4%)** |
 | Holdout-77 未见集 | 54 / 77 (70.1%) | **65 / 77 (84.4%)** |
-| 实际 API 花费 | 约 `$15`（含一题失控子 Agent 约 `$7`） | **`$5.51`** |
+| 实际 API 花费 | 约 `$15`（含一题未设上限子 Agent 约 `$7`） | **`$5.51`** |
 
-- Terminus 2 领先 12 题。逐题审计 15 道「Terminus 2 通过、MossCode 未通过」的题，其中 10 道源于 MossCode 自身 3 处通用缺陷：无头模式提示词让模型自我设限、OpenAI 流内 `server_error` 未重试、子 Agent 缺少轮数与 Token 上限。修复后的 v3（`d3550f2`）在相同条件下复验这 10 题，从 **0/10 提升到 8/10**；定向复验单独报告，不回填全量成绩。v3 在这 10 题上花费 `$2.13`，仍高于 Terminus 2 的 `$1.03`，差距来自每次请求携带的结构化工具定义与子 Agent 首轮写缓存。详见[同模型对照与 v3 复验](docs/reference/evaluations.md#同模型-22-横向对照与-v3-根因闭环验收)。
+  逐题审计 Terminus 2 通过而 MossCode 未通过的 15 道题，其中 10 道直接来自 MossCode 自身的 3 处通用缺陷：无头模式提示词让模型主动自我设限（6 题）、OpenAI 流内 `server_error` 未自动重试（3 题）、子 Agent 缺少默认轮数与 Token 熔断上限（1 题）。修复后的 v3（`d3550f2`）在同条件下独立复验这 10 题，严格通过数从 **0/10 提升至 8/10**（按评估规范单独报告，不回填改写原 Full-89 总分）；v3 在这 10 题上精确花费 `$2.13`（Terminus 2 同题为 `$1.03`），体现了结构化多工具 Schema 与子 Agent 写缓存相对裸 `tmux` 单循环的固有 Token 开销。详见[同模型对照与 v3 复验](docs/reference/evaluations.md#同模型-22-横向对照与-v3-根因闭环验收)。
 
-**DeepSeek 两轮全量与根因修复**（`deepseek-flash` / `DeepSeek-V4.1-Flash-1017`）：
+- **DeepSeek 两轮全量 89 题演进**（`deepseek-flash` / `DeepSeek-V4.1-Flash-1017`）：
 
 | 评测批次 | Full-89 通过率 | Holdout-77 未见集 | 自身 Harness/Runtime 故障 | 容器初始化均值 | KV 缓存命中率 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **全量 v1**（`1b3e4c0` · 16K 输出） | **66 / 89 (74.2%)** | 57 / 77 (74.0%) | 8 / 89（6 报错 + 2 守护进程挂起） | 29.4s | 97.3% |
 | **全量 v2**（`a2c29fa` · 64K 输出 + POSIX 修复） | **65 / 89 (73.0%)** | **58 / 77 (75.3%)** | **0 / 89 (0.0%)** | **9.9s (-66.3%)** | **97.5%** |
 
-- 两轮并集覆盖 **76 / 89（85.4%）**，均摊离峰估算成本约 `$0.03`/题；v2 修复了 16K 输出上限下的思考截断（4 题全部转为通过）与 POSIX 后台守护进程管道死锁（2 题提速 **5.8×–7.8×**），自身故障从 8 题降到 0 题。单次采样的标准误约 ±4.6 pp，两轮通过率的差异在波动范围内。完整条件、16 类任务分布与上游镜像 404 说明见[评测与版本对照](docs/reference/evaluations.md#全量-89-题评测与闭环归因)。
-
-<details>
-<summary><strong>架构分层、源码结构与本地开发测试（点击展开）</strong></summary>
-
-终端界面（`tui.py`）、无界面命令行（`cli.py`）与编辑器服务（`acp/`）共用同一套会话和循环核心，依赖关系严格自上而下单向流动，并由静态测试守卫：
-
-```mermaid
-flowchart TB
-    L3["L3 交互入口：tui.py · tui_expert.py（终端） · cli.py（-p 无界面） · acp/（编辑器服务）"]
-    L2["L2 能力与扩展：tools/ · failure_evidence.py · expert.py · repomap.py · permissions.py · sandbox/ · memory/ · mcp_client.py · skills/ · hooks/ · agents/ · worktree/"]
-    L1["L1 会话与执行核心：conversation.py · agent.py · compaction.py · session.py"]
-    L0["L0 协议与基础层：providers.py · messages.py · context.py（发包前窗口预算） · catalog.py · redaction.py"]
-    L3 --> L2 --> L1 --> L0
-```
-
-从源码运行与测试（全部 2,000+ 项单元和集成测试均在离线模拟环境下运行，不消耗 API 密钥）：
-
-```bash
-uv venv --python 3.12
-uv pip install -e ".[dev]"
-python -m pytest -q
-ruff check && ruff format --check
-```
-
-</details>
+  两轮并集覆盖 **76 / 89（85.4%）**，均摊离峰估算成本约 `$0.03`/题；v2 消除了 16K 输出上限引发的思考截断（4 题全转通过）与 POSIX 守护进程管道死锁（2 题提速 **5.8×–7.8×**），自身故障从 8 题清零（单次采样二项标准误约 ±4.6 pp）。完整数据见[全量 89 题评测与闭环归因](docs/reference/evaluations.md#全量-89-题评测与闭环归因)。
 
 ### 相关文档
 

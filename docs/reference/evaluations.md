@@ -15,8 +15,8 @@ uv pip install --python .test-artifacts/harbor-venv/bin/python -r evals/harbor/r
 后续命令在仓库根目录、使用评估环境的 Python 执行（可以先激活环境）。配置仅保存 `DEEPSEEK_API_KEY` 的环境变量名，密钥由运行环境提供；不读取用户 MossCode 配置、记忆、全局指令或凭据文件。Windows 刚设置用户环境变量时，已有终端不会自动继承，可在运行终端执行 `$env:DEEPSEEK_API_KEY = [Environment]::GetEnvironmentVariable("DEEPSEEK_API_KEY", "User")`。不要把变量值打印出来或写进配置。
 
 ```sh
-python -m scripts.run_harbor_evals build fccece23950c1db4438a310ecb23bb282dac8288
-python -m scripts.run_harbor_evals build <候选提交SHA>
+python -m scripts.run_harbor_evals build v0.4.0
+python -m scripts.run_harbor_evals build <候选标签或提交SHA>
 ```
 
 构建只使用 `git archive` 中的提交内容，不包含当前工作区草稿。wheel 和记录其代码 SHA、wheel SHA256 的 JSON 默认写入 `.test-artifacts/evals/wheels/<SHA>/`。适配器校验摘要，在容器的 `/installed-agent/mosscode/` 中建立独立 Python 3.12.13 与虚拟环境，不向任务项目安装 MossCode 或替换项目依赖；实际依赖版本记录在 Agent 原始日志中。
@@ -33,21 +33,21 @@ python -m scripts.run_harbor_evals run --series deepseek-tb21-v1 --run-id smoke-
 - 第一次验证单任务时，追加 `--scope smoke --task cancel-async-tasks`；`--task` 可重复选择当前冻结清单内的题目，报告会标明选题抽检。
 - `--scope smoke`：固定 3 题；`--scope dev`：固定 12 题；`--scope full`：官方固定提交的全部 89 题。`--repeat` 默认 1。
 - 数据集提交和所有任务元数据保存在 `evals/harbor/dataset.lock.json`。开发清单在看成绩前，按类别和固定种子选择；全量任务不因本机资源不足而静默删除，环境错误保留在报告中。
-- `evals/harbor/job.yaml` 使用 Harbor 原生配置，默认单并发、任务官方时限/资源、同一 DeepSeek 端点、服务默认采样/思考、128K 上下文、16384 单次输出上限。MossCode 保留自己的迭代策略，不宣称与 Terminus 2 有相同累计请求额度；共同设置不同会拒绝运行。
+- `evals/harbor/job.yaml` 使用 Harbor 原生配置，默认单并发、任务官方时限/资源、同一 DeepSeek 端点、服务默认采样/思考、128K 上下文、16384 单次输出上限；OpenAI Responses 64K 输出 / 200K 窗口同模型对照配置见 `evals/harbor/job.openai-responses.yaml`（配套四字段含写缓存价格快照 `evals/harbor/prices.gpt-6.1-terra.json`，适配器支持通过 `uv_binary` / `ca_bundle` 参数直接向容器上传宿主机静态 `uv` 与 CA 证书以规避老旧镜像在线拉取失败）。MossCode 保留自己的迭代策略，不宣称与 Terminus 2 有相同累计请求额度；共同设置不同会拒绝运行。
 - `--timeout` 同时覆盖双方 Agent 时限；`--concurrency` 显式声明并发。内部筛查与受限配置不能冒充官方排行榜成绩。
 - `--account-tier` 记录核实的账号层级，`--backend-version` 记录已经核实的实际模型版本；未知时保留空值并提示滚动别名漂移风险。
-- `--prices <JSON>` 提供同一来源、同一日期的 USD/百万 Token 价格快照：`{"source":"价格来源URL","date":"核查日期","input":0.0,"cached_input":0.0,"output":0.0}`。示例中的零不是推荐价格，实际运行前应填写核实价格。不提供时仅保留各 Agent 原生费用估计，不计算费用变化比例，不能视作账单。
+- `--prices <JSON>` 提供同一来源、同一日期的 USD/百万 Token 价格快照：`{"source":"价格来源URL","date":"核查日期","input":0.0,"cached_input":0.0,"output":0.0}`（可选第四字段 `"cache_write":0.0` 用于单列写缓存计费）。示例中的零不是推荐价格，实际运行前应填写核实价格。不提供时仅保留各 Agent 原生费用估计，不计算费用变化比例，不能视作账单。
 
 预算会在尝试间检查已知支出和下一次预计开销，并为在途尝试预留估计费用。未知费用时停止新派发；在途请求仍可能计费，因此不是账单硬封顶。长期任务的辅助调用纳入最终统计，旧版未报告的完整性和诊断字段保留缺失值，不填零。
 
 ### 冻结的首次开发基线
 
-`evals/harbor/baseline.lock.json` 已冻结首次 12 题开发基线条件：MossCode 提交 `0d748f09eb0551dd23c99119ea3dfefdfdcef0f5`、Terminus 2.0.0、Terminal-Bench 2.1 的固定 12 题、Harbor 0.26.0、DeepSeek `deepseek-flash`、单并发和各一次。锁文件同时记录 wheel、数据集、共同配置和两个评估适配器的摘要；传入 `--baseline-lock` 时，任一项漂移都会在启动前拒绝运行。该锁文件目前已更新为包含超时日志回收修复的适配器摘要（与首次 `baseline-01` 实测时的早期适配器不同）；具体实测边界见下文。
+`evals/harbor/baseline.lock.json` 已冻结首次 12 题开发基线条件：公开发布前的早期孵化 wheel（对应公开发布起点 `v0.3.0` / `9ab631a` 之前的历史归档指纹 `wheel_sha256: f2e08389…`）、Terminus 2.0.0、Terminal-Bench 2.1 的固定 12 题、Harbor 0.26.0、DeepSeek `deepseek-flash`、单并发和各一次。锁文件同时记录 wheel、数据集、共同配置和两个评估适配器的摘要；传入 `--baseline-lock` 时，任一项漂移都会在启动前拒绝运行。该锁文件随适配器向后兼容演进同步更新了适配器摘要（与首次 `baseline-01` 实测时的早期适配器不同）；在新提交上重跑对照时请省略 `--baseline-lock` 或生成新的锁文件。
 
 正式运行前先做不请求模型的安装预检：
 
 ```sh
-python -m scripts.run_harbor_evals run --series deepseek-tb21-dev12-v1 --run-id install-preflight-01 --scope dev --wheel candidate=<0d748f0 wheel路径> --backend-version DeepSeek-V4.1-Flash-1017 --baseline-lock evals/harbor/baseline.lock.json --prices evals/harbor/prices.deepseek-flash.json --install-only --execute
+python -m scripts.run_harbor_evals run --series deepseek-tb21-dev12-v1 --run-id install-preflight-01 --scope dev --wheel candidate=<候选wheel路径> --backend-version DeepSeek-V4.1-Flash-1017 --prices evals/harbor/prices.deepseek-flash.json --install-only --execute
 ```
 
 预检仍会下载任务、启动 24 个容器并安装双方 Agent，但跳过解题和判定，预计模型费用为零。共同配置给 Agent 安装阶段两倍 Harbor 默认时限；MossCode 只对网络型系统包失败重试一次。Terminus 2 使用原生提示词、工具、上下文和 Agent Loop，只在安装适配层重试 `tmux` 包下载并关闭不影响解题的 asciinema 录像。整题自动重试仍为 0，失败目录不会被 Harbor 删除。
@@ -55,7 +55,7 @@ python -m scripts.run_harbor_evals run --series deepseek-tb21-dev12-v1 --run-id 
 3 题 smoke 中实际进入模型的 6 次尝试合计统一价格估计为 `$0.10635`，平均约 `$0.01772`。按此线性外推，24 次约 `$0.43`；DeepSeek 当前峰值价格为低谷价两倍，对应约 `$0.86`。12 题含更长任务，首次运行建议在低谷时段声明 `$1.50` 上限和 `$0.06` 单次预留：
 
 ```sh
-python -m scripts.run_harbor_evals run --series deepseek-tb21-dev12-v1 --run-id baseline-01 --scope dev --wheel candidate=<0d748f0 wheel路径> --backend-version DeepSeek-V4.1-Flash-1017 --baseline-lock evals/harbor/baseline.lock.json --prices evals/harbor/prices.deepseek-flash.json --budget-usd 1.50 --estimate-usd 0.06 --execute
+python -m scripts.run_harbor_evals run --series deepseek-tb21-dev12-v1 --run-id baseline-01 --scope dev --wheel candidate=<候选wheel路径> --backend-version DeepSeek-V4.1-Flash-1017 --prices evals/harbor/prices.deepseek-flash.json --budget-usd 1.50 --estimate-usd 0.06 --execute
 ```
 
 价格快照来自 DeepSeek 官方页面 2026-11-14 的低谷价：缓存未命中输入 `$0.15`、缓存命中输入 `$0.003`、输出 `$0.60`，单位均为每百万 Token；周末全天属于低谷时段。若改在工作日峰值时段运行，应按当时官方价格重新生成快照和预算。`$0.43/$0.86/$1.50` 分别是经验外推、峰值等价估算和派发上限，不是实际账单。
@@ -77,7 +77,7 @@ python -m scripts.compare_evals <基线目录>/normalized.json <候选目录>/no
 
 普通开发环境运行 `tests/test_eval_framework.py` 和 CLI 输出测试，不需要 Harbor。独立评估环境可显式运行 `python -m pytest evals/harbor/test_agent.py`，使用真实 Harbor 接口、模拟环境和模拟 CLI，不调用模型或 Docker。
 
-2026-11-14 已用 `deepseek-flash` 完成 `cancel-async-tasks` 单题：官方 reward 为 1，隐藏测试 6/6 通过，Agent 正常结束。产品 wheel 来自提交 `0d748f09eb0551dd23c99119ea3dfefdfdcef0f5`，评估适配器使用当前工作区实现。20 次请求，输入 469153 Token（其中缓存 457472）、输出 24538 Token；Agent 约 147 秒，含安装和判定共约 326 秒。按当日官方周末价格快照估算 $0.01785，未核对实际账单。
+2026-11-14 已用 `deepseek-flash` 完成 `cancel-async-tasks` 单题：官方 reward 为 1，隐藏测试 6/6 通过，Agent 正常结束。产品 wheel 来自 `v0.3.0` 公开发布前的孵化归档构建（`wheel_sha256: f2e08389…`），评估适配器使用当时工作区实现。20 次请求，输入 469153 Token（其中缓存 457472）、输出 24538 Token；Agent 约 147 秒，含安装和判定共约 326 秒。按当日官方周末价格快照估算 $0.01785，未核对实际账单。
 
 这次试跑设置最多 20 次请求、500000 Token，属于接入验证。结果位于 `.test-artifacts/evals/smoke-deepseek-20261114/cancel-async-01/`，原生结果和轨迹保留，`report.md` 为归一化报告。已验证恢复完整尝试不会新增模型调用，并修正了 Harbor 原生任务名带命名空间时的计划匹配问题。
 
@@ -87,7 +87,7 @@ python -m scripts.compare_evals <基线目录>/normalized.json <候选目录>/no
 
 12 题的任务、产品提交和运行条件已经冻结。`install-preflight-02` 已完成 24/24 次安装预检，MossCode 与 Terminus 2 在 12 个任务容器中均安装成功，0 个安装异常且模型费用为零。
 
-2026-11-15 完成首次付费开发基线（运行基于未含 `-p` `accounting` 字段的 `0d748f0` 与早期适配器）。主运行在 21/24 个尝试后因一条超时流的费用未知而停止派发；随后只补齐未派发的三个尝试。组合前逐项核对模型端点和后端版本、容器资源、Harbor/Terminus 配置、价格快照、任务配置、Agent 摘要及任务校验和，原始运行没有覆盖。组合产物位于 `.test-artifacts/evals/deepseek-tb21-dev12-v1/baseline-01-composed/`；此后适配器已补充超时日志回收并更新 `evals/harbor/baseline.lock.json` 摘要，因此该组合产物仅作首次接入与故障排查依据保留，不直接与当前锁文件下的后续运行自动比较。后续版本对照应在包含 `accounting` 的稳定提交上重跑开发基线或全量评估。
+2026-11-15 完成首次付费开发基线（运行基于 `v0.3.0` 前未含 `-p` `accounting` 字段的孵化构建与早期适配器）。主运行在 21/24 个尝试后因一条超时流的费用未知而停止派发；随后只补齐未派发的三个尝试。组合前逐项核对模型端点和后端版本、容器资源、Harbor/Terminus 配置、价格快照、任务配置、Agent 摘要及任务校验和，原始运行没有覆盖。组合产物位于 `.test-artifacts/evals/deepseek-tb21-dev12-v1/baseline-01-composed/`；此后适配器已补充超时日志回收并更新 `evals/harbor/baseline.lock.json` 摘要，因此该组合产物仅作首次接入与故障排查依据保留，不直接与当前锁文件下的后续运行自动比较。后续版本对照应在包含 `accounting` 的公开提交（`v0.3.0` 及之后）上运行。
 
 端到端主成绩为 MossCode 9/12（75.0%）、Terminus 2 7/12（58.3%）。三条零费用失败发生在模型启动前：MossCode 两次 Debian APT 502，Terminus 2 一次 tmux 启动失败；它们仍计入主成绩。排除这三条的诊断口径为 9/10 和 7/11，不能替代端到端结果。双方均在 `train-fasttext` 超时，均通过 `video-processing`。
 
@@ -105,7 +105,7 @@ python -m scripts.compare_evals <基线目录>/normalized.json <候选目录>/no
 | :--- | :--- | :--- | :--- |
 | **Full-89 官方通过率** | **66 / 89 (74.2%)** | **65 / 89 (73.0%)** | 两轮均值 **73.6%**，两轮并集 **76 / 89 (85.4%)** |
 | **Full-89 严格零异常通过率** | 61 / 89 (68.5%) | 61 / 89 (68.5%) | v1 的 5 题超时通过中有 4 题在 v2 转为零异常通过 |
-| **Holdout-77 未见集通过率** | 57 / 77 (74.0%) | **58 / 77 (75.3%)** | **+1.3 pp**（验证泛化，零过拟合） |
+| **Holdout-77 未见集通过率** | 57 / 77 (74.0%) | **58 / 77 (75.3%)** | **+1.3 pp**（未针对题目调优提示词） |
 | **Holdout-77 严格零异常通过率** | 52 / 77 (67.5%) | **54 / 77 (70.1%)** | **+2.6 pp** |
 | **Dev-12 诊断集通过率** | 9 / 12 (75.0%) | 7 / 12 (58.3%) | 纯系统修复，未针对 Dev-12 调优提示词 |
 | **MossCode 自身故障（Harness + Runtime）** | 8 / 89（6 硬错 + 2 守护进程挂起） | **0 / 89 (0.0%)** | **-100%**（0 截断 · 0 安装崩 · 0 管道死锁） |
@@ -220,10 +220,25 @@ v1 全量跑完后，对全部 23 道未通过题与 5 道“超时但通过 ver
 
 ### 实验协议、硬件环境与零泄漏边界
 
-- **冻结代码与任务集划分**：全部正式实验在提交 `cb10f34` 冻结后执行（源码摘要 `bd2a8b085385…`，运行器摘要 `cd4e5ac20b25…`）。28 道本地任务预先拆分为 **3 道开发校准题（`dev-*`）** 与 **25 道正式未见题**：校准阶段仅在 `dev-*` 上验证运行器与 16K 压缩边界，**正式成绩严格排除 `dev-*`**。25 道正式题由两部分组成：
-  - **`T0` 无自带测试微任务（13 题，`bugfix-*` / `feature-*` / `refactor-*`）**：工作区 `repo/` 内不含测试脚本（`visible_check = null`），仅在隔离验收目录 `check/` 中存放隐藏测试；
-  - **`T1–T4` 带本机复现测试的分层压力任务（12 题，每层 3 题）**：`repo/` 内提供 1 条可见失败复现命令（`visible_check`），`check/` 内另设模型全程不可见的独立泛化与边界测试，分别覆盖 **`T1` 长测试日志信噪比提取**（200+ 条输出淹没单处故障）、**`T2` 千行单文件精确读写与压缩**（850–950 行模块）、**`T3` 跨文件调用链故障溯源**（3–4 个模块）与 **`T4` Python 语义陷阱**（`bool`/`int` 子类、银行家舍入 vs `ROUND_HALF_UP`、位标志掩码）。
-- **零泄漏单次 `/expert` 触发规则**：评测子进程通过 `sitecustomize.py` 套接字守卫与离线代理双重阻断非回环外网连接。本地主循环结束后，仅允许运行 `repo/` 中公开的 `visible_check`；**严禁根据隐藏 `check/` 的结果决定是否求助专家，也严禁向专家泄露任何 `check/` 内容**。仅当主循环非正常停止（`no_progress` / `timeout` / `error`）或公开 `visible_check` 退出码非零时，才复用与 TUI `Ctrl+G` 完全一致的 `build_failure_draft` + `@file#Lstart-Lend` 源码片段展开构造 **单次 `≤ 8 KiB`** 脱敏提问（`max_retries=0`、无工具循环）。若返回结构化 `SEARCH/REPLACE` 补丁，先经 `inspect_patch` 做路径边界与 Python AST 有效变更校验，再原子写入并运行公开 `visible_check`：通过即收尾，失败则由 `rollback_patch` 自动回滚至改动前快照并将建议交回本机模型（上限 8 次本机请求）。最终通过与否一律由重建干净快照后的隐藏 `check/` 离线判定，且仅 `passed && final_stop == "completed" && final_error is None` 计为 **`strict_passed`**。
+- **公开锚点、脱敏原始数据与一键复算**：全部 618 次正式试验对应公开版本 **`v0.4.1`**（公开提交 `3fa7daf` / `09edabd`；实验冻结源码摘要 `bd2a8b08538558302398a3987ea2e2b1e27c6c2ee7198adbcf1ddc1beed85368`，运行器摘要 `cd4e5ac20b25af6dc155b3971d97a4daf42aea08a661fb44562a0f3cb4434706`；标签 `v0.4.1` 相比实验快照仅新增 `files.py` 同秒 `.pyc` 缓存失效与 `tui_expert.py` 25 行终端高度排版两处修复）。脱敏逐题结果、元数据与显存采样已随仓收录于 [evals/results/local_matrix_v041.json.gz](../../evals/results/local_matrix_v041.json.gz)，无需 API 密钥或 GPU 即可离线重算下文全部统计表、多数表决、Bootstrap 置信区间与配对检验 `p` 值：
+
+  ```sh
+  python scripts/summarize_local_matrix.py
+  python scripts/summarize_local_matrix.py --json
+  ```
+
+- **任务集结构与真实规模**：28 道本地任务预先拆分为 **3 道开发校准题（`dev-*`）** 与 **25 道正式未见 Python 题**（校准阶段仅在 `dev-*` 上验证运行器与 16K 压缩边界，**正式成绩严格排除 `dev-*`**）：
+  - **`T0` 未配置 `visible_check` 的微任务（13 题，`bugfix-*` / `feature-*` / `refactor-*`）**：`task.toml` 未提供自动公开复验命令（`visible_check = null`；其中 3 题的 `repo/` 目录内带有本地测试文件，其余 10 题 `repo/` 内无测试文件），最终通过与否仅由隔离验收目录 `check/` 中的隐藏测试判定；
+  - **`T1–T4` 带公开失败复现命令的分层压力任务（12 题，每层 3 题）**：`repo/` 内提供 1 条可见失败复现命令（`visible_check`），`check/` 内另设模型全程不可见的独立边界与泛化测试，分别覆盖 **`T1` 长测试日志信噪比提取**（200+ 条输出淹没单处故障）、**`T2` 单文件长模块精确读写与压缩**（三个正式源码文件实际行数为 `693`、`1,439` 与 `1,705` 行）、**`T3` 跨文件调用链故障溯源**（3–4 个模块间追踪调用链，参考修复本身仍为单文件 bugfix）与 **`T4` Python 语义陷阱**（`bool`/`int` 子类、银行家舍入 vs `ROUND_HALF_UP`、位标志掩码）。这套 25 题基准聚焦于小窗口机制与边云救援闭环的受控消融，不代表大型多语言仓库上的跨文件重构通过率。
+- **零泄漏触发规则与「交互式 TUI vs 评测器自动救援」边界**：评测子进程（含主循环命令、自动 `visible_check` 与补丁复验）均运行在 `sitecustomize.py` 套接字守卫、独立 `HOME`/`TMP` 与离线代理隔离环境中。本地主循环结束后，仅允许运行公开的 `visible_check`，**严禁根据隐藏 `check/` 的结果决定是否求助专家，也严禁向专家泄露任何 `check/` 内容**。为避免将评测器的自动化编排误读为 TUI 的默认全自动行为，两者共享与差异边界如下：
+
+| 环节 | 交互式 TUI `/expert`（人工驱动） | `scripts/run_evals.py` 自动救援（受控评测编排） |
+| :--- | :--- | :--- |
+| **触发与审阅** | 用户手动输入 `/expert`，按 `Ctrl+G` 生成草稿后自行检查、增删并按 `Ctrl+P` / `Ctrl+Y` 确认发送 | 仅当主循环非正常停止（`no_progress` / `timeout` / `error`）或公开 `visible_check` 返回非零退出码时自动触发单次请求（`max_retries=0`、无工具） |
+| **草稿与源码定位** | 共用 `build_failure_draft` + `expand_draft_mentions`；用户可手写任意 `@file#Lstart-Lend` 行段引用 | 共用同一草稿函数；`_snippet_mentions` 从栈帧、失败测试的本地 import 与会话工具历史定位源码行段（`v0.4.1` 冻结实验包含 `task.allowed_paths` 候选兜底；当前版本默认关闭该元数据提示，仅在显式传入 `--use-allowed-paths-hint` 时开启） |
+| **补丁校验、复验与回滚** | 共用 `inspect_patch`（路径边界 + AST / JSON 语义变更预检）→ `Ctrl+A` 应用 → `Ctrl+T` 本机复验 → `Ctrl+Z` 回滚或 `Ctrl+L` 交回 | 共用 `inspect_patch` → 隔离环境运行 `visible_check` → 失败即自动 `rollback_patch` 回滚并将建议交回本机模型（`RunBudget` 硬限最多 8 次本机请求） |
+
+  最终验收一律在重建干净快照后由隐藏 `check/` 离线判定，且仅 `passed && final_stop == "completed" && final_error is None` 计为 **`strict_passed`**。
 - **硬件与推理后端固定条件**：NVIDIA GeForce RTX 4060 Laptop GPU（**8,188 MiB GDDR6 显存**），Windows 11 固定**平衡电源模式**（全程不切狂暴模式，GPU 功耗约 80W，显存频率 8001 MHz），`llama.cpp b13435`（CUDA 13.5 x64，固定 `-ngl 99 -fa on -ctk q8_0 -ctv q8_0 --jinja --no-context-shift -np 1 --temp 0.7 --top-p 0.8 --top-k 20`），三个固定随机种子为 `42, 137, 256`。云端对照与 `/expert` 救援统一使用同一 `deepseek-flash` 端点与相同目录单价快照，确保成本比与字节比完全同口径。
 
 ### 8 GiB 笔记本显卡显存与上下文窗口可行性实测
@@ -275,7 +290,7 @@ v1 全量跑完后，对全部 23 道未通过题与 5 道“超时但通过 ver
   - `L2_8b` 共触发 `28 / 75` 次（单次提问均值 `3,638 B`、最大值 `5,863 B`），**`23 / 28（82.1%）`** 产出合法结构化补丁并最终严格通过隐藏测试。
   - 相比之下，`L1_self_4b` 的 29 次触发中结构化补丁合法率为 **`0 / 29（0.0%）`**；`L1_self_8b` 的 29 次触发中虽有 14 次产出合法补丁，但其中 **7 次未通过本机 `visible_check`，全部由 `rollback_patch` 自动无损回滚至应用前快照（`rolled_back = 7`）**，验证了“外部补丁失败即回滚、不污染工作区”的安全闭环。
 - **隐私外发体积与云端 API 成本节省（`L2` vs `A0_deepseek`）**：
-  - 相比全程将工具定义与多轮文件读取发往云端的 `A0_deepseek`（75 次外发 `11.71 MB`、均值 `156.1 KB`/题、总花费 `$0.15694`），`L2_4b` 全程非回环外发总流量仅为 **`113.0 KB`（均值 `1.51 KB`/题，外发字节减少 `99.03%`）**，三轮合计云端花费 **`$0.04015`（云端费用降低 `74.42%`，每净救回 1 次严格通过的边际云端成本仅 `$0.00223`）**；`L2_8b` 外发字节减少 **`98.98%`**、云端费用降低 **`74.03%`**（边际救回成本 `$0.00157`）。纯端侧组（`L0`、`L1`、`L1-self`）实测非回环外发请求与字节恒为 **`0`**。
+  - 相比全程将工具定义与多轮文件读取发往云端的 `A0_deepseek`（75 次外发 `11.71 MB`、均值 `156.1 KB`/题、总花费 `$0.15694`，每次严格通过均摊 `$0.00212`、单题均耗 `6.5s`），`L2_4b` 全程非回环外发总流量仅为 **`113.0 KB`（均值 `1.51 KB`/题，外发字节减少 `99.03%`）**，三轮合计云端花费 **`$0.04015`（云端总费用降低 `74.42%`，按全部 36 次严格通过均摊为 `$0.00112`/次，按相比 `L1_4b` 净增的 18 次严格通过折算边际云端成本为 `$0.00223`/次，代价是本地显卡推理单题均耗为 `48.1s`）**；`L2_8b` 外发字节减少 **`98.98%`**、云端总费用降低 **`74.03%`**（每次严格通过均摊 `$0.00127`、净救回边际成本 `$0.00157`）。纯端侧组（`L0`、`L1`、`L1-self`）实测非回环外发请求与字节恒为 **`0`**。
 - **16K `local-small` vs 49K `standard`（`L1_4b` vs `L0_4b`）**：
   - 两组单次严格通过数完全持平（均为 **`18 / 75 = 24.0%`**，配对异号尝试 `10` 对 `10`，`p = 1.0000`；多数表决 `5/25` vs `7/25`，`p = 0.6250`，差异无统计显著性），但 `L1_4b` 通过裁剪至 6 个核心编码工具（工具 Schema 从 `16,587 B` 减半至 `8,123 B`）与 16K 紧凑摘要压缩（43 次自动压缩，主循环窗口溢出 **0 次**），将单题平均输入 Token 降低 **47.0%**（`121,555 → 64,471`）、单题平均耗时缩短 **44.5%**（`62.9s → 34.9s`）、超时次数从 5 次降至 2 次，并将加载显存从 `~7.5 GiB` 降至 `~5.0 GiB`。
 - **`no_progress` 无进展熔断消融（`L1_4b` vs `L1_noNP_4b`）**：

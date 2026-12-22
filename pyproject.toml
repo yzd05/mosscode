@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mosscode"
-version = "0.4.1"
+version = "0.4.2"
 description = "A terminal coding agent: tools, permissions, MCP, skills, hooks, sub-agents and OS sandboxes."
 readme = {file = "docs/pypi.md", content-type = "text/markdown"}
 license = "MIT"
@@ -54,7 +54,7 @@ dependencies = [
 
 [project.optional-dependencies]
 acp = ["agent-client-protocol>=1.0.0,<2"]
-dev = ["agent-client-protocol>=1.0.0,<2", "pytest>=8", "pytest-asyncio>=1", "httpx2>=2,<3", "ruff==0.17.3"]
+dev = ["agent-client-protocol>=1.0.0,<2", "pytest>=8", "pytest-asyncio>=1", "httpx2>=2,<3", "ruff==0.17.3", "mypy==1.15.0"]
 
 [project.urls]
 Homepage = "https://github.com/yzd05/mosscode"
@@ -100,3 +100,28 @@ ignore = [
 ]
 # The evaluation tasks' projects carry their bugs on purpose.
 "evals/tasks/*/repo/*" = ["B006"]
+
+[tool.mypy]
+python_version = "3.12"
+follow_imports = "silent"
+ignore_missing_imports = true
+files = [
+    "src/mosscode/catalog.py",
+    "src/mosscode/context.py",
+    "src/mosscode/images.py",
+    "src/mosscode/limits.py",
+    "src/mosscode/messages.py",
+    "src/mosscode/paths.py",
+    "src/mosscode/providers.py",
+    "src/mosscode/reasoning.py",
+    "src/mosscode/redaction.py",
+    "src/mosscode/serialization.py",
+    "src/mosscode/usage.py",
+    "src/mosscode/version.py",
+    "src/mosscode/agent.py",
+    "src/mosscode/compaction.py",
+    "src/mosscode/tool_budget.py",
+    "src/mosscode/tool_core.py",
+    "src/mosscode/tool_execution.py",
+    "scripts/summarize_local_matrix.py",
+]

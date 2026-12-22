@@ -216,7 +216,7 @@ def _none_two(_first: Any, _second: Any) -> None:
 
 
 class ResponseCollector:
-    def __init__(self):
+    def __init__(self) -> None:
         self.response: Completed | None = None
 
     async def collect(self, stream):
@@ -740,9 +740,10 @@ class AgentLoop:
 
     def _environment(self) -> Supplement:
         definitions = self.registry.definitions() if self.registry else ()
+        first_tool = self.registry.get(definitions[0].name) if self.registry is not None and definitions else None
         root = (
-            self.registry.get(definitions[0].name).root
-            if definitions
+            first_tool.root
+            if first_tool is not None
             else (self.registry.permissions.root if self.registry is not None else Path.cwd())
         )
         interactive = getattr(self.registry.permissions, "interactive", None) if self.registry is not None else None
@@ -1106,7 +1107,7 @@ class AgentLoop:
                         continue
                     final = collector.response
                     kind = None if final is None or final.message.role != "assistant" else unusable(final)
-                    if kind is not None:
+                    if kind is not None and final is not None:
                         self._usage(final.usage)
                         if kind == "refusal" or dropped >= REPLY_RETRIES:
                             raise ProviderError(unusable_notice(kind, final, dropped + 1), code="empty_reply")
@@ -1231,6 +1232,7 @@ class AgentLoop:
                     for call, result in zip(calls, results):
                         yield ToolProgress(call, "finished", result)
                     continue
+                assert self.registry is not None
                 position = len(self.history)
                 try:
                     self.registry.images = getattr(getattr(self.provider, "config", None), "accepts_images", True)

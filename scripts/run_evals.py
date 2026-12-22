@@ -27,13 +27,14 @@ import tempfile
 import tomllib
 from collections import Counter
 from contextlib import aclosing
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
+from pydantic import ValidationError
 
 from mosscode.agent import ProgressDecision
 from mosscode.cli import _turns
@@ -61,11 +62,11 @@ from mosscode.expert import (
     build_failure_draft,
     expand_draft_mentions,
     rollback_patch,
-    verify_patch,
 )
 from mosscode.expert import prepare as prepare_consultation
 from mosscode.failure_evidence import extract_failure_evidence
-from mosscode.messages import Completed, IterationProgress, ProviderError, RunStopped, ToolProgress
+from mosscode.limits import RunBudget
+from mosscode.messages import Completed, ProviderError, Retrying, RunStopped, ToolProgress
 from mosscode.permissions import MODES
 from mosscode.providers import create_provider
 from mosscode.redaction import redact
@@ -76,7 +77,9 @@ from mosscode.runtime_factory import (
     runtime_contract_digest,
 )
 from mosscode.tool_core import ToolFailure
+from mosscode.tools.process import run_process
 from mosscode.usage import cache_hit_rate
+from mosscode.user_command import OUTPUT_HEAD, OUTPUT_TAIL, CommandRun, command_message
 
 TASKS = Path(__file__).resolve().parents[1] / "evals" / "tasks"
 CATEGORIES = ("bugfix", "feature", "refactor")
@@ -646,12 +649,17 @@ def assemble_eval_runtime(
     )
 
 
-def _meter_hook(meter: dict[str, int]):
+_handback_http: ContextVar[RunBudget | None] = ContextVar("handback_http", default=None)
+
+
+def _meter_hook(meter: dict[str, int] | None):
     async def count(request) -> None:
-        try:
-            body = request.content
-        except httpx.RequestNotRead:
-            body = await request.aread()
+        budget = _handback_http.get()
+        if budget is not None:
+            budget.enter()
+        if meter is None:
+            return
+        body = await request.aread() if hasattr(request, "aread") else request.content
         meter["requests"] += 1
         meter["bytes"] += len(body or b"")
 
@@ -663,9 +671,13 @@ def _metered_factory(provider_factory, meter: dict[str, int]):
         return provider_factory
 
     def build(cfg: ProviderConfig):
-        if is_loopback_url(cfg.base_url):
-            return create_provider(cfg)
-        client = httpx.AsyncClient(follow_redirects=True, event_hooks={"request": [_meter_hook(meter)]})
+        if cfg.protocol == "anthropic-messages":
+            from anthropic import DefaultAsyncHttpxClient
+        else:
+            from openai import DefaultAsyncHttpxClient
+
+        count = _meter_hook(None if is_loopback_url(cfg.base_url) else meter)
+        client = DefaultAsyncHttpxClient(follow_redirects=True, event_hooks={"request": [count]})
         return create_provider(cfg, http_client=client)
 
     return build
@@ -811,35 +823,70 @@ def _imported_project_targets(rel_posix: str, root: Path) -> list[tuple[str, int
     return targets
 
 
-def _snippet_mentions(conversation, task: Task, root: Path, failing_output: str) -> list[str]:
+def _history_targets(history, root: Path) -> list[tuple[str, int | None]]:
+    tools = {"read_file", "edit_file", "write_file", "grep", "glob"}
+    suffixes = {".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".rs", ".go", ".java", ".c", ".h", ".cpp", ".cs", ".rb"}
+    targets: dict[str, int | None] = {}
+
+    def add(raw, line=None):
+        if not isinstance(raw, str) or Path(raw).suffix.lower() not in suffixes:
+            return
+        rel = _relative_project_path(raw, root)
+        if not rel or Path(rel).suffix.lower() not in suffixes or _is_test_file(Path(rel)):
+            return
+        if IGNORED_DIRS.intersection(Path(rel).parts):
+            return
+        if targets.get(rel) is None:
+            targets[rel] = line if type(line) is int and line > 0 else None
+
+    for message in reversed(history):
+        for result in message.tool_results:
+            if result.name not in tools or result.is_error:
+                continue
+            span = result.details.get("line_range")
+            add(result.details.get("path"), span[0] if isinstance(span, (list, tuple)) and span else None)
+            if result.name in {"grep", "glob"}:
+                for entry in result.output.splitlines():
+                    match = re.fullmatch(r"(.+?\.\w+)(?:[:-](\d{1,9})[:-].*|:\d+)?", entry.strip())
+                    if match:
+                        add(match[1], int(match[2]) if match[2] else None)
+        for call in message.tool_calls:
+            if call.name not in tools:
+                continue
+            try:
+                params = json.loads(call.arguments)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(params, dict):
+                add(params.get("path"), params.get("offset"))
+    return list(targets.items())
+
+
+def _snippet_mentions(
+    conversation, task: Task, root: Path, failing_output: str, *, use_allowed_paths_hint: bool = False
+) -> list[str]:
     candidates: list[tuple[str, int | None]] = []
     frames = (
         list(reversed(extract_failure_evidence(failing_output, root=root).project_frames)) if failing_output else []
     )
     non_test_frames = [f for f in frames if not _is_test_file(Path(f.path))]
     test_frames = [f for f in frames if _is_test_file(Path(f.path))]
-    for message in reversed(conversation.history):
-        for result in message.tool_results:
-            raw = result.details.get("path")
-            if result.name in {"edit_file", "write_file"} and not result.is_error and isinstance(raw, str):
-                line_range = result.details.get("line_range")
-                edit_line = int(line_range[0]) if isinstance(line_range, list) and line_range else None
-                candidates.append((raw, edit_line))
     candidates += [(f.path, f.line) for f in non_test_frames]
     for frame in [*non_test_frames, *test_frames]:
         rel_frame = _relative_project_path(frame.path, root)
         if rel_frame:
             candidates.extend(_imported_project_targets(rel_frame, root))
-    if task.allowed_paths:
+    candidates.extend(_history_targets(conversation.history, root))
+    hints = task.allowed_paths if use_allowed_paths_hint else None
+    if hints or not candidates:
         workspace_files, _ = _scan_workspace_files(root)
-        for rel in sorted((workspace_files or {}).keys()):
-            rel_posix = rel.as_posix()
-            if (
-                not _is_test_file(rel)
-                and _matches_allowed_path(rel_posix, task.allowed_paths)
-                and (root / rel).stat().st_size > 0
-            ):
-                candidates.append((rel_posix, None))
+        sources = sorted(rel.as_posix() for rel in workspace_files or {} if not _is_test_file(rel))
+        if hints:
+            candidates.extend((rel, None) for rel in sources if _matches_allowed_path(rel, hints))
+        if not candidates:
+            python_files = [rel for rel in sources if rel.endswith(".py")]
+            if len(python_files) <= 4:
+                candidates.extend((rel, None) for rel in python_files)
     candidates += [(f.path, f.line) for f in test_frames]
     picked_lines: dict[str, list[int | None]] = {}
     total_snippets = 0
@@ -882,10 +929,14 @@ def _fit_question(text: str) -> str:
     return clipped[:cut] if cut > 0 else clipped
 
 
-async def _expert_question(conversation, task: Task, root: Path, failing_output: str) -> tuple[str, str]:
+async def _expert_question(
+    conversation, task: Task, root: Path, failing_output: str, *, use_allowed_paths_hint: bool = False
+) -> tuple[str, str]:
     draft = build_failure_draft(conversation)
     text = draft.text
-    mentions = _snippet_mentions(conversation, task, root, failing_output)
+    mentions = _snippet_mentions(
+        conversation, task, root, failing_output, use_allowed_paths_hint=use_allowed_paths_hint
+    )
     if text and mentions:
         expanded = await expand_draft_mentions(
             text + "\n\n相关源码：\n" + " ".join(mentions),
@@ -915,16 +966,58 @@ def _consultation(target: ProviderConfig, question: str) -> Consultation:
     return prepare_consultation(target, question)
 
 
-def _main_requests(conversation) -> int:
-    usage = conversation.total_usage
-    return usage.requests - usage.side_requests
+def _remaining(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
 
 
-async def _visible_run(conversation, command: str):
+async def _confined_check(registry, command: str, *, deadline: float) -> CommandRun:
+    tool = registry.get("execute_command") if registry is not None else None
+    if tool is None or "execute_command" in registry.forbidden or registry.permissions.mode == "plan":
+        return CommandRun(command, "", None, "当前不允许运行验收命令。")
     try:
-        return await conversation.run_command(command, keep=True)
-    except ProviderError:
-        return None
+        params = tool.validate_arguments({"command": command})
+    except (ToolFailure, ValidationError):
+        return CommandRun(command, "", None, "命令不合法。")
+    refused = registry.refusal(tool, params)
+    if refused is not None:
+        return CommandRun(command, "", None, refused.reason, shell=tool.shell.label)
+    started = monotonic()
+    async with asyncio.timeout(min(60.0, _remaining(deadline))):
+        try:
+            details = await run_process(
+                tool.shell.args(command),
+                tool.root,
+                check=False,
+                limit=OUTPUT_HEAD,
+                tail=OUTPUT_TAIL,
+                env=tool.shell.env(command),
+                confined=True,
+            )
+        except TimeoutError:
+            raise
+        except (OSError, ToolFailure) as exc:
+            return CommandRun(command, "", None, redact(str(exc)), shell=tool.shell.label)
+    output = details["stdout"]
+    if details["stderr"]:
+        output += ("\n" if output and not output.endswith("\n") else "") + "stderr:\n" + details["stderr"]
+    return CommandRun(
+        command,
+        redact(output.rstrip("\n")),
+        details["exit_code"],
+        elapsed=monotonic() - started,
+        truncated=details["truncated"],
+        shell=tool.shell.label,
+    )
+
+
+async def _visible_run(conversation, command: str, *, deadline: float) -> CommandRun:
+    run = await _confined_check(conversation.registry, command, deadline=deadline)
+    if run.exit_code is not None:
+        conversation._agent._append(command_message(run))
+    return run
 
 
 def _rescue_trigger(stop: str, visible_exit: int | None) -> str | None:
@@ -959,21 +1052,37 @@ def _rescue_defaults() -> dict[str, Any]:
     }
 
 
-async def _handback(conversation, text: str, *, limit: int, timeout: float) -> tuple[str, str | None]:
+async def _handback(conversation, text: str, *, limit: int, timeout: float, out: dict) -> tuple[str, str | None]:
+    if limit < 1:
+        return "handback_limit", None
     stop, error = "completed", None
+    parent = conversation.run_budget
+    calls = RunBudget(requests=limit, parent=parent, label="交回本机后")
+    http = RunBudget(requests=limit, label="交回本机后")
+    token = _handback_http.set(http)
+    conversation._agent.run_budget = calls
     try:
         async with asyncio.timeout(timeout):
             async with aclosing(_turns(conversation, text, command=None, fork=None)) as stream:
                 async for event in stream:
-                    if isinstance(event, IterationProgress) and event.iteration > limit:
-                        stop = "handback_limit"
-                        break
+                    if isinstance(event, Retrying):
+                        if http.used_requests >= limit:
+                            stop = "handback_limit"
+                            break
+                        calls.enter()
                     if isinstance(event, RunStopped):
                         stop = event.reason
     except TimeoutError:
         stop, error = "timeout", f"交回本机后超过 {timeout:.0f} 秒"
     except ProviderError as exc:
-        stop, error = "error", _sanitize_error_text(str(exc), limit=200)
+        if exc.code == "budget_exhausted":
+            stop = "handback_limit" if calls.used_requests >= limit else "budget_exceeded"
+        else:
+            stop, error = "error", _sanitize_error_text(str(exc), limit=200)
+    finally:
+        conversation._agent.run_budget = parent
+        _handback_http.reset(token)
+        out["handback_requests"] = http.used_requests or calls.used_requests
     return stop, error
 
 
@@ -987,10 +1096,14 @@ async def _rescue(
     trigger: str,
     failing_output: str,
     handback_requests: int,
-    timeout: float,
-) -> dict[str, Any]:
-    out: dict[str, Any] = {"rescue_trigger": trigger}
-    question, draft_verify = await _expert_question(conversation, task, root, failing_output)
+    deadline: float,
+    use_allowed_paths_hint: bool,
+    out: dict[str, Any],
+) -> None:
+    out["rescue_trigger"] = trigger
+    question, draft_verify = await _expert_question(
+        conversation, task, root, failing_output, use_allowed_paths_hint=use_allowed_paths_hint
+    )
     verify_command = task.visible_check or draft_verify
     encoded = question.encode("utf-8")
     out["expert_question_bytes"] = len(encoded)
@@ -999,20 +1112,17 @@ async def _rescue(
         consultation = _consultation(expert, question)
     except ValueError as exc:
         out["expert_error"] = _sanitize_error_text(str(exc), limit=120)
-        return out
+        return
     meter = {"requests": 0, "bytes": 0}
     try:
+        _remaining(deadline)
         advice = await ask(conversation, consultation, request_hooks=(_meter_hook(meter),))
     except ProviderError as exc:
-        out.update(
-            expert_requests=meter["requests"],
-            expert_request_bytes=meter["bytes"],
-            expert_error=_sanitize_error_text(str(exc), limit=120),
-        )
-        return out
+        out["expert_error"] = _sanitize_error_text(str(exc), limit=120)
+        return
+    finally:
+        out.update(expert_requests=meter["requests"], expert_request_bytes=meter["bytes"])
     out.update(
-        expert_requests=meter["requests"],
-        expert_request_bytes=meter["bytes"],
         expert_cost_usd=None if advice.cost is None else round(advice.cost, 6),
         patch_ok=advice.patch.ok,
         patch_code=advice.patch.code or None,
@@ -1021,11 +1131,15 @@ async def _rescue(
     handoff = advice_handoff(consultation.question, advice.text)
     registry = conversation.registry
     if advice.patch.ok:
+        _remaining(deadline)
         applied = None
         try:
             applied = await apply_patch(registry, advice.patch, checkpoint_label="eval-expert")
         except ToolFailure as exc:
             out["patch_code"] = exc.code
+            if exc.code == "partial_write_unrecovered":
+                out.update(final_stop="error", final_error=exc.code)
+                return
         except OSError:
             out["patch_code"] = "write_failed"
         if applied is not None:
@@ -1033,24 +1147,35 @@ async def _rescue(
             if not verify_command:
                 handoff = applied_handoff(consultation.question, applied.diff, None)
             else:
-                verification = await verify_patch(verify_command, registry)
+                try:
+                    verification = await _confined_check(registry, verify_command, deadline=deadline)
+                    _remaining(deadline)
+                except (TimeoutError, asyncio.CancelledError):
+                    try:
+                        await rollback_patch(registry, applied)
+                    except (ToolFailure, OSError) as exc:
+                        out["patch_code"] = getattr(exc, "code", "rollback_failed")
+                    else:
+                        out["rolled_back"] = True
+                    raise
                 out["verify_exit"] = verification.exit_code
                 if verification.exit_code == 0 and not verification.problem:
                     out["final_stop"] = "completed"
-                    return out
+                    return
                 try:
                     await rollback_patch(registry, applied)
-                except (ToolFailure, OSError):
+                except (ToolFailure, OSError) as exc:
+                    if isinstance(exc, ToolFailure) and exc.code == "partial_rollback_unrecovered":
+                        out.update(patch_code=exc.code, final_stop="error", final_error=exc.code)
+                        return
                     handoff = applied_handoff(consultation.question, applied.diff, verification)
                 else:
                     out["rolled_back"] = True
                     handoff += (
                         f"\n本机已试用建议中的补丁，复验未通过（退出码 {verification.exit_code}），文件已恢复原状。"
                     )
-    before = _main_requests(conversation)
-    stop, error = await _handback(conversation, handoff, limit=handback_requests, timeout=timeout)
-    out.update(handback_requests=_main_requests(conversation) - before, final_stop=stop, final_error=error)
-    return out
+    stop, error = await _handback(conversation, handoff, limit=handback_requests, timeout=_remaining(deadline), out=out)
+    out.update(final_stop=stop, final_error=error)
 
 
 async def run_task(
@@ -1072,11 +1197,13 @@ async def run_task(
     expert_provider: str | None = None,
     ask=ask_expert,
     handback_requests: int = DEFAULT_HANDBACK_REQUESTS,
+    use_allowed_paths_hint: bool = False,
     no_progress: bool = True,
 ) -> dict:
     """One attempt at one task; returns redacted outcome metrics and digests, never raw conversation or source text."""
     active_preset = preset or settings.preset
     expert_config = settings.select(expert_provider) if expert_provider else None
+    expert_is_loopback = expert_config is not None and is_loopback_url(expert_config.base_url)
     effective_offline = offline or active_preset == LOCAL_SMALL_PRESET
     base = Path(tempfile.mkdtemp(prefix=f"mosscode-eval-{task.name}-"))
     workdir = prepare(task, base / "project")
@@ -1125,11 +1252,14 @@ async def run_task(
     tool_error_codes: Counter[str] = Counter()
     max_input, truncations = 0, 0
     rescue = _rescue_defaults()
+    rescue["expert_is_loopback"] = expert_is_loopback
     started = monotonic()
+    deadline = started + timeout
+    initial_finished = False
     try:
-        try:
-            with command_env():
-                async with asyncio.timeout(timeout):
+        with command_env():
+            async with asyncio.timeout(_remaining(deadline)):
+                try:
                     async with aclosing(_turns(conversation, task.prompt, command=None, fork=None)) as stream:
                         async for event in stream:
                             if isinstance(event, ToolProgress) and event.phase == "finished":
@@ -1144,24 +1274,22 @@ async def run_task(
                                     truncations += 1
                             elif isinstance(event, RunStopped):
                                 stop = event.reason
-        except asyncio.CancelledError:
-            stop, error = "cancelled", "运行已取消，用量可能不完整"
-        except TimeoutError:
-            stop, error = "timeout", f"超过 {timeout:.0f} 秒"
-        except ProviderError as exc:
-            stop = "error"
-            provider_error_code = getattr(exc, "code", None)
-            error = _sanitize_error_text(str(exc), limit=200)
-        visible = None
-        if stop != "cancelled" and task.visible_check:
-            with command_env():
-                visible = await _visible_run(conversation, task.visible_check)
-            rescue["visible_exit"] = None if visible is None else visible.exit_code
-        trigger = _rescue_trigger(stop, rescue["visible_exit"])
-        if expert_config is not None and trigger is not None:
-            failing = visible.output if visible is not None and visible.exit_code not in (None, 0) else ""
-            with command_env():
-                rescue.update(
+                except ProviderError as exc:
+                    stop = "error"
+                    provider_error_code = getattr(exc, "code", None)
+                    error = _sanitize_error_text(str(exc), limit=200)
+                initial_finished = True
+                _remaining(deadline)
+                visible = None
+                if stop != "cancelled" and task.visible_check:
+                    visible = await _visible_run(conversation, task.visible_check, deadline=deadline)
+                    rescue["visible_exit"] = visible.exit_code
+                    if visible.problem:
+                        rescue.update(final_stop="error", final_error=_sanitize_error_text(visible.problem))
+                trigger = _rescue_trigger(stop, rescue["visible_exit"])
+                if expert_config is not None and trigger is not None and not rescue["final_stop"]:
+                    _remaining(deadline)
+                    failing = visible.output if visible is not None and visible.exit_code not in (None, 0) else ""
                     await _rescue(
                         conversation,
                         task,
@@ -1171,9 +1299,19 @@ async def run_task(
                         trigger=trigger,
                         failing_output=failing,
                         handback_requests=handback_requests,
-                        timeout=timeout,
+                        deadline=deadline,
+                        use_allowed_paths_hint=use_allowed_paths_hint,
+                        out=rescue,
                     )
-                )
+                _remaining(deadline)
+    except TimeoutError:
+        reason = f"本次运行超过 {timeout:g} 秒" if monotonic() >= deadline else "验收命令或模型请求超时"
+        rescue.update(final_stop="timeout", final_error=reason)
+        if not initial_finished:
+            stop, error = "timeout", rescue["final_error"]
+    except asyncio.CancelledError:
+        stop, error = "cancelled", "运行已取消，用量可能不完整"
+        rescue.update(final_stop=stop, final_error=error)
     finally:
         seconds = monotonic() - started
         await conversation.close()
@@ -1195,6 +1333,7 @@ async def run_task(
             shutil.rmtree(base, ignore_errors=True)
 
     usage = conversation.total_usage
+    missing_expert_cost = int(_unknown_expert_cost(rescue))
     final_stop = rescue["final_stop"] or stop
     final_error = rescue["final_error"] if rescue["final_stop"] else error
     strict_passed = bool(passed and final_stop == "completed" and final_error is None)
@@ -1226,7 +1365,7 @@ async def run_task(
         "output_tokens": usage.output_tokens,
         "side_input_tokens": usage.side_input_tokens,
         "cache_reported": cache_hit_rate(usage) is not None,
-        "cost_usd": None if usage.missing_cost else round(usage.cost_usd, 6),
+        "cost_usd": None if usage.missing_cost or missing_expert_cost else round(usage.cost_usd, 6),
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
         "tool_error_codes": dict(sorted(tool_error_codes.items())),
@@ -1254,11 +1393,34 @@ async def run_task(
         "cloud_requests": cloud_meter["requests"],
         "cloud_request_bytes": cloud_meter["bytes"],
         "expert_provider": expert_provider,
+        "missing_expert_cost": missing_expert_cost,
         **rescue,
         "final_stop": final_stop,
         "final_error": final_error,
         **changes,
     }
+
+
+def _strict_pass(row: dict) -> bool:
+    return row.get(
+        "strict_passed",
+        bool(
+            row["passed"]
+            and row.get("final_stop", row.get("stop", "completed")) == "completed"
+            and not row.get("final_error", row.get("error"))
+        ),
+    )
+
+
+def _unknown_expert_cost(row: dict) -> bool:
+    return bool(
+        row.get("missing_expert_cost")
+        or (
+            row.get("expert_requests", 0) > 0
+            and row.get("expert_cost_usd") is None
+            and not row.get("expert_is_loopback")
+        )
+    )
 
 
 def summarize(rows: list[dict]) -> list[dict]:
@@ -1268,12 +1430,9 @@ def summarize(rows: list[dict]) -> list[dict]:
         mine = [r for r in rows if r["provider"] == provider]
         n = len(mine)
         tokens = sum(r["input_tokens"] for r in mine)
-        strict_count = sum(
-            r.get(
-                "strict_passed", bool(r["passed"] and r.get("stop", "completed") == "completed" and not r.get("error"))
-            )
-            for r in mine
-        )
+        strict_count = sum(_strict_pass(r) for r in mine)
+        unknown_cost_runs = sum(r["cost_usd"] is None or _unknown_expert_cost(r) for r in mine)
+        missing_expert_cost = sum(_unknown_expert_cost(r) for r in mine)
         out.append(
             {
                 "provider": provider,
@@ -1292,16 +1451,22 @@ def summarize(rows: list[dict]) -> list[dict]:
                     else None
                 ),
                 "mean_seconds": round(sum(r["seconds"] for r in mine) / n, 1),
-                "cost_usd": (
-                    round(sum(r["cost_usd"] for r in mine), 4) if all(r["cost_usd"] is not None for r in mine) else None
-                ),
+                "unknown_cost_runs": unknown_cost_runs,
+                "cost_usd": None if unknown_cost_runs else round(sum(r["cost_usd"] for r in mine), 4),
                 "errors": sum(r["error"] is not None for r in mine),
                 "no_progress_stops": sum(r.get("stop") == "no_progress" for r in mine),
                 "rescues": sum(r.get("rescue_trigger") is not None for r in mine),
                 "rescued_strict": sum(bool(r.get("rescue_trigger") and r.get("strict_passed")) for r in mine),
                 "expert_requests": sum(r.get("expert_requests", 0) for r in mine),
-                "expert_cost_usd": round(sum(r.get("expert_cost_usd") or 0.0 for r in mine), 6),
-                "outbound_bytes": sum(r.get("cloud_request_bytes", 0) + r.get("expert_request_bytes", 0) for r in mine),
+                "missing_expert_cost": missing_expert_cost,
+                "expert_cost_usd": None
+                if missing_expert_cost
+                else round(sum(r["expert_cost_usd"] for r in mine if r.get("expert_cost_usd") is not None), 6),
+                "outbound_bytes": sum(
+                    r.get("cloud_request_bytes", 0)
+                    + (0 if r.get("expert_is_loopback") else r.get("expert_request_bytes", 0))
+                    for r in mine
+                ),
             }
         )
     return out
@@ -1315,13 +1480,14 @@ def report(rows: list[dict]) -> str:
     """The results as Markdown: one summary line per provider, then each task's outcome per provider."""
     summary = summarize(rows)
     lines = [
-        "| Provider | 模型 | 通过 | 通过率 | 平均请求 | 平均输入 | 平均输出 | 缓存命中率 | 平均耗时 | 费用 | 出错 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Provider | 模型 | 严格通过 | 判定通过 | 严格通过率 | 平均请求 | 平均输入 | 平均输出 | 缓存命中率 | 平均耗时 | 费用 | 出错 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for s in summary:
-        cost = "—" if s["cost_usd"] is None else f"${s['cost_usd']:.4f}"
+        cost = f"未知（{s['unknown_cost_runs']} 次）" if s["cost_usd"] is None else f"${s['cost_usd']:.4f}"
         lines.append(
-            f"| {s['provider']} | {s['model']} | {s['passed']}/{s['attempts']} | {_percent(s['pass_rate'])}"
+            f"| {s['provider']} | {s['model']} | {s['strict_passed']}/{s['attempts']}"
+            f" | {s['passed']}/{s['attempts']} | {_percent(s['strict_pass_rate'])}"
             f" | {s['mean_requests']} | {s['mean_input_tokens']:,} | {s['mean_output_tokens']:,}"
             f" | {_percent(s['hit_rate'])} | {s['mean_seconds']} 秒 | {cost} | {s['errors']} |"
         )
@@ -1335,7 +1501,7 @@ def report(rows: list[dict]) -> str:
             if not attempts:
                 cells.append("—")
                 continue
-            passed = sum(r["passed"] for r in attempts)
+            passed = sum(_strict_pass(r) for r in attempts)
             requests = round(sum(r["requests"] for r in attempts) / len(attempts), 1)
             cells.append(f"{'✓' if passed == len(attempts) else '✗'} {passed}/{len(attempts)} · {requests} 次请求")
         lines.append(f"| {name} | {mine[0]['category']} | " + " | ".join(cells) + " |")
@@ -1386,6 +1552,7 @@ def build_run_fingerprint(
 ) -> tuple[dict[str, Any], str]:
     """Compute the complete isolated evaluation metadata and checkpoint identity digest."""
     opts = dict(options or {})
+    opts.setdefault("use_allowed_paths_hint", False)
     active_preset = opts.get("preset") or settings.preset
     effective_offline = bool(opts.get("offline")) or active_preset == LOCAL_SMALL_PRESET
     permission_mode = opts.get("permission_mode", "bypassPermissions")
@@ -1516,9 +1683,11 @@ async def evaluate(
     resume: bool = False,
     budget_usd: float | None = None,
     estimate_usd: float | None = None,
+    use_allowed_paths_hint: bool = False,
     **options,
 ) -> list[dict]:
     """Serial controlled tasks, checkpointed after every delivered attempt."""
+    options["use_allowed_paths_hint"] = use_allowed_paths_hint
     metadata, identity = build_run_fingerprint(
         settings,
         list(providers),
@@ -1546,7 +1715,7 @@ async def evaluate(
                 if (config.name, task.name, run) in completed:
                     continue
                 if budget_usd is not None and (
-                    any(r["cost_usd"] is None for r in rows)
+                    any(r["cost_usd"] is None or _unknown_expert_cost(r) for r in rows)
                     or sum(r["cost_usd"] for r in rows) + estimate_usd > budget_usd
                 ):
                     return rows
@@ -1570,6 +1739,9 @@ async def evaluate(
                 if row["stop"] == "cancelled":
                     return rows
     return rows
+
+
+run_suite = evaluate
 
 
 def main(argv=None):
@@ -1612,6 +1784,11 @@ def main(argv=None):
         help="启用单次专家救援的 Provider 名称；指向本机回环且无价格时作为同模型自咨询对照",
     )
     parser.add_argument(
+        "--use-allowed-paths-hint",
+        action="store_true",
+        help="允许专家咨询参考任务的可修改路径提示（默认关闭）",
+    )
+    parser.add_argument(
         "--handback-requests",
         type=int,
         default=DEFAULT_HANDBACK_REQUESTS,
@@ -1647,6 +1824,8 @@ def main(argv=None):
         parser.error("--repeat 至少为 1")
     if args.handback_requests < 1:
         parser.error("--handback-requests 至少为 1")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout 需为有限正数")
     model_metadata = {
         key: getattr(args, key)
         for key in ("model_version", "quantization", "backend", "template")
@@ -1669,6 +1848,7 @@ def main(argv=None):
                 finish_commands=tuple(args.finish_command),
                 model_metadata=model_metadata or None,
                 expert_provider=args.expert_provider,
+                use_allowed_paths_hint=args.use_allowed_paths_hint,
                 handback_requests=args.handback_requests,
                 no_progress=not args.disable_no_progress,
                 checkpoint=args.output,

@@ -19,6 +19,7 @@ DOCS = [
             "SECURITY.md",
             "docs/pypi.md",
             "docs/claude-code-patterns.md",
+            "docs/evaluations.en.md",
             "docs/usage.md",
             "docs/usage.en.md",
         )

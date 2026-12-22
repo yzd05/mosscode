@@ -1,9 +1,16 @@
 import copy
+import hashlib
 import json
+import runpy
+import sys
+from dataclasses import asdict
+from enum import StrEnum
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
-from evals.harbor.results import compatible, normalize_trial, paired_successes, parse_stream, summary
+from evals.harbor.results import compatible, estimate_cost, normalize_trial, paired_successes, parse_stream, summary
 from scripts.run_harbor_evals import BatchBudget, main, reject_credentials
 
 
@@ -54,6 +61,39 @@ def test_final_totals_include_auxiliary_calls_once_and_require_complete_cost(mis
     assert got["cost_usd"] == cost
 
 
+def test_cache_writes_are_part_of_total_input_and_priced_once():
+    from mosscode.catalog import ModelInfo
+    from mosscode.usage import parse_usage, request_cost
+
+    usage = parse_usage(
+        {"input_tokens": 5, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 2, "output_tokens": 7},
+        "anthropic-messages",
+    )
+    assert usage.input_tokens == 10
+    prices = {"input": 2, "cached_input": 1, "output": 4, "cache_write": 3}
+    model = ModelInfo("model", "provider", None, None, 2e-6, 4e-6, 1e-6, 3e-6, False)
+    counters = asdict(usage)
+    assert estimate_cost(counters, prices) == pytest.approx(request_cost(usage, model))
+    assert estimate_cost(counters, prices) == 47 / 1_000_000
+    for invalid in (None, -1, 8, True):
+        assert estimate_cost({**counters, "cache_write_tokens": invalid}, prices) is None
+    counters.pop("cache_write_tokens")
+    assert estimate_cost(counters, prices) is None
+    prices["cache_write"] = prices["input"]
+    assert estimate_cost(counters, prices) == 45 / 1_000_000
+    prices.pop("cache_write")
+    assert estimate_cost(counters, prices) == 45 / 1_000_000
+
+
+@pytest.mark.parametrize("price", [None, True, -1, float("inf"), float("nan"), "1"])
+def test_invalid_cache_write_price_is_rejected(tmp_path, price):
+    path = tmp_path / "prices.json"
+    data = {"source": "s", "date": "2026-11-16", "input": 1, "cached_input": 0, "output": 2, "cache_write": price}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        main(["run", "--series", "s", "--run-id", "r", "--install-only", "--prices", str(path)])
+
+
 def test_old_stream_cannot_prove_auxiliary_usage_or_accept_a_cost_subtotal():
     got = parse_stream(
         json.dumps(
@@ -95,6 +135,18 @@ def test_native_task_namespace_maps_to_the_frozen_plan():
     got = normalize_trial(raw, Path("result.json"), plan)
     assert got["task"] == "a" and got["native_task_name"] == "terminal-bench/a" and got["repeat"] == 1
     assert summary({"manifest": plan, "attempts": [got]}, "reference")["pass_rate"] == pytest.approx(1 / 6)
+
+
+def test_successful_judgement_on_timeout_is_not_a_strict_pass():
+    raw = trial()
+    raw["verifier_result"]["rewards"]["reward"] = 1
+    raw["agent_execution"]["finished_at"] = raw["finished_at"]
+    complete = normalize_trial(raw, Path("result.json"), manifest())
+    raw["exception_info"] = {"exception_type": "AgentTimeoutError"}
+    timeout = normalize_trial(raw, Path("result.json"), manifest())
+    assert complete["strict_passed"] and timeout["passed"] and not timeout["strict_passed"]
+    got = summary({"manifest": manifest(), "attempts": [complete, timeout]}, "reference")
+    assert (got["passed"], got["strict_passed"]) == (2, 1)
 
 
 def test_judgement_and_stop_are_separate_and_service_errors_keep_their_cost():
@@ -177,6 +229,111 @@ def test_install_preflight_has_no_model_budget(capsys):
     main(["run", "--series", "offline", "--run-id", "install", "--install-only"])
     plan = json.loads(capsys.readouterr().out)
     assert plan["mode"] == "install-only" and plan["estimated_usd"] == 0 and plan["budget_usd"] is None
+
+
+@pytest.fixture
+def installed_agent(monkeypatch):
+    class Format(StrEnum):
+        OPENAI_CHAT_COMPLETIONS = "openai_chat_completions"
+        OPENAI_RESPONSES = "openai_responses"
+
+    class Base:
+        def __init__(self, logs_dir, *, model_api_format):
+            self.logs_dir = logs_dir
+            self.environment_logs_dir = "/logs"
+            self.mcp_servers = self.skills_dir = None
+            self._parsed_model_name = "model"
+            self.model_connection = SimpleNamespace(
+                model_api_format=Format(model_api_format),
+                provider="deepseek",
+                api_key_destination_name=None,
+                resolved_base_url="https://example.invalid",
+                api_key="offline-test-key",
+            )
+            self.exec_as_root = AsyncMock()
+            self.exec_as_agent = AsyncMock()
+            self.ensure_system_dependencies = AsyncMock()
+
+    modules = {
+        "agents.agent_auth_resolution": SimpleNamespace(
+            ModelConnectionSpec=SimpleNamespace, ProviderAccess=SimpleNamespace
+        ),
+        "agents.capabilities": SimpleNamespace(AgentCapabilities=SimpleNamespace),
+        "agents.installed.base": SimpleNamespace(
+            BaseInstalledAgent=Base,
+            ApiError=RuntimeError,
+            NetworkConnectionError=OSError,
+            NonZeroAgentExitCodeError=RuntimeError,
+        ),
+        "models.model_api_format": SimpleNamespace(ModelApiFormat=Format),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, f"harbor.{name}", module)
+    path = Path(__file__).parents[1] / "evals/harbor/mosscode_agent.py"
+    return runpy.run_path(str(path))["MossCodeAgent"]
+
+
+@pytest.mark.parametrize(
+    "api_format, protocol, destination, static",
+    [
+        ("openai-responses", "openai-responses", "OPENAI_API_KEY", True),
+        ("openai_responses", "openai-responses", "OPENAI_API_KEY", True),
+        ("openai_chat_completions", "openai-chat-completions", "DEEPSEEK_API_KEY", False),
+    ],
+)
+async def test_installed_agent_protocol_credentials_and_bootstrap(
+    installed_agent, tmp_path, api_format, protocol, destination, static
+):
+    wheel = tmp_path / "agent.whl"
+    wheel.write_bytes(b"wheel")
+    record = {"wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(), "revision": "test"}
+    wheel.with_suffix(".json").write_text(json.dumps(record), encoding="utf-8")
+    uv, ca = tmp_path / "uv", tmp_path / "ca.pem"
+    uv.write_bytes(b"uv")
+    ca.write_bytes(b"ca")
+    item = installed_agent(
+        tmp_path / "logs",
+        wheel=wheel,
+        model_api_format=api_format,
+        uv_binary=uv if static else None,
+        ca_bundle=str(ca) if static else None,
+    )
+    assert api_format.replace("-", "_") in item.MODEL_CONNECTION.supported_api_formats
+    assert destination in item.MODEL_CONNECTION.agent_provider_access.api_key_candidate_names
+    uploads = {}
+
+    async def upload(source, target):
+        uploads[target] = source.read_bytes()
+
+    async def download(source, target):
+        if source.endswith("moss.jsonl"):
+            target.write_text('{"type":"result","subtype":"completed"}', encoding="utf-8")
+
+    environment = SimpleNamespace(upload_file=upload, download_file=download)
+    await item.install(environment)
+    await item.configure(environment)
+    config = uploads["/installed-agent/mosscode/config.json"]
+    provider = json.loads(config)["providers"][0]
+    assert provider["protocol"] == protocol and provider["api_key_env"] == destination
+    assert item.model_connection.api_key.encode() not in config
+    await item.run("Fix it", environment, SimpleNamespace(metadata=None))
+    commands = [call.args[1] for call in item.exec_as_root.await_args_list]
+    env = item.exec_as_agent.await_args.kwargs["env"]
+    assert env[destination] == item.model_connection.api_key
+    if static:
+        item.ensure_system_dependencies.assert_not_awaited()
+        assert not any("curl" in cmd or "astral.sh" in cmd for cmd in commands)
+        assert "chmod +x /installed-agent/mosscode/bin/uv" in commands
+        assert uploads["/installed-agent/mosscode/bin/uv"] == b"uv"
+        assert "mkdir -p /etc/ssl/certs" in commands
+        assert env["SSL_CERT_FILE"] == env["REQUESTS_CA_BUNDLE"] == "/etc/ssl/certs/ca-certificates.crt"
+        assert uploads[env["SSL_CERT_FILE"]] == b"ca"
+    else:
+        item.ensure_system_dependencies.assert_awaited_once_with(environment, ("curl", "ca_certificates"))
+        assert any("curl" in cmd and "astral.sh" in cmd for cmd in commands)
+        assert "SSL_CERT_FILE" not in env and "REQUESTS_CA_BUNDLE" not in env
+    item.model_connection.api_key_destination_name = "RESOLVED_API_KEY"
+    assert item._api_key_env_name() == "RESOLVED_API_KEY"
 
 
 def test_frozen_baseline_matches_the_checked_in_evaluation_inputs():

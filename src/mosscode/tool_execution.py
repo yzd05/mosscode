@@ -21,7 +21,8 @@ def _group(call, registry: ToolRegistry) -> str | None:
 
 
 def partition_calls(calls, registry: ToolRegistry, concurrency: int = 4):
-    batch, kind = [], None
+    batch: list[int] = []
+    kind: str | None = None
     for index, call in enumerate(calls):
         group = _group(call, registry)
         if batch and (group != kind or len(batch) == concurrency):
@@ -45,8 +46,8 @@ async def execute_batch(
     steer: Callable[[], bool] | None = None,
 ):
     calls = message.tool_calls
-    results = [None] * len(calls)
-    jobs: dict[int, asyncio.Task] = {}
+    results: list[ToolResult | None] = [None] * len(calls)
+    jobs: dict[int, asyncio.Task[ToolResult]] = {}
     started = {}
     approval_job = None
     position = len(history)
@@ -114,8 +115,8 @@ async def execute_batch(
                 results[index] = ToolResult(
                     calls[index].id, calls[index].name, "工具执行出现内部错误。", True, "internal_error"
                 )
-        for index, result in enumerate(results):
-            if result is None:
+        for index, existing_result in enumerate(results):
+            if existing_result is None:
                 results[index] = ToolResult(
                     calls[index].id, calls[index].name, "本轮已停止；此调用未执行。", True, "not_executed"
                 )
