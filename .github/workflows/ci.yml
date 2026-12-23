@@ -109,7 +109,16 @@ jobs:
               sudo apt-get install -y ripgrep bubblewrap
               sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
               ;;
-            macOS) brew install ripgrep ;;
+            macOS)
+              if ! command -v rg >/dev/null 2>&1; then
+                target=$([ "$(uname -m)" = "arm64" ] && echo "aarch64-apple-darwin" || echo "x86_64-apple-darwin")
+                mkdir -p "$HOME/.local/bin"
+                curl --retry 3 -fsSL "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-${target}.tar.gz" \
+                  | tar -xz -f - -C "$HOME/.local/bin" --strip-components=1 "ripgrep-14.1.1-${target}/rg"
+                echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+                export PATH="$HOME/.local/bin:$PATH"
+              fi
+              ;;
             Windows) choco install ripgrep -y --no-progress ;;
           esac
           rg --version
