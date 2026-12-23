@@ -115,6 +115,11 @@ def summarize_group(group_name: str, runs: list[dict[str, Any]]) -> dict[str, An
     attempts = len(all_rows)
     strict_passes = sum(1 for r in all_rows if r["strict_passed"])
     raw_passes = sum(1 for r in all_rows if r["passed"])
+    strict_patches = [
+        r
+        for r in all_rows
+        if r.get("patch_applied") is True and not r.get("rolled_back") and bool(r.get("strict_passed"))
+    ]
     per_seed_strict = [sum(1 for r in run["rows"] if r["strict_passed"]) for run in ordered_runs]
 
     outbound_bytes = sum(
@@ -180,11 +185,8 @@ def summarize_group(group_name: str, runs: list[dict[str, Any]]) -> dict[str, An
             "patch_applied": sum(1 for r in all_rows if r.get("patch_applied") is True),
             "verify_zero": sum(1 for r in all_rows if r.get("verify_exit") == 0),
             "verify_and_strict": sum(1 for r in all_rows if r.get("verify_exit") == 0 and r.get("strict_passed")),
-            "patch_and_strict": sum(
-                1
-                for r in all_rows
-                if r.get("patch_applied") is True and not r.get("rolled_back") and r.get("strict_passed")
-            ),
+            "patch_and_strict": len(strict_patches),
+            "direct_no_handback_strict": sum(1 for r in strict_patches if int(r.get("handback_requests") or 0) == 0),
             "rolled_back": sum(1 for r in all_rows if r.get("rolled_back") is True),
             "rescued_strict": sum(
                 1 for r in all_rows if r.get("rescue_trigger") is not None and r.get("strict_passed")

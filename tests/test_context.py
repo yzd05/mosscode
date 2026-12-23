@@ -1334,6 +1334,17 @@ async def test_emergency_clear_relieves_send_limit_on_follow_up_turn_with_bulky_
     await conv.close()
 
 
+def test_every_small_local_window_accepts_the_full_legacy_threshold_range():
+    for window in range(16_000, 49_000):
+        upper = window - max(2_048, window // 8) - window // 10
+        for threshold in (6_000, upper):
+            budget = ContextBudget.for_provider(window, 2_048, threshold, local=True)
+            assert (budget.min_threshold, budget.window_threshold) == (6_000, upper), window
+            assert budget.problem() is None, window
+            assert budget.auto_threshold == threshold
+        assert ContextBudget.for_provider(window, 2_048, upper + 1, local=True).problem() is not None
+
+
 def test_local_budget_thresholds_scale_monotonically_across_49k_boundary():
     windows = [16_384, 32_768, 48_998, 48_999, 49_000, 49_001, 49_152, 65_536, 131_072, 160_000]
     budgets = [ContextBudget.for_provider(w, 2_048, local=True) for w in windows]
@@ -1345,7 +1356,7 @@ def test_local_budget_thresholds_scale_monotonically_across_49k_boundary():
         assert later.send_input_limit >= earlier.send_input_limit
     b_48999 = ContextBudget.for_provider(48_999, 2_048, local=True)
     b_49000 = ContextBudget.for_provider(49_000, 2_048, local=True)
-    assert 0 <= b_49000.auto_threshold - b_48999.auto_threshold <= 2
+    assert 0 <= b_49000.auto_threshold - b_48999.auto_threshold <= 1
     b_160k = ContextBudget.for_provider(160_000, 16_384, local=True)
     cloud_160k = ContextBudget.for_provider(160_000, 16_384, local=False)
     assert b_160k.auto_threshold == cloud_160k.auto_threshold
@@ -1379,5 +1390,10 @@ def test_local_32k_min_threshold_compatibility_and_omitted_output_continuity(tmp
     cfg_48999 = load_loopback(48_999)
     cfg_49000 = load_loopback(49_000)
     assert (cfg_48999.max_output_tokens, cfg_49000.max_output_tokens) == (6_124, 6_125)
-    assert 0 <= cfg_49000.budget().auto_threshold - cfg_48999.budget().auto_threshold <= 2
+    before, after = cfg_48999.budget(), cfg_49000.budget()
+    assert 0 <= after.auto_threshold - before.auto_threshold <= 1
+    assert before.summary_output_tokens == after.summary_output_tokens == 3_062
+    assert before.send_margin == after.send_margin == 4_900
+    assert (before.summary_input_limit, after.summary_input_limit) == (41_037, 41_038)
+    assert load_loopback(65_536).budget().summary_output_tokens == 4_096
     assert load_loopback(131_072).max_output_tokens == 16_384

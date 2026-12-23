@@ -8,9 +8,10 @@ import json
 import math
 import os
 import re
+import stat
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -29,7 +30,17 @@ from .providers import create_provider
 from .redaction import is_loopback_url, redact
 from .tool_core import Decision, ToolFailure, ToolRegistry, file_io
 from .tools.diffing import unified_diff
-from .tools.files import EditFile, EditItem, EditParams, _syntax_diagnostic, atomic_write, read_text
+from .tools.files import (
+    EditFile,
+    EditItem,
+    EditParams,
+    WriteGuard,
+    _syntax_diagnostic,
+    atomic_write,
+    decode_text,
+    file_write_lock,
+    same_file,
+)
 from .usage import request_cost
 from .user_command import CommandRun, run_user_command
 
@@ -70,13 +81,23 @@ class PatchHunk:
 class FilePatch:
     path: Path
     display: str
-    before: str
-    after: str
+    sources: tuple[str, ...]
+    before_bytes: bytes
+    after_bytes: bytes
+    metadata: os.stat_result
     diff: str
     matches: int
     params: EditParams
     added: int = 0
     removed: int = 0
+
+    @property
+    def before(self) -> str:
+        return self.before_bytes.decode("utf-8")
+
+    @property
+    def after(self) -> str:
+        return self.after_bytes.decode("utf-8")
 
 
 @dataclass(frozen=True)
@@ -551,6 +572,24 @@ def _check_edit_permission(registry: ToolRegistry, edit_tool: EditFile, params: 
     return decision if decision.action == "deny" else None
 
 
+def _patch_snapshot(tool: EditFile, path: Path, sources: tuple[str, ...]) -> tuple[bytes, os.stat_result]:
+    if any(tool.path(source) != path for source in sources):
+        raise ToolFailure("target_changed", "目标路径已变化。")
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ToolFailure("target_changed", "目标必须是普通文件。")
+    content = path.read_bytes()
+    after = path.lstat()
+    if (
+        not same_file(before, after)
+        or before.st_mtime_ns != after.st_mtime_ns
+        or len(content) != after.st_size
+        or path.resolve(strict=True) != path
+    ):
+        raise ToolFailure("target_changed", "读取时目标文件已变化。")
+    return content, after
+
+
 def inspect_patch(registry: ToolRegistry | None, text: str) -> PatchPlan:
     """Validate structured SEARCH/REPLACE blocks purely in memory without touching files on disk."""
     hunks, parse_error = parse_patch(text)
@@ -600,7 +639,9 @@ def inspect_patch(registry: ToolRegistry | None, text: str) -> PatchPlan:
         if path.is_dir():
             return PatchPlan(False, True, code="is_directory", reason=f"{display}：目标是目录，不能作为文本文件编辑。")
         try:
-            before = read_text(path)
+            sources = tuple(dict.fromkeys(h.path for h in file_hunks))
+            before_bytes, metadata = _patch_snapshot(edit_tool, path, sources)
+            before = decode_text(before_bytes)
         except UnicodeError:
             return PatchPlan(False, True, code="encoding_error", reason=f"{display}：文件不是 UTF-8 文本。")
         except ToolFailure as exc:
@@ -625,11 +666,144 @@ def inspect_patch(registry: ToolRegistry | None, text: str) -> PatchPlan:
 
         diff = unified_diff(before, after, display)
         added, removed = _diff_counts(diff)
-        changes.append(FilePatch(path, display, before, after, diff, count, params, added, removed))
+        changes.append(
+            FilePatch(
+                path,
+                display,
+                sources,
+                before_bytes,
+                after.encode("utf-8"),
+                metadata,
+                diff,
+                count,
+                params,
+                added,
+                removed,
+            )
+        )
         if diff:
             diffs.append(diff)
 
     return PatchPlan(True, True, tuple(changes), "\n".join(diffs))
+
+
+@dataclass
+class _PatchTransaction:
+    registry: ToolRegistry
+    tool: EditFile
+    undo: bool = False
+    written: list[FilePatch] = field(default_factory=list)
+
+    def _authorize(self, change: FilePatch) -> None:
+        if self.registry.get("edit_file") is not self.tool or "edit_file" in self.registry.forbidden:
+            raise ToolFailure("edit_unavailable", "当前会话未启用文件编辑工具。")
+        denied = _check_edit_permission(self.registry, self.tool, change.params)
+        if denied is not None:
+            raise ToolFailure(denied.code, f"{change.display}：{denied.reason}")
+
+    def _check(self, change: FilePatch, undo: bool) -> None:
+        self._authorize(change)
+        stale_code = "stale_rollback" if undo else "stale_preview"
+        try:
+            content, metadata = _patch_snapshot(self.tool, change.path, change.sources)
+        except (OSError, ToolFailure) as exc:
+            raise ToolFailure(
+                stale_code, f"{change.display}：无法确认原目标文件，未覆盖。", dirty_files=(change.display,)
+            ) from exc
+        expected = change.after_bytes if undo else change.before_bytes
+        if content != expected or not same_file(change.metadata, metadata):
+            raise ToolFailure(
+                stale_code,
+                f"{change.display}：文件已被其他操作修改，未覆盖。请检查工作区。",
+                dirty_files=(change.display,),
+            )
+
+    def _write(self, change: FilePatch, *, undo: bool, checkpoint: bool = False) -> FilePatch:
+        def validate() -> None:
+            self._check(change, undo)
+
+        def check_restore_path() -> None:
+            self._authorize(change)
+            if any(self.tool.path(source) != change.path for source in change.sources):
+                raise ToolFailure("target_changed", "目标路径已变化。")
+
+        with file_write_lock(change.path):
+            validate()
+            if checkpoint:
+                self.tool._before_write(change.path)
+            content = change.before_bytes if undo else change.after_bytes
+            guard = WriteGuard(
+                change.display,
+                change.after_bytes if undo else change.before_bytes,
+                change.metadata,
+                validate,
+                check_restore_path,
+                "stale_rollback" if undo else "stale_preview",
+            )
+            metadata = atomic_write(change.path, content, guard=guard)
+            return replace(change, metadata=metadata)
+
+    def _record(self, change: FilePatch) -> None:
+        self.tool.state.record(change.path, (change.metadata.st_mtime_ns, change.metadata.st_size))
+
+    def compensate(self, cause: BaseException) -> None:
+        dirty = list(cause.details.get("dirty_files", ())) if isinstance(cause, ToolFailure) else []
+        recovery = list(cause.details.get("recovery_files", ())) if isinstance(cause, ToolFailure) else []
+        while self.written:
+            change = self.written.pop()
+            try:
+                restored = self._write(change, undo=not self.undo)
+                self._record(restored)
+            except (OSError, ToolFailure) as exc:
+                if isinstance(exc, ToolFailure):
+                    recovery.extend(exc.details.get("recovery_files", ()))
+                self.tool.state.forget(change.path)
+                dirty.append(change.display)
+        if dirty:
+            conflicts = tuple(dict.fromkeys(dirty))
+            action = "回滚" if self.undo else "写入"
+            copies = f"已保留副本：{', '.join(recovery)}。" if recovery else ""
+            failure = ToolFailure(
+                "partial_rollback_unrecovered" if self.undo else "partial_write_unrecovered",
+                f"补丁{action}中断（{cause}），请检查以下冲突或未恢复的文件：{', '.join(conflicts)}。{copies}",
+                dirty_files=conflicts,
+                recovery_files=tuple(recovery),
+            )
+            if isinstance(cause, (TimeoutError, asyncio.CancelledError)):
+                raise failure from None
+            raise failure from cause
+
+    def run(self, changes: tuple[FilePatch, ...], checkpoint_label: str | None = None) -> None:
+        for change in changes:
+            self._check(change, self.undo)
+        checkpoints = self.tool.checkpoints
+        if checkpoint_label is not None and checkpoints is not None and checkpoints.turn is None:
+            checkpoints.begin(f"{checkpoint_label}:{uuid4().hex[:8]}")
+        try:
+            for change in changes:
+                updated = self._write(change, undo=self.undo, checkpoint=not self.undo)
+                self.written.append(updated)
+                self._record(updated)
+            for updated in self.written:
+                self._check(updated, not self.undo)
+        except (Exception, asyncio.CancelledError) as exc:
+            if self.written or isinstance(exc, ToolFailure) and exc.details.get("recovery_files"):
+                try:
+                    self.compensate(exc)
+                except ToolFailure as failure:
+                    if isinstance(exc, (TimeoutError, asyncio.CancelledError)):
+                        raise exc from failure
+                    raise
+                if isinstance(exc, (TimeoutError, asyncio.CancelledError)) and not self.undo:
+                    raise exc from _reverted_patch()
+            if isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
+                code = "rollback_failed" if self.undo else "write_failed"
+                raise ToolFailure(code, f"补丁操作失败，已撤回本次修改：{exc}") from exc
+            raise
+
+
+def _reverted_patch() -> ToolFailure:
+    return ToolFailure("patch_reverted", "操作中断，已撤回补丁。", rolled_back=True)
 
 
 async def apply_patch(
@@ -638,7 +812,6 @@ async def apply_patch(
     *,
     checkpoint_label: str = "/expert",
 ) -> AppliedPatch:
-    """Atomically apply an already-inspected PatchPlan after re-verifying permissions, hooks, and disk contents."""
     if not plan.ok or not plan.changes:
         raise ToolFailure(plan.code or "invalid_patch", plan.reason or "没有可应用的有效补丁。")
     if registry is None:
@@ -672,123 +845,67 @@ async def apply_patch(
                 raise ToolFailure("hook_rejected", f"{change.display}：{outcome.rejection[1]}")
         operations.append((change, raw, operation))
 
-    def write_all() -> None:
-        for change in plan.changes:
-            resolved = edit_tool.path(change.display)
-            if resolved != change.path or not change.path.is_file():
-                raise ToolFailure("target_changed", f"{change.display}：目标路径在预览后发生变化，未写入。")
-            current = read_text(change.path)
-            if current != change.before:
-                raise ToolFailure("stale_preview", f"{change.display}：文件在预览后已被改动，请重新获取或核对补丁。")
-
-        if edit_tool.checkpoints is not None and edit_tool.checkpoints.turn is None:
-            edit_tool.checkpoints.begin(f"{checkpoint_label}:{uuid4().hex[:8]}")
-
-        written: list[FilePatch] = []
-        try:
-            for change in plan.changes:
-                edit_tool._before_write(change.path)
-                atomic_write(change.path, change.after)
-                written.append(change)
-                edit_tool.state.record(change.path)
-        except Exception as exc:
-            dirty_files: list[str] = []
-            for prev in reversed(written):
-                try:
-                    resolved = edit_tool.path(prev.display)
-                    if resolved != prev.path or not prev.path.is_file() or read_text(prev.path) != prev.after:
-                        dirty_files.append(prev.display)
-                        continue
-                    atomic_write(prev.path, prev.before)
-                    edit_tool.state.record(prev.path)
-                except (OSError, ToolFailure):
-                    dirty_files.append(prev.display)
-            if dirty_files:
-                raise ToolFailure(
-                    "partial_write_unrecovered",
-                    f"补丁写入中断（{exc}），且以下文件未能自动恢复原状：{', '.join(dirty_files)}。请检查工作区或使用 git 恢复。",
-                    dirty_files=tuple(dirty_files),
-                ) from exc
-            if isinstance(exc, OSError):
-                raise ToolFailure("write_failed", f"写入补丁失败，已回滚：{exc}") from exc
-            raise
-
-    await file_io(write_all)
-
-    if hooks is not None and hooks.wants("post_tool_use"):
-        for change, raw, operation in operations:
-            result = ToolResult(
-                "expert",
-                "edit_file",
-                f"已修改 {change.display}：替换 {change.matches} 处。",
-                details={"path": str(change.path), "matches": change.matches, "diff": change.diff},
-            )
-            event = hooks.make_tool_event(
-                "post_tool_use",
-                registry.agent,
-                "edit_file",
-                raw,
-                operation,
-                edit_tool.root,
-                result,
-                agent_type=registry.agent_type,
-                worktree=registry.worktree,
-                nested=registry.nested,
-            )
-            await hooks.fire(event)
-
-    return AppliedPatch(plan.changes, plan.diff)
+    transaction = _PatchTransaction(registry, edit_tool)
+    try:
+        await asyncio.sleep(0)
+        await file_io(transaction.run, plan.changes, checkpoint_label)
+        if hooks is not None and hooks.wants("post_tool_use"):
+            for change, raw, operation in operations:
+                result = ToolResult(
+                    "expert",
+                    "edit_file",
+                    f"已修改 {change.display}：替换 {change.matches} 处。",
+                    details={"path": str(change.path), "matches": change.matches, "diff": change.diff},
+                )
+                event = hooks.make_tool_event(
+                    "post_tool_use",
+                    registry.agent,
+                    "edit_file",
+                    raw,
+                    operation,
+                    edit_tool.root,
+                    result,
+                    agent_type=registry.agent_type,
+                    worktree=registry.worktree,
+                    nested=registry.nested,
+                )
+                await hooks.fire(event)
+        await asyncio.sleep(0)
+    except (Exception, asyncio.CancelledError) as exc:
+        if transaction.written:
+            try:
+                await file_io(transaction.compensate, exc)
+            except ToolFailure as failure:
+                if isinstance(exc, (TimeoutError, asyncio.CancelledError)):
+                    raise exc from failure
+                raise
+            if isinstance(exc, (TimeoutError, asyncio.CancelledError)):
+                raise exc from _reverted_patch()
+        raise
+    return AppliedPatch(tuple(transaction.written), plan.diff)
 
 
-async def rollback_patch(registry: ToolRegistry | None, applied: AppliedPatch) -> None:
-    """Restore every touched file to its pre-apply snapshot if untouched since apply."""
+async def rollback_patch(
+    registry: ToolRegistry | None, applied: AppliedPatch, *, interrupted: bool = False
+) -> PatchPlan | None:
     if registry is None:
         raise ToolFailure("no_registry", "当前会话未挂载工具注册表。")
     edit_tool = registry.get("edit_file")
     if not isinstance(edit_tool, EditFile) or "edit_file" in registry.forbidden:
         raise ToolFailure("edit_unavailable", "当前会话未启用文件编辑工具。")
 
-    for change in applied.changes:
-        denied = _check_edit_permission(registry, edit_tool, change.params)
-        if denied is not None:
-            raise ToolFailure(denied.code, f"{change.display}：{denied.reason}")
-
-    def restore_all() -> None:
-        for change in applied.changes:
-            resolved = edit_tool.path(change.display)
-            if resolved != change.path or not change.path.is_file():
-                raise ToolFailure("target_changed", f"{change.display}：目标路径已变化，无法自动回滚。")
-            current = read_text(change.path)
-            if current != change.after:
-                raise ToolFailure("stale_rollback", f"{change.display}：应用补丁后文件又发生了其他修改，未覆盖。")
-
-        restored: list[FilePatch] = []
-        try:
-            for change in reversed(applied.changes):
-                atomic_write(change.path, change.before)
-                restored.append(change)
-                edit_tool.state.record(change.path)
-        except Exception as exc:
-            dirty_files: list[str] = []
-            for prev in reversed(restored):
-                try:
-                    resolved = edit_tool.path(prev.display)
-                    if resolved != prev.path or not prev.path.is_file() or read_text(prev.path) != prev.before:
-                        dirty_files.append(prev.display)
-                        continue
-                    atomic_write(prev.path, prev.after)
-                    edit_tool.state.record(prev.path)
-                except (OSError, ToolFailure):
-                    dirty_files.append(prev.display)
-            if dirty_files:
-                raise ToolFailure(
-                    "partial_rollback_unrecovered",
-                    f"回滚补丁中断（{exc}），且以下文件处于部分恢复状态：{', '.join(dirty_files)}。",
-                    dirty_files=tuple(dirty_files),
-                ) from exc
-            raise
-
-    await file_io(restore_all)
+    transaction = _PatchTransaction(registry, edit_tool, undo=not interrupted)
+    try:
+        if interrupted:
+            transaction.written.extend(applied.changes)
+            await file_io(transaction.compensate, ToolFailure("interrupted", "复验中断"))
+            return None
+        await file_io(transaction.run, tuple(reversed(applied.changes)))
+        return PatchPlan(True, True, tuple(reversed(transaction.written)), applied.diff)
+    except asyncio.CancelledError as exc:
+        if exc.__cause__ is None and (interrupted or transaction.written):
+            raise exc from _reverted_patch()
+        raise
 
 
 async def verify_patch(command: str, registry: ToolRegistry | None) -> CommandRun:

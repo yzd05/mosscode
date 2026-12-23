@@ -2,8 +2,12 @@
 
 import asyncio
 import json
+import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2
 import openai
@@ -317,6 +321,7 @@ async def test_structured_patch_preview_apply_verify_and_rollback_in_tui(wire, t
         await pilot.press("ctrl+z")
         await _wait_phase(screen, pilot, "result")
         assert target.read_text(encoding="utf-8") == original
+        assert os.path.samestat(screen.advice.patch.changes[0].metadata, target.stat())
 
         # Re-apply and close with Esc: patch stays applied without invoking the local LLM.
         await pilot.press("ctrl+a")
@@ -465,11 +470,11 @@ async def test_partial_patch_failure_reports_unrecovered_files(tmp_path, monkeyp
     write = expert.atomic_write
     attempts = []
 
-    def fail_after_first(path, content):
+    def fail_after_first(path, content, **options):
         attempts.append(path.name)
         if len(attempts) > 1:
             raise OSError("disk full")
-        write(path, content)
+        return write(path, content, **options)
 
     monkeypatch.setattr(expert, "atomic_write", fail_after_first)
     with pytest.raises(ToolFailure, match="disk full") as error:
@@ -503,12 +508,12 @@ async def test_partial_patch_compensation_does_not_clobber_concurrent_external_e
     write = expert.atomic_write
     attempts = []
 
-    def fail_second_after_external_edit(path, content):
+    def fail_second_after_external_edit(path, content, **options):
         attempts.append(path.name)
         if len(attempts) == 2:
             (tmp_path / touched).write_text("x = 99\n", encoding="utf-8")
             raise OSError("disk full")
-        write(path, content)
+        return write(path, content, **options)
 
     monkeypatch.setattr(expert, "atomic_write", fail_second_after_external_edit)
     with pytest.raises(ToolFailure, match="disk full") as error:
@@ -519,6 +524,221 @@ async def test_partial_patch_compensation_does_not_clobber_concurrent_external_e
     assert error.value.code == code
     assert error.value.details["dirty_files"] == (touched,)
     assert (tmp_path / touched).read_text(encoding="utf-8") == "x = 99\n"
+
+
+@pytest.mark.parametrize("undo", [False, True])
+@pytest.mark.parametrize("conflict", ["next", "both", "binary", "compensation"])
+async def test_staged_patch_rechecks_each_target_and_protects_concurrent_saves(tmp_path, monkeypatch, undo, conflict):
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    files = [tmp_path / name for name in ("a.py", "b.py")]
+    for path in files:
+        path.write_bytes(b"x = 1\r\ny = 2\n")
+    plan = inspect_patch(registry, "\n".join(_patch_block(f.name, "x = 1", "x = 2") for f in files))
+    assert plan.ok
+    old, new = b"x = 1\r\ny = 2\n", b"x = 2\r\ny = 2\n"
+    assert all((c.before_bytes, c.after_bytes) == (old, new) for c in plan.changes)
+    applied = await apply_patch(registry, plan) if undo else None
+    first, second = reversed(files) if undo else files
+    original, written = (new, old) if undo else (old, new)
+    binary = b"\xff\xfe\x00"
+    external = b"x = 99\n"
+    staged = 0
+    chmod = os.chmod
+
+    def during_stage(path, mode, **options):
+        nonlocal staged
+        chmod(path, mode, **options)
+        if isinstance(path, int) or Path(path).parent != tmp_path or not Path(path).name.startswith(".mosscode-"):
+            return
+        staged += 1
+        if staged == 2:
+            assert first.read_bytes() == written
+            if conflict in ("next", "both"):
+                editor.submit(second.write_bytes, external).result(timeout=5)
+            if conflict in ("binary", "both"):
+                editor.submit(first.write_bytes, binary).result(timeout=5)
+            if conflict in ("binary", "compensation"):
+                raise OSError("disk full")
+        if staged == 3 and conflict == "compensation":
+            editor.submit(first.write_bytes, binary).result(timeout=5)
+
+    with ThreadPoolExecutor(max_workers=1) as editor:
+        monkeypatch.setattr(os, "chmod", during_stage)
+        with pytest.raises(ToolFailure) as failure:
+            if applied is None:
+                await apply_patch(registry, plan)
+            else:
+                await rollback_patch(registry, applied)
+    assert failure.value.code == ("partial_rollback_unrecovered" if undo else "partial_write_unrecovered")
+    dirty = {second.name} if conflict in ("next", "both") else set()
+    if conflict != "next":
+        dirty.add(first.name)
+    assert set(failure.value.details["dirty_files"]) == dirty
+    assert first.read_bytes() == (original if conflict == "next" else binary)
+    assert second.read_bytes() == (external if conflict in ("next", "both") else original)
+    assert not list(tmp_path.glob(".mosscode-*"))
+
+
+@pytest.mark.parametrize("undo", [False, True])
+@pytest.mark.parametrize("compensating", [False, True])
+@pytest.mark.parametrize("replace_inode", [False, True])
+async def test_save_after_final_validation_survives_real_file_exchange(
+    tmp_path, monkeypatch, undo, compensating, replace_inode
+):
+    from mosscode.tools import files
+
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    paths = [tmp_path / name for name in ("a.py", "b.py")]
+    for path in paths:
+        path.write_bytes(b"x = 1\n")
+    plan = inspect_patch(registry, "\n".join(_patch_block(f.name, "x = 1", "x = 2") for f in paths))
+    applied = await apply_patch(registry, plan) if undo else None
+    first, second = reversed(paths) if undo else paths
+    original = b"x = 2\n" if undo else b"x = 1\n"
+    external = b"\xff\xfe\x00" if compensating else b"x = 99\n"
+    exchange = files._exchange_files
+    calls = []
+
+    def save():
+        saved = tmp_path / "save" if replace_inode else first
+        saved.write_bytes(external)
+        if replace_inode:
+            saved.replace(first)
+
+    def interleave(staged, target):
+        calls.append(target)
+        if compensating and target == second:
+            raise OSError("disk full")
+        if len(calls) == (3 if compensating else 1):
+            assert target == first
+            editor.submit(save).result(timeout=5)
+        return exchange(staged, target)
+
+    with ThreadPoolExecutor(max_workers=1) as editor:
+        monkeypatch.setattr(files, "_exchange_files", interleave)
+        with pytest.raises(ToolFailure) as failure:
+            if applied is None:
+                await apply_patch(registry, plan)
+            else:
+                await rollback_patch(registry, applied)
+    if compensating:
+        assert failure.value.code == ("partial_rollback_unrecovered" if undo else "partial_write_unrecovered")
+        assert calls == [first, second, first, first]
+    else:
+        assert failure.value.code == ("stale_rollback" if undo else "stale_preview")
+        assert calls == [first, first]
+    assert failure.value.details["dirty_files"] == (first.name,)
+    assert first.read_bytes() == external and second.read_bytes() == original
+    assert not list(tmp_path.glob(".mosscode-*"))
+
+
+@pytest.mark.parametrize("undo", [False, True])
+async def test_two_external_saves_during_exchange_keep_latest_and_report_other_copy(tmp_path, monkeypatch, undo):
+    from mosscode.tools import files
+
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    target = tmp_path / "a.py"
+    target.write_bytes(b"x = 1\n")
+    plan = inspect_patch(registry, _patch_block(target.name, "x = 1", "x = 2"))
+    applied = await apply_patch(registry, plan) if undo else None
+    exchange = files._exchange_files
+    first, latest = b"\xff\xfe\x00", b"x = 99\n"
+
+    def interleave(staged, path):
+        editor.submit(path.write_bytes, first).result(timeout=5)
+        displaced = exchange(staged, path)
+        editor.submit(path.write_bytes, latest).result(timeout=5)
+        return displaced
+
+    with ThreadPoolExecutor(max_workers=1) as editor:
+        monkeypatch.setattr(files, "_exchange_files", interleave)
+        with pytest.raises(ToolFailure) as failure:
+            if applied is None:
+                await apply_patch(registry, plan)
+            else:
+                await rollback_patch(registry, applied)
+    assert failure.value.code == ("partial_rollback_unrecovered" if undo else "partial_write_unrecovered")
+    assert failure.value.details["dirty_files"] == (target.name,)
+    (preserved,) = failure.value.details["recovery_files"]
+    assert preserved in str(failure.value)
+    assert target.read_bytes() == latest
+    assert (tmp_path / preserved).read_bytes() == first
+    assert list(tmp_path.glob(".mosscode-*")) == [tmp_path / preserved]
+
+
+@pytest.mark.parametrize("undo", [False, True])
+@pytest.mark.parametrize("change", ["binary", "newline", "same_content_replacement"])
+async def test_first_conflicting_target_is_reported_without_writing(tmp_path, undo, change):
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    path = tmp_path / "a.py"
+    path.write_bytes(b"x = 1\r\n")
+    plan = inspect_patch(registry, _patch_block(path.name, "x = 1", "x = 2"))
+    applied = await apply_patch(registry, plan) if undo else None
+    if change == "same_content_replacement":
+        saved = tmp_path / "saved"
+        saved.write_bytes(path.read_bytes())
+        saved.replace(path)
+    else:
+        path.write_bytes(b"\xff\xfe\x00" if change == "binary" else path.read_bytes().replace(b"\r\n", b"\n"))
+    expected = path.read_bytes()
+    with pytest.raises(ToolFailure) as failure:
+        if applied is None:
+            await apply_patch(registry, plan)
+        else:
+            await rollback_patch(registry, applied)
+    assert failure.value.code == ("stale_rollback" if undo else "stale_preview")
+    assert failure.value.details["dirty_files"] == (path.name,)
+    assert path.read_bytes() == expected
+
+
+async def test_concurrent_registries_cannot_both_commit_the_same_preview(tmp_path):
+    path = tmp_path / "a.py"
+    path.write_bytes(b"x = 1\n")
+    registries = [
+        create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False) for _ in range(2)
+    ]
+    plans = [inspect_patch(reg, _patch_block(path.name, "x = 1", f"x = {n}")) for n, reg in enumerate(registries, 2)]
+    results = await asyncio.gather(
+        *(apply_patch(reg, plan) for reg, plan in zip(registries, plans)), return_exceptions=True
+    )
+    (failure,) = [result for result in results if isinstance(result, ToolFailure)]
+    assert failure.code == "stale_preview"
+    (winner,) = [result for result in results if not isinstance(result, Exception)]
+    assert path.read_bytes() == winner.changes[0].after_bytes
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_cancelled_post_hook_reverts_every_unchanged_file_and_reports_conflicts(tmp_path, conflict):
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    paths = [tmp_path / name for name in ("a.py", "b.py")]
+    for path in paths:
+        path.write_bytes(b"x = 1\r\n")
+    plan = inspect_patch(registry, "\n".join(_patch_block(f.name, "x = 1", "x = 2") for f in paths))
+
+    async def cancel_after_write(event):
+        assert all(path.read_bytes() == b"x = 2\r\n" for path in paths)
+        if conflict:
+            paths[-1].write_bytes(b"\xff\xfe\x00")
+        asyncio.current_task().cancel()
+        await asyncio.sleep(0)
+
+    registry.hooks = SimpleNamespace(
+        wants=lambda event: event == "post_tool_use",
+        make_tool_event=lambda *args, **kwargs: args[0],
+        fire=cancel_after_write,
+    )
+    with pytest.raises(asyncio.CancelledError) as cancelled:
+        await asyncio.create_task(apply_patch(registry, plan))
+    failure = cancelled.value.__cause__
+    assert isinstance(failure, ToolFailure)
+    assert paths[0].read_bytes() == b"x = 1\r\n"
+    if conflict:
+        assert failure.code == "partial_write_unrecovered"
+        assert failure.details["dirty_files"] == ("b.py",)
+        assert paths[1].read_bytes() == b"\xff\xfe\x00"
+    else:
+        assert failure.details["rolled_back"]
+        assert paths[1].read_bytes() == b"x = 1\r\n"
 
 
 @pytest.mark.parametrize(
@@ -540,7 +760,8 @@ def test_json_patch_preserves_value_types_and_ignores_formatting(tmp_path, befor
 
 
 @pytest.mark.parametrize("undo", [False, True])
-async def test_expert_screen_keeps_partial_failure_visible_until_closed(monkeypatch, tmp_path, undo):
+@pytest.mark.parametrize("stale", [False, True])
+async def test_expert_screen_keeps_patch_failure_visible_until_closed(monkeypatch, tmp_path, undo, stale):
     from unittest.mock import AsyncMock
 
     from mosscode.expert import Advice
@@ -553,6 +774,9 @@ async def test_expert_screen_keeps_partial_failure_visible_until_closed(monkeypa
     operation = "rollback_patch" if undo else "apply_patch"
     code = "partial_rollback_unrecovered" if undo else "partial_write_unrecovered"
     message = "disk full，未恢复 a.py，请检查工作区。"
+    if stale:
+        code = "stale_rollback" if undo else "stale_preview"
+        message = "a.py 已被修改，未覆盖。"
     failure = ToolFailure(code, message, dirty_files=("a.py",))
     monkeypatch.setattr(f"mosscode.tui_expert.{operation}", AsyncMock(side_effect=failure))
     app = app_for(registry=registry)
@@ -564,6 +788,8 @@ async def test_expert_screen_keeps_partial_failure_visible_until_closed(monkeypa
             await screen._undo()
         else:
             await screen._apply()
+        await pilot.press("ctrl+d", "ctrl+a", "ctrl+z", "ctrl+l")
+        await pilot.pause()
         info = str(screen.query_one("#expert-info", Static).render())
         assert message in info and "文件未修改" not in info
         assert screen.applied_note == message and screen.applied is applied

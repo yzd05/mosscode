@@ -476,6 +476,17 @@ def test_local_small_preset_rejects_missing_limits_remote_endpoints_8k_interacti
         ),
         (
             {
+                "name": "large-default-output",
+                "protocol": "openai-chat-completions",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "auth_type": "none",
+                "model": "qwen3-4b",
+                "context_window": 49_000,
+            },
+            "49000.*standard",
+        ),
+        (
+            {
                 "name": "default-output",
                 "protocol": "openai-chat-completions",
                 "base_url": "http://127.0.0.1:11434/v1",

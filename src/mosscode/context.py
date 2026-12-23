@@ -96,13 +96,14 @@ class ContextBudget:
     @property
     def _summary_reserve(self) -> int:
         if self._scaled_local:
-            return max(self.max_output_tokens, min(SUMMARY_RESERVE, max(2_048, (self.window + 7) // 8)))
+            return max(self.max_output_tokens, min(SUMMARY_RESERVE, max(2_048, self.window // 8)))
         return max(self.max_output_tokens, SUMMARY_RESERVE)
 
     @property
     def _auto_margin(self) -> int:
         if self._scaled_local:
-            return min(AUTO_MARGIN, max(1_536, self.window // 10))
+            margin_window = self.window if self.compact_mode else self.window - 1
+            return min(AUTO_MARGIN, max(1_536, margin_window // 10))
         return AUTO_MARGIN
 
     @property
@@ -138,10 +139,7 @@ class ContextBudget:
 
     @property
     def send_margin(self) -> int:
-        scaled = math.ceil(self.window * SEND_MARGIN_RATIO)
-        if self.compact_mode:
-            return scaled
-        return min(AUTO_MARGIN, scaled)
+        return min(AUTO_MARGIN, math.ceil(self.window * SEND_MARGIN_RATIO))
 
     @property
     def send_input_limit(self) -> int:
@@ -149,12 +147,10 @@ class ContextBudget:
 
     @property
     def summary_output_tokens(self) -> int:
-        if self.compact_mode:
-            target = max(LOCAL_SUMMARY_MAX_OUTPUT_TOKENS, self.window // 16)
-            return min(self.max_output_tokens, target) if self.max_output_tokens > 0 else target
-        if self.max_output_tokens > 0:
-            return min(self.max_output_tokens, SUMMARY_MAX_OUTPUT_TOKENS)
-        return SUMMARY_MAX_OUTPUT_TOKENS
+        target = SUMMARY_MAX_OUTPUT_TOKENS
+        if self._scaled_local:
+            target = min(target, max(LOCAL_SUMMARY_MAX_OUTPUT_TOKENS, self.window // 16))
+        return min(self.max_output_tokens, target) if self.max_output_tokens > 0 else target
 
     @property
     def summary_input_limit(self) -> int:

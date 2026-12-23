@@ -1,19 +1,26 @@
 import ast
 import difflib
 import functools
+import hashlib
 import json
 import os
+import stat
+import sys
 import tempfile
 import time
 import warnings
 from bisect import bisect_left
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from pydantic import Field, model_validator
 
 from ..credentials import placeholder_problem
 from ..failure_evidence import RecentModification, analyze_modification, diagnose_unmatched_edit
 from ..images import ImageError, image_ref, load_image, sniff, store_failure
+from ..paths import mosscode_home
 from .base import IMAGES, Params, Tool, ToolFailure, file_io, image_context
 from .diffing import unified_diff
 
@@ -124,12 +131,24 @@ class FileState:
             )
 
 
-def read_text(path: Path) -> str:
-    with path.open("r", encoding="utf-8", newline="") as stream:
-        text = stream.read()
+def decode_text(content: bytes) -> str:
+    text = content.decode("utf-8")
     if "\0" in text:
         raise ToolFailure("binary_file", "目标包含二进制内容，不能作为文本文件操作。")
     return text
+
+
+def read_text(path: Path) -> str:
+    return decode_text(path.read_bytes())
+
+
+def file_write_lock(path: Path):
+    from filelock import FileLock
+
+    key = hashlib.sha256(os.fsencode(os.path.normcase(path))).hexdigest()
+    directory = mosscode_home() / "locks"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return FileLock(directory / f"{key}.lock", timeout=10)
 
 
 def _invalidate_pyc(path: Path) -> None:
@@ -145,12 +164,117 @@ def _invalidate_pyc(path: Path) -> None:
             pass
 
 
-def atomic_write(path: Path, content: str | bytes) -> None:
+def same_file(left: os.stat_result, right: os.stat_result) -> bool:
+    return os.path.samestat(left, right) and left.st_mode == right.st_mode and left.st_nlink == right.st_nlink
+
+
+def _matches(path: Path, data: bytes, metadata: os.stat_result) -> bool:
+    return (
+        same_file(metadata, path.lstat())
+        and path.resolve(strict=True) == path
+        and path.read_bytes() == data
+        and same_file(metadata, path.lstat())
+    )
+
+
+def _exchange_files(staged: Path, target: Path) -> Path:
+    import ctypes
+
+    if sys.platform == "win32":
+        from ctypes import wintypes
+
+        replace_file = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
+        replace_file.argtypes = [wintypes.LPCWSTR] * 3 + [wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID]
+        replace_file.restype = wintypes.BOOL
+        backup = target.with_name(f".mosscode-{uuid4().hex}.recovery")
+        if not replace_file(str(target), str(staged), str(backup), 0, None, None):
+            error = ctypes.get_last_error()
+            if error == 1177:
+                raise ToolFailure(
+                    "recovery_required", f"替换失败，原文件保留在 {backup.name}。", recovery_file=backup.name
+                )
+            raise ctypes.WinError(error)
+        return backup
+    libc = ctypes.CDLL(None, use_errno=True)
+    source, destination = os.fsencode(staged), os.fsencode(target)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename_swap = 2
+        swap = libc.renamex_np
+        swap.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        result = swap(source, destination, rename_swap)
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        at_fdcwd, rename_exchange = -100, 2
+        swap = libc.renameat2
+        swap.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        result = swap(at_fdcwd, source, at_fdcwd, destination, rename_exchange)
+    else:
+        raise OSError("此平台不支持保留原文件的原子替换。")
+    if result != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return staged
+
+
+@dataclass(frozen=True)
+class WriteGuard:
+    display: str
+    expected: bytes
+    metadata: os.stat_result
+    validate: Callable[[], None]
+    check_restore_path: Callable[[], None]
+    stale_code: str
+
+    def check_displaced(self, path: Path, displaced: Path, content: bytes, written: os.stat_result) -> None:
+        try:
+            if _matches(displaced, self.expected, self.metadata):
+                displaced.unlink()
+                return
+            sys.audit("os.rename", str(displaced), str(path), -1, -1)
+            self.check_restore_path()
+            if not stat.S_ISREG(displaced.lstat().st_mode) or not _matches(path, content, written):
+                raise self.recovery_failure(displaced.name)
+            displaced = _exchange_files(displaced, path)
+            if not _matches(displaced, content, written):
+                raise self.recovery_failure(displaced.name)
+            displaced.unlink()
+        except ToolFailure as exc:
+            if exc.details.get("recovery_files"):
+                raise
+            copies = [displaced.name]
+            if backup := exc.details.get("recovery_file"):
+                copies.append(backup)
+            raise self.recovery_failure(*copies) from exc
+        except OSError as exc:
+            raise self.recovery_failure(displaced.name) from exc
+        raise ToolFailure(
+            self.stale_code,
+            f"{self.display}：替换时检测到并发修改，已恢复外部版本。",
+            dirty_files=(self.display,),
+        )
+
+    def recovery_failure(self, *names: str) -> ToolFailure:
+        copies = tuple(Path(self.display).with_name(name).as_posix() for name in names)
+        return ToolFailure(
+            "recovery_required",
+            f"{self.display}：无法安全完成替换，请检查保留的副本 {', '.join(copies)}。",
+            dirty_files=(self.display,),
+            recovery_files=copies,
+        )
+
+
+def atomic_write(
+    path: Path,
+    content: str | bytes,
+    *,
+    guard: WriteGuard | None = None,
+) -> os.stat_result:
     if path.is_dir():
         raise IsADirectoryError()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if guard is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
     previous_mode = path.stat().st_mode if path.exists() else None
     descriptor, temporary = tempfile.mkstemp(prefix=".mosscode-", dir=path.parent)
+    committed = False
     try:
         if isinstance(content, bytes):
             with os.fdopen(descriptor, "wb") as stream:
@@ -160,17 +284,32 @@ def atomic_write(path: Path, content: str | bytes) -> None:
                 stream.write(content)
         if previous_mode is not None:
             os.chmod(temporary, previous_mode)
+        written = os.stat(temporary)
         for attempt in range(5):
+            if guard is not None:
+                sys.audit("os.rename", temporary, str(path), -1, -1)
+                guard.validate()
             try:
-                os.replace(temporary, path)
+                if guard is None:
+                    os.replace(temporary, path)
+                else:
+                    displaced = _exchange_files(Path(temporary), path)
+                committed = True
                 break
+            except ToolFailure as exc:
+                if guard is not None and (copy := exc.details.get("recovery_file")):
+                    raise guard.recovery_failure(copy) from exc
+                raise
             except PermissionError:
                 if os.name != "nt" or attempt == 4:
                     raise
                 time.sleep(0.01 * (attempt + 1))
+        if guard is not None:
+            guard.check_displaced(path, displaced, content if isinstance(content, bytes) else content.encode(), written)
         _invalidate_pyc(path)
+        return written
     finally:
-        if os.path.exists(temporary):
+        if not committed and os.path.exists(temporary):
             os.unlink(temporary)
 
 
@@ -187,6 +326,13 @@ class FileTool(Tool):
     def _before_write(self, path: Path) -> None:
         if self.checkpoints is not None:
             self.checkpoints.before_write(path)
+
+    def _locked_write(self, name: str, write: Callable[[Path], tuple[str, dict]]) -> tuple[str, dict]:
+        path = self.path(name)
+        with file_write_lock(path):
+            if self.path(name) != path:
+                raise ToolFailure("target_changed", "等待写入时目标路径发生变化，请重新读取。")
+            return write(path)
 
 
 class ReadFile(FileTool):
@@ -435,6 +581,7 @@ class ReadFile(FileTool):
 
 class WriteFile(FileTool):
     name = "write_file"
+    finish_write_on_cancel = True
     description = "创建或覆盖工作目录内的 UTF-8 文本文件，自动创建父目录。content 是要写入的完整文件内容。覆盖已有文件前必须先用 read_file 读取。"
     prompt_summary = "创建文件或整体重写文件"
     prompt_guidelines = (
@@ -458,8 +605,7 @@ class WriteFile(FileTool):
         if problem := placeholder_problem(params.content):
             raise ToolFailure("secret_placeholder", problem)
 
-        def write():
-            path = self.path(params.path)
+        def write(path: Path):
             existed, before = path.is_file(), None
             if existed:
                 self.state.check(path)
@@ -490,7 +636,7 @@ class WriteFile(FileTool):
             details["diff"] = unified_diff(before, params.content, name)
             return f"已覆盖 {name}：{line_count(before)} 行 → {line_count(params.content)} 行。", details
 
-        return await file_io(write)
+        return await file_io(self._locked_write, params.path, write)
 
 
 @functools.cache
@@ -659,6 +805,7 @@ def _fuzzy_line_match(work: str, old: str, new: str, *, replace_all: bool) -> tu
 
 
 class EditFile(FileTool):
+    finish_write_on_cancel = True
     name = "edit_file"
     description = (
         "将工作目录内文件中的 old_text 精确替换为 new_text，或通过 edits 一次原子应用多处顺序修改。"
@@ -793,8 +940,7 @@ class EditFile(FileTool):
             if problem := placeholder_problem(candidate):
                 raise ToolFailure("secret_placeholder", problem)
 
-        def edit():
-            path = self.path(params.path)
+        def edit(path: Path):
             self.state.check(path)
             text = read_text(path)
             result, count, first, last = self._replace(text, params)
@@ -819,4 +965,4 @@ class EditFile(FileTool):
                 details["syntax_error"] = diagnostic
             return message, details
 
-        return await file_io(edit)
+        return await file_io(self._locked_write, params.path, edit)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -386,10 +388,10 @@ class ExpertScreen(ModalScreen[str | None]):
         try:
             applied = await apply_patch(self.conversation.registry, self.advice.patch)
         except ToolFailure as exc:
-            if exc.code == "partial_write_unrecovered":
+            if exc.details.get("dirty_files") or exc.code == "partial_write_unrecovered":
                 self.applied_note = str(exc)
                 self._set_info(f"应用补丁失败：{exc}")
-                self._show("error", "请检查未恢复的文件 · Esc 关闭")
+                self._show("error", "请检查冲突或未恢复的文件 · Esc 关闭")
                 return
             self._set_info(f"应用补丁失败：{exc}")
             self._show("result", "Ctrl+L 仅转交文字 · Esc 关闭")
@@ -452,16 +454,20 @@ class ExpertScreen(ModalScreen[str | None]):
     async def _undo(self) -> None:
         assert self.applied is not None
         try:
-            await rollback_patch(self.conversation.registry, self.applied)
+            restored = await rollback_patch(self.conversation.registry, self.applied)
         except (ToolFailure, OSError) as exc:
             self._set_info(f"回滚未完成：{exc}")
-            if isinstance(exc, ToolFailure) and exc.code == "partial_rollback_unrecovered":
+            if isinstance(exc, ToolFailure) and (
+                exc.details.get("dirty_files") or exc.code == "partial_rollback_unrecovered"
+            ):
                 self.applied_note = str(exc)
                 self.verification = None
-                self._show("error", "请检查部分恢复的文件 · Esc 关闭")
+                self._show("error", "请检查冲突或未恢复的文件 · Esc 关闭")
                 return
             self._show("applied", "Ctrl+T 运行复验 · Ctrl+L 交给本机继续 · Esc 关闭")
             return
+        if self.advice is not None and restored is not None:
+            self.advice = replace(self.advice, patch=restored)
         self.applied = None
         self.verification = None
         self.applied_note = ""

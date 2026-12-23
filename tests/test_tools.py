@@ -4,11 +4,13 @@ import os
 import shlex
 import shutil
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
 from mosscode.messages import ToolCall
+from mosscode.tool_core import file_io
 from mosscode.tools import create_default_registry, output_text
 from mosscode.tools.base import ExecutionCancelled
 from mosscode.tools.output_text import DOUBLE_BYTE, OutputDecoder, console_encoding, decode_output
@@ -19,6 +21,39 @@ from waiting import until
 
 def call(name, **arguments):
     return ToolCall("call-test", name, json.dumps(arguments, ensure_ascii=False))
+
+
+@pytest.mark.parametrize("worker_fails", [False, True])
+@pytest.mark.parametrize("repeat", [False, True])
+async def test_file_io_waits_for_worker_before_propagating_cancellation(worker_fails, repeat):
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def worker():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        finished.set()
+        if worker_fails:
+            raise OSError("failed during cancellation")
+        return 42
+
+    task = asyncio.create_task(file_io(worker))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        task.cancel("stop")
+        await asyncio.sleep(0)
+        if repeat:
+            task.cancel("stop again")
+            await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError, match="stop") as cancelled:
+        await task
+    assert task.cancelled() and finished.is_set()
+    assert isinstance(cancelled.value.__cause__, OSError) is worker_fails
 
 
 async def test_registry_schema_and_validation(tmp_path):

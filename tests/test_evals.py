@@ -1,6 +1,10 @@
+import asyncio
 import json
+import os
+import threading
 import tomllib
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1068,6 +1072,94 @@ async def test_rescue_stages_share_the_attempt_deadline(monkeypatch, tmp_path, s
     assert result["passed"] and not result["strict_passed"]
     assert result["rolled_back"] is (stage == "verify")
     assert result["expert_requests"] == int(stage != "visible")
+
+
+@pytest.mark.parametrize("stage", ["before", "during", "after", "verify"])
+@pytest.mark.parametrize("reason", ["cancelled", "timeout"])
+async def test_interruption_never_confirms_a_rescue_patch(monkeypatch, tmp_path, stage, reason):
+    from mosscode.expert import Advice, inspect_patch
+    from mosscode.user_command import CommandRun
+
+    _scratch(monkeypatch, tmp_path)
+    task = _visible_task(tmp_path / "tasks", "python")
+    cfg = _rescue_settings()
+    original = (task.path / "repo" / "calc.py").read_bytes()
+    loop = asyncio.get_running_loop()
+    timers = []
+    triggered = []
+    timeout = asyncio.timeout
+    chmod = os.chmod
+    apply = run_evals.apply_patch
+
+    def tracked_timeout(seconds):
+        timer = timeout(seconds)
+        timers.append(timer)
+        return timer
+
+    def interrupt():
+        triggered.append(stage)
+        if reason == "cancelled":
+            attempt.cancel()
+        else:
+            timers[0].reschedule(loop.time() - 1)
+
+    def during_write(path, mode, **options):
+        chmod(path, mode, **options)
+        if stage != "during" or triggered or isinstance(path, int):
+            return
+        if Path(path).name.startswith(".mosscode-") and (Path(path).parent / "calc.py").is_file():
+            release = threading.Event()
+            loop.call_soon_threadsafe(interrupt)
+            loop.call_soon_threadsafe(lambda: loop.call_soon(release.set))
+            assert release.wait(5)
+
+    async def ask(conversation, consultation, *, request_hooks):
+        text = "calc.py\n<<<<<<< SEARCH\n    return a - b\n=======\n    return a + b\n>>>>>>> REPLACE\n"
+        plan = inspect_patch(conversation.registry, text)
+        assert plan.ok
+        if stage == "before":
+            interrupt()
+        return Advice(text, None, plan)
+
+    async def after_write(*args, **kwargs):
+        applied = await apply(*args, **kwargs)
+        if stage == "after":
+            interrupt()
+        return applied
+
+    async def check(registry, command, *, deadline):
+        path = registry.get("edit_file").root / "calc.py"
+        if path.read_bytes() == original:
+            return CommandRun(command, "failure", 1)
+        assert stage == "verify"
+        assert b"return a + b" in path.read_bytes()
+        interrupt()
+        await asyncio.sleep(0)
+        return CommandRun(command, "passed", 0)
+
+    monkeypatch.setattr(asyncio, "timeout", tracked_timeout)
+    monkeypatch.setattr(os, "chmod", during_write)
+    monkeypatch.setattr(run_evals, "apply_patch", after_write)
+    monkeypatch.setattr(run_evals, "_confined_check", check)
+    monkeypatch.setattr(run_evals, "check", lambda *args, **kwargs: (True, ""))
+    attempt = asyncio.create_task(
+        run_evals.run_task(
+            task,
+            cfg,
+            cfg.select(),
+            expert_provider="self",
+            ask=ask,
+            keep=True,
+            provider_factory=lambda _: SequenceProvider(response("done")),
+        )
+    )
+    result = await attempt
+    assert triggered == [stage]
+    assert result["final_stop"] == reason and not result["strict_passed"]
+    assert result["patch_applied"] is (stage != "before")
+    assert result["rolled_back"] is (stage != "before")
+    assert result["changed_files"] == 0 and result["handback_requests"] == 0
+    assert (Path(result["workdir"]) / "calc.py").read_bytes() == original
 
 
 async def test_handback_preserves_and_restores_the_parent_request_limit(tmp_path):

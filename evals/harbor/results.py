@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import sys
 from datetime import datetime
 from pathlib import Path
 from statistics import median
@@ -33,34 +34,75 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+def valid_cost(value):
+    return type(value) in (float, int) and 0 <= value <= sys.float_info.max
+
+
+def valid_count(value):
+    return type(value) is int and value >= 0
+
+
+def validate_prices(prices):
+    keys = ("input", "cached_input", "output")
+    if (
+        not isinstance(prices, dict)
+        or not prices.get("source")
+        or not prices.get("date")
+        or any(not valid_cost(prices.get(k)) for k in keys)
+        or ("cache_write" in prices and not valid_cost(prices["cache_write"]))
+    ):
+        raise ValueError("价格快照需记录来源、日期及每百万 Token 的非负 USD 价格")
+
+
 def estimate_cost(usage, prices):
-    """Prices are explicit USD per million tokens; an unknown cache split is not a free cache."""
-    if not prices or any(usage.get(k) is None for k in ("input_tokens", "output_tokens")):
+    if not prices or not all(valid_count(usage.get(k)) for k in ("input_tokens", "output_tokens")):
         return None
-    cached = usage.get("cached_input_tokens")
-    if cached is None and prices["input"] != prices["cached_input"]:
+    base = prices.get("input")
+    cached_price = prices.get("cached_input")
+    write_price = prices.get("cache_write", base)
+    output_price = prices.get("output")
+    if not all(valid_cost(price) for price in (base, cached_price, write_price, output_price)):
         return None
-    cached = 0 if cached is None else cached
-    write_price = prices.get("cache_write")
-    written = 0
-    if write_price is not None:
-        written = usage.get("cache_write_tokens")
-        if written is None:
-            if write_price != prices["input"]:
-                return None
-            written = 0
-    else:
-        write_price = prices["input"]
-    if type(cached) is not int or type(written) is not int or min(cached, written) < 0:
+    cached, written = usage.get("cached_input_tokens"), usage.get("cache_write_tokens")
+    if cached is None and cached_price == base:
+        cached = 0
+    if written is None and write_price == base:
+        written = 0
+    if not valid_count(cached) or not valid_count(written) or cached + written > usage["input_tokens"]:
         return None
-    if cached + written > usage["input_tokens"]:
-        return None
-    return (
-        (usage["input_tokens"] - cached - written) * prices["input"]
-        + cached * prices["cached_input"]
+    total = (
+        (usage["input_tokens"] - cached - written) * base
+        + cached * cached_price
         + written * write_price
-        + usage["output_tokens"] * prices["output"]
+        + usage["output_tokens"] * output_price
     ) / 1_000_000
+    return total if valid_cost(total) else None
+
+
+def _responses_agent(config, manifest):
+    model = manifest.get("conditions", {}).get("model", {})
+    protocol = config.get("model_api_format") or model.get("protocol") or ""
+    return protocol.replace("_", "-") == "openai-responses"
+
+
+def _external_budget(usage, native, prices):
+    inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
+    cached = usage.get("cached_input_tokens")
+    if not valid_cost(native) or not valid_count(inputs) or not valid_count(outputs):
+        return None
+    if cached is not None and (not valid_count(cached) or cached > inputs):
+        return None
+    read = cached if cached is not None else 0
+    write_price = prices.get("cache_write", prices["input"])
+    lowest = min(prices["input"], write_price)
+    if cached is None:
+        lowest = min(lowest, prices["cached_input"])
+    floor = (read * prices["cached_input"] + (inputs - read) * lowest + outputs * prices["output"]) / 1_000_000
+    if native < floor and not math.isclose(native, floor):
+        return None
+    surcharge = (inputs - read) * max(0, write_price - prices["input"]) / 1_000_000
+    reserved = native + surcharge
+    return reserved if valid_cost(reserved) else None
 
 
 def parse_stream(text, prices=None):
@@ -93,17 +135,26 @@ def parse_stream(text, prices=None):
         for key in COUNTERS[1:]:
             values = [item.get(key) if item else None for item in requests]
             usage[key] = sum(values) if all(v is not None for v in values) else None
-    cost = estimate_cost(usage, prices)
-    if prices is None and accounting.get("missing_cost") == 0:
-        cost = 0.0 if usage["requests"] == 0 and result.get("total_cost_usd") is None else result.get("total_cost_usd")
+    snapshot = estimate_cost(usage, prices)
+    native = result.get("total_cost_usd")
+    if accounting.get("missing_cost") != 0:
+        native = None
+    elif usage["requests"] == 0 and native is None:
+        native = 0.0
+    if not valid_cost(native):
+        native = None
+    cost = snapshot if prices is not None else native
+    source = "price_snapshot" if prices is not None else "model_catalog_estimate"
     return {
         **usage,
         "side_requests": accounting.get("side_requests"),
         "side_input_tokens": accounting.get("side_input_tokens") if not accounting.get("missing_input", 1) else None,
         "stop": result.get("subtype", "missing_result"),
         "cost_usd": cost,
+        "snapshot_cost_usd": snapshot,
+        "native_cost_usd": native,
         "catalog_cost_subtotal_usd": result.get("total_cost_usd"),
-        "cost_source": "price_snapshot" if prices else "model_catalog_estimate",
+        "cost_source": source if cost is not None else "unknown",
         "reported_model": None,
         "seconds": result["duration_ms"] / 1000 if result.get("duration_ms") is not None else None,
         "diagnostics": {
@@ -130,7 +181,9 @@ def normalize_trial(data, path, manifest):
     agent = next(a for a in manifest["agents"] if a["config_hash"] == digest(config))
     planned = manifest.get("trial_plan", {}).get(data["trial_name"], {})
     context = data.get("agent_result") or {}
-    info = (context.get("metadata") or {}).get("mosscode", {})
+    metadata = context.get("metadata") or {}
+    info = metadata.get("mosscode") or {}
+    external = "mosscode" not in metadata and "wheel" not in (config.get("kwargs") or {})
     exception = data.get("exception_info") or {}
     rewards = (data.get("verifier_result") or {}).get("rewards")
     valid = data.get("reward_valid", not exception and bool(rewards))
@@ -149,7 +202,10 @@ def normalize_trial(data, path, manifest):
             if before_execution or any(k in error for k in ("Environment", "Sandbox", "Build"))
             else "agent"
         )
-    if before_execution and all(context.get(k) is None for k in ("cost_usd", "n_input_tokens", "n_output_tokens")):
+    not_started = before_execution and all(
+        context.get(k) is None for k in ("cost_usd", "n_input_tokens", "n_output_tokens")
+    )
+    if not_started:
         context = {"cost_usd": 0.0, "n_input_tokens": 0, "n_output_tokens": 0, "n_cache_tokens": 0}
     stop = info.get("stop")
     if not stop and not error and (data.get("agent_execution") or {}).get("finished_at"):
@@ -163,16 +219,40 @@ def normalize_trial(data, path, manifest):
             stop = "missing_result"
         else:
             stop = "error"
+    reported_cache = context.get("n_cache_tokens")
+    unverified_zero = external and not not_started and reported_cache == 0 and _responses_agent(config, manifest)
     usage = {
         "input_tokens": context.get("n_input_tokens"),
         "output_tokens": context.get("n_output_tokens"),
-        "cached_input_tokens": context.get("n_cache_tokens"),
+        "cached_input_tokens": None if unverified_zero else reported_cache,
         "requests": info.get("requests"),
         "side_requests": info.get("side_requests"),
         "side_input_tokens": info.get("side_input_tokens"),
-        "cache_write_tokens": info.get("cache_write_tokens"),
+        "cache_write_tokens": 0 if not_started else info.get("cache_write_tokens"),
     }
-    cost = estimate_cost(usage, manifest.get("prices")) if manifest.get("prices") else context.get("cost_usd")
+    prices = manifest.get("prices")
+    snapshot = estimate_cost(usage, prices)
+    native = context.get("cost_usd")
+    if not external and not not_started:
+        native = info.get("native_cost_usd", native if prices is None else None)
+    if not valid_cost(native) or (
+        external
+        and native == 0
+        and not not_started
+        and any(usage.get(key) for key in ("input_tokens", "output_tokens"))
+    ):
+        native = None
+    source = "harbor_native_estimate" if external else "model_catalog_estimate"
+    cost = native
+    budget_cost = native
+    if prices is not None:
+        source = "price_snapshot"
+        cost = budget_cost = snapshot
+        if snapshot is None and external and native is not None:
+            cost = native
+            source = "harbor_native_estimate"
+            if (manifest.get("budget") or {}).get("allow_native_cost") is True:
+                budget_cost = _external_budget(usage, native, prices)
     passed = bool(valid and rewards and rewards.get("reward") == 1)
     return {
         "id": str(data["id"]),
@@ -191,9 +271,12 @@ def normalize_trial(data, path, manifest):
         "error_category": category,
         **usage,
         "cost_usd": cost,
-        "cost_source": "price_snapshot"
-        if manifest.get("prices")
-        else info.get("cost_source", "harbor_native_estimate"),
+        "cost_source": source if cost is not None else "unknown",
+        "snapshot_cost_usd": snapshot,
+        "native_cost_usd": native,
+        "budget_cost_usd": budget_cost,
+        "reported_cached_input_tokens": reported_cache,
+        "accounting_source": "not_started" if not_started else "harbor" if external else "mosscode",
         "diagnostics": info.get("diagnostics"),
         "seconds": seconds_between(data.get("started_at"), data.get("finished_at")),
         "artifacts": str(Path(path).resolve()),
@@ -209,6 +292,21 @@ def collect(job_dir, manifest):
     return {"schema_version": SCHEMA, "manifest": manifest, "attempts": rows}
 
 
+def reprice_attempt(row, manifest, prices):
+    if (
+        row.get("accounting_source") not in {"mosscode", "not_started"}
+        and _responses_agent({}, manifest)
+        and row.get("cached_input_tokens") == 0
+    ):
+        row["cached_input_tokens"] = None
+    snapshot = estimate_cost(row, prices)
+    row.update(
+        snapshot_cost_usd=snapshot,
+        cost_usd=snapshot,
+        cost_source="price_snapshot" if snapshot is not None else "unknown",
+    )
+
+
 def summary(document, label):
     plan = [p for p in document["manifest"]["plan"] if p["agent"] == label]
     rows = [r for r in document["attempts"] if r["agent"] == label]
@@ -217,6 +315,8 @@ def summary(document, label):
     successes = sum(r["passed"] for r in finished)
     rates = [sum(r["passed"] for r in finished if r["task"] == t) / sum(p["task"] == t for p in plan) for t in tasks]
     costs = [r["cost_usd"] for r in rows]
+    snapshots = [r.get("snapshot_cost_usd") for r in rows]
+    native = [r.get("native_cost_usd") for r in rows]
     durations = sorted(r["seconds"] for r in finished if r["seconds"] is not None)
     return {
         "agent": label,
@@ -230,14 +330,17 @@ def summary(document, label):
         "strict_passed": sum(r.get("strict_passed", False) for r in finished),
         "coverage": len(finished) / len(plan) if plan else 0,
         "pass_rate": sum(rates) / len(rates) if rates else None,
-        "cost_usd": sum(costs) if costs and all(c is not None for c in costs) else None,
-        "unknown_cost_attempts": sum(c is None for c in costs),
+        "cost_usd": sum(costs) if costs and all(map(valid_cost, costs)) else None,
+        "cost_sources": sorted({r.get("cost_source", "unverified") for r in rows}),
+        "snapshot_cost_usd": sum(snapshots) if snapshots and all(map(valid_cost, snapshots)) else None,
+        "native_cost_usd": sum(native) if native and all(map(valid_cost, native)) else None,
+        "unknown_cost_attempts": sum(not valid_cost(c) for c in costs),
         "median_seconds": median(durations) if durations and len(durations) == len(finished) else None,
         "p90_seconds": durations[math.ceil(len(durations) * 0.9) - 1]
         if durations and len(durations) == len(finished)
         else None,
         "completed_but_failed": sum(r["stop"] == "completed" and not r["passed"] for r in rows),
-        "cost_per_success": sum(costs) / successes if successes and all(c is not None for c in costs) else None,
+        "cost_per_success": sum(costs) / successes if successes and all(map(valid_cost, costs)) else None,
     }
 
 
@@ -300,12 +403,12 @@ def markdown(documents):
     lines = [
         "# 评估对照",
         "",
-        "费用均为估计；缺失值为 —。部分覆盖不是全量成绩。",
+        "费用均为估计，缺失值为 —。仅对双方均可按同一快照重算的成功配对展示费用比。部分覆盖不代表全量成绩。",
         "运行范围："
         + ", ".join(f"{d['manifest']['run_id']}={d['manifest'].get('scope', 'controlled')}" for d in documents),
         "",
-        "| 运行 / Agent | 覆盖 | 通过 / 计划 | 端到端单次成功率 | 已发生费用 | 耗时中位数 / P90 | 正常结束但未通过 |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| 运行 / Agent | 覆盖 | 通过 / 计划 | 端到端单次成功率 | 费用估计 | 费用来源 | 耗时中位数 / P90 | 正常结束但未通过 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
 
     def show(value):
@@ -321,7 +424,7 @@ def markdown(documents):
             rate = f"{s['pass_rate']:.1%}" if s["pass_rate"] is not None else "—"
             lines.append(
                 f"| {doc['manifest']['run_id']} / {s['agent']} | {s['finished']}/{s['planned']}"
-                f" | {s['passed']}/{s['planned']} | {rate} | {cost}"
+                f" | {s['passed']}/{s['planned']} | {rate} | {cost} | {', '.join(s['cost_sources']) or '—'}"
                 f" | {show(s['median_seconds'])} / {show(s['p90_seconds'])} | {s['completed_but_failed']} |"
             )
     if not documents[0]["manifest"]["conditions"]["model"].get("backend_version"):
@@ -405,6 +508,10 @@ def controlled_document(data, source):
                 if not row.get("missing_cached", 1)
                 else None,
                 "output_tokens": row["output_tokens"] if not row.get("missing_output", 1) else None,
+                "cache_write_tokens": row.get("cache_write_tokens") if not row.get("missing_cache_write", 1) else None,
+                "accounting_source": "mosscode",
+                "cost_source": "model_catalog_estimate" if valid_cost(row.get("cost_usd")) else "unknown",
+                "native_cost_usd": row.get("cost_usd"),
                 "artifacts": str(Path(source).resolve()),
                 "diagnostics": {"tool_errors": row["tool_errors"]},
             }
@@ -434,11 +541,23 @@ def paired_successes(documents):
             for r in rows
             if r["passed"] and r["finished"] and (r["task"], r.get("repeat")) in left
         ]
+        prices = doc["manifest"].get("prices")
+        common_snapshot = (
+            prices
+            and prices == base_doc["manifest"].get("prices")
+            and all(
+                row.get("cost_source") == "price_snapshot"
+                and valid_cost(row.get("snapshot_cost_usd"))
+                and row["snapshot_cost_usd"] == row.get("cost_usd")
+                for pair in pairs
+                for row in pair
+            )
+        )
         return {
             "baseline": base_doc["manifest"]["run_id"] + "/" + base_label,
             "candidate": doc["manifest"]["run_id"] + "/" + label,
             "matched": len(pairs),
-            "cost_ratio": ratio(pairs, "cost_usd") if doc["manifest"].get("prices") else None,
+            "cost_ratio": ratio(pairs, "snapshot_cost_usd") if common_snapshot else None,
             "time_ratio": ratio(pairs, "seconds"),
         }
 

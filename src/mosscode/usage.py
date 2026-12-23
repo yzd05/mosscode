@@ -1,5 +1,6 @@
 """Normalize service-reported counters without inventing missing measurements."""
 
+import math
 from typing import TYPE_CHECKING
 
 from .messages import Usage, UsageTotals
@@ -64,14 +65,28 @@ def request_cost(usage: Usage, info: "ModelInfo | None") -> float | None:
         or usage.output_tokens is None
     ):
         return None
-    read, write = usage.cached_input_tokens or 0, usage.cache_write_tokens or 0
+    read, write = usage.cached_input_tokens, usage.cache_write_tokens
     uncached = usage.uncached_input_tokens
-    if uncached is None:
-        uncached = max(usage.input_tokens - read - write, 0)
     read_price = info.input_price if info.cache_read_price is None else info.cache_read_price
     write_price = info.input_price if info.cache_write_price is None else info.cache_write_price
+    counts = (usage.input_tokens, usage.output_tokens, read, write, uncached)
+    if any(type(n) is not int or n < 0 for n in counts if n is not None):
+        return None
+    if any(not math.isfinite(p) or p < 0 for p in (info.input_price, info.output_price, read_price, write_price)):
+        return None
+    if read is None:
+        if read_price != info.input_price:
+            return None
+        read = 0
+    if write is None:
+        if write_price != info.input_price and (uncached is None or uncached + read != usage.input_tokens):
+            return None
+        write = 0
+    ordinary = usage.input_tokens - read - write
+    if ordinary < 0 or (uncached is not None and uncached != ordinary):
+        return None
     return (
-        uncached * info.input_price + read * read_price + write * write_price + usage.output_tokens * info.output_price
+        ordinary * info.input_price + read * read_price + write * write_price + usage.output_tokens * info.output_price
     )
 
 

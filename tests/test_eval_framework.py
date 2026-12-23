@@ -83,10 +83,16 @@ def test_cache_writes_are_part_of_total_input_and_priced_once():
     assert estimate_cost(counters, prices) == 45 / 1_000_000
     prices.pop("cache_write")
     assert estimate_cost(counters, prices) == 45 / 1_000_000
-    terra_path = Path(__file__).parents[1] / "evals/harbor/prices.gpt-6.1-terra.json"
-    terra_prices = json.loads(terra_path.read_text(encoding="utf-8"))
-    assert estimate_cost({**counters, "cache_write_tokens": 2}, terra_prices) is not None
-    assert estimate_cost({**counters, "cache_write_tokens": None}, terra_prices) is not None
+    terra_prices = terra_snapshot()
+    assert terra_prices["cache_write_retention"] == "30m"
+    assert [terra_prices[key] for key in ("input", "cached_input", "cache_write", "output")] == [1, 0.05, 1.25, 5]
+    assert estimate_cost({**counters, "cache_write_tokens": 2}, terra_prices) == pytest.approx(42.65e-6)
+    assert estimate_cost({**counters, "cache_write_tokens": None}, terra_prices) is None
+
+
+def terra_snapshot():
+    path = Path(__file__).parents[1] / "evals/harbor/prices.gpt-6.1-terra.json"
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("price", [None, True, -1, float("inf"), float("nan"), "1"])
@@ -128,6 +134,89 @@ def trial():
         "reward_valid": True,
         "verifier_result": {"rewards": {"reward": 0}},
     }
+
+
+def responses_trial(cost, *, allow_native=False):
+    from evals.harbor.results import digest
+
+    raw = trial()
+    agent = {"name": "terminus-2", "model_api_format": "openai_responses"}
+    raw["config"]["agent"] = agent
+    raw["agent_result"] = {"n_input_tokens": 100_000, "n_output_tokens": 1_000, "n_cache_tokens": 0, "cost_usd": cost}
+    raw["agent_execution"]["finished_at"] = raw["finished_at"]
+    raw["verifier_result"]["rewards"]["reward"] = 1
+    plan = manifest()
+    plan["conditions"]["model"]["protocol"] = "openai-responses"
+    plan["agents"] = [{"label": "terminus-2", "config_hash": digest(agent)}]
+    plan["prices"] = terra_snapshot()
+    plan["budget"] = {"allow_native_cost": allow_native}
+    plan["trial_plan"] = {"a-1": {"task": "a", "repeat": 1}}
+    plan["plan"] = [{"task": "a", "agent": "terminus-2", "repeat": 1}]
+    return raw, plan
+
+
+@pytest.mark.parametrize(
+    "read, write, native, limit, permitted",
+    [(0, 60_000, 0.12000, 0.12, False), (75_000, 0, 0.03375, 0.11, True)],
+)
+def test_responses_native_budget_separates_unverified_cache_counts_from_snapshot(read, write, native, limit, permitted):
+    raw, plan = responses_trial(native)
+    row = normalize_trial(raw, Path("result.json"), plan)
+    measured = dict(row, cached_input_tokens=read, cache_write_tokens=write)
+    assert estimate_cost(measured, plan["prices"]) == pytest.approx(native)
+    assert row["reported_cached_input_tokens"] == 0
+    assert row["cached_input_tokens"] is row["cache_write_tokens"] is None
+    assert row["snapshot_cost_usd"] is row["budget_cost_usd"] is None
+    assert row["cost_source"] == "harbor_native_estimate"
+    assert row["native_cost_usd"] == row["cost_usd"] == native
+    assert not BatchBudget(1, 0.01, [row]).may_start()
+    plan["budget"]["allow_native_cost"] = True
+    row = normalize_trial(raw, Path("result.json"), plan)
+    assert row["budget_cost_usd"] == pytest.approx(native + 0.025)
+    assert BatchBudget(limit, 0.01, [row]).may_start() is permitted
+    assert not BatchBudget(native + 0.012, 0.01, [row]).may_start()
+    plan["prices"].pop("cache_write")
+    assert normalize_trial(raw, Path("result.json"), plan)["snapshot_cost_usd"] is None
+    plan["prices"] = None
+    original = normalize_trial(raw, Path("result.json"), plan)
+    assert original["cost_source"] == "harbor_native_estimate"
+    assert original["budget_cost_usd"] == native and original["snapshot_cost_usd"] is None
+
+
+@pytest.mark.parametrize("cost", [None, -1, True, "0.1", 0, float("nan"), float("inf")])
+def test_untrusted_native_cost_never_unblocks_a_missing_cache_split(cost):
+    raw, plan = responses_trial(cost, allow_native=True)
+    row = normalize_trial(raw, Path("result.json"), plan)
+    assert row["native_cost_usd"] is row["snapshot_cost_usd"] is row["cost_usd"] is row["budget_cost_usd"] is None
+    assert row["cost_source"] == "unknown" and not BatchBudget(10, 0.01, [row]).may_start()
+    json.dumps(row, allow_nan=False)
+
+
+def test_incomplete_or_inconsistent_counts_do_not_qualify_for_native_budget():
+    raw, plan = responses_trial(0.001, allow_native=True)
+    row = normalize_trial(raw, Path("result.json"), plan)
+    assert row["native_cost_usd"] == 0.001
+    assert row["budget_cost_usd"] is None and not BatchBudget(1, 0.01, [row]).may_start()
+    for counter in ("n_input_tokens", "n_output_tokens", "n_cache_tokens"):
+        for value in (-1, True, "100"):
+            altered = copy.deepcopy(raw)
+            altered["agent_result"].update({counter: value, "cost_usd": 0.12})
+            row = normalize_trial(altered, Path("result.json"), plan)
+            assert row["snapshot_cost_usd"] is row["budget_cost_usd"] is None
+
+
+def test_only_complete_mosscode_accounting_can_verify_zero_reads_and_reprice_cache_writes():
+    raw, plan = responses_trial(0.105, allow_native=True)
+    info = {"requests": 1, "cache_write_tokens": 60_000, "native_cost_usd": 0.105}
+    raw["agent_result"]["metadata"] = {"mosscode": info}
+    row = normalize_trial(raw, Path("result.json"), plan)
+    assert row["cost_source"] == "price_snapshot" and row["cached_input_tokens"] == 0
+    assert row["snapshot_cost_usd"] == row["budget_cost_usd"] == row["cost_usd"] == pytest.approx(0.12)
+    assert row["native_cost_usd"] == 0.105 and not BatchBudget(0.12, 0.01, [row]).may_start()
+    info["cache_write_tokens"] = None
+    incomplete = normalize_trial(raw, Path("result.json"), plan)
+    assert incomplete["cost_source"] == "unknown"
+    assert incomplete["snapshot_cost_usd"] is incomplete["cost_usd"] is incomplete["budget_cost_usd"] is None
 
 
 def test_native_task_namespace_maps_to_the_frozen_plan():
@@ -388,6 +477,10 @@ def test_paired_costs_use_only_joint_successes_and_require_common_prices():
     (pair,) = paired_successes([left, right])
     assert pair["matched"] == 1 and pair["time_ratio"] == 0.5 and pair["cost_ratio"] is None
     left["manifest"]["prices"] = right["manifest"]["prices"] = {"source": "snapshot"}
+    assert paired_successes([left, right])[0]["cost_ratio"] is None
+    for doc in (left, right):
+        item = doc["attempts"][0]
+        item.update(cost_source="price_snapshot", snapshot_cost_usd=item["cost_usd"])
     assert paired_successes([left, right])[0]["cost_ratio"] == 0.5
     combined = {
         "manifest": {
@@ -423,9 +516,44 @@ def test_paired_costs_use_only_joint_successes_and_require_common_prices():
     }
     from evals.harbor.results import markdown
 
+    for item in combined["attempts"]:
+        item.update(cost_source="price_snapshot", snapshot_cost_usd=item["cost_usd"])
     text, summaries = markdown([combined])
     assert "| one/terminus-2 → one/candidate | 1 | 0.5 | 0.6 |" in text
     assert summaries[0]["paired_successes"]["time_ratio"] == pytest.approx(0.6)
+    combined["attempts"][1]["cost_source"] = "harbor_native_estimate"
+    text, summaries = markdown([combined])
+    assert "| one/terminus-2 → one/candidate | 1 | — | 0.6 |" in text
+    assert "harbor_native_estimate" in text and summaries[0]["paired_successes"]["cost_ratio"] is None
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_comparison_never_restores_a_placeholder_zero_to_a_snapshot_cost(tmp_path, legacy):
+    from scripts import compare_evals
+
+    raw, plan = responses_trial(0.03375)
+    row = normalize_trial(raw, Path("result.json"), plan)
+    if legacy:
+        row.update(cached_input_tokens=0, cost_usd=0.105, cost_source="price_snapshot")
+        row.pop("accounting_source")
+        row.pop("snapshot_cost_usd")
+    plan["prices"].pop("cache_write")
+    source = tmp_path / "normalized.json"
+    source.write_text(json.dumps({"manifest": plan, "attempts": [row]}), encoding="utf-8")
+    output = tmp_path / "report.json"
+    prices = tmp_path / "prices.json"
+    prices.write_text(json.dumps(plan["prices"]), encoding="utf-8")
+    compare_evals.main([str(source), "--output", str(output)])
+    (summary_row,) = json.loads(output.read_text(encoding="utf-8"))["summary"]
+    assert summary_row["cost_usd"] == (None if legacy else 0.03375)
+    assert summary_row["snapshot_cost_usd"] is None
+    compare_evals.main([str(source), "--output", str(output), "--prices", str(prices)])
+    (repriced,) = json.loads(output.read_text(encoding="utf-8"))["summary"]
+    assert repriced["cost_usd"] is repriced["snapshot_cost_usd"] is None
+    assert repriced["cost_sources"] == ["unknown"]
+    prices.write_text(json.dumps({**plan["prices"], "cache_write": True}), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        compare_evals.main([str(source), "--output", str(output), "--prices", str(prices)])
 
 
 def test_zero_request_result_reports_zero_cost_when_accounting_is_complete():
@@ -617,6 +745,9 @@ def test_paired_successes_matches_mosscode_baseline_instead_of_terminus_across_r
             }
         ],
     }
+    for doc in (baseline_doc, candidate_doc):
+        for item in doc["attempts"]:
+            item.update(cost_source="price_snapshot", snapshot_cost_usd=item["cost_usd"])
     (pair,) = paired_successes([baseline_doc, candidate_doc])
     assert pair["baseline"] == "baseline-01/candidate"
     assert pair["candidate"] == "candidate-02/candidate"

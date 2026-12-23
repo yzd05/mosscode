@@ -53,7 +53,7 @@
   "artifacts": {
     "dataset_lock_sha256": "f83d792024759cce43ec94f7ccefd5f02be3de31f13bd658b0577aa612520996",
     "job_config_sha256": "169a1f4b31caa9ecd23067c44a93c5d86a4ed0e81d4977dc179d4be163eaac59",
-    "runner": "1abc15fd8fe16db47d2fab7a7a08b0dd293eddb09ad852b44812566b9901910c",
+    "runner": "ddc7269dea9196b0476db336dd47d29e01c145b8b8f6a44ada8100a9bcea6008",
     "mosscode_adapter": "6a67522f809f43ac9871be7eacc347966e3d20fc7eab04bf4167d00cb666ceef",
     "terminus_setup_adapter": "7e6ba1d33d4a624367965d0ab9016578dfac837018c29cb529f78f48fb1c5531"
   }

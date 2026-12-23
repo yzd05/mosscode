@@ -382,6 +382,11 @@ def validate_runtime_preset(
         raise ConfigError(
             f"Provider {provider_config.name}：预设 local-small 仅支持本机回环地址（localhost / 127.0.0.1 / ::1）。"
         )
+    if provider_config.context_window is not None and provider_config.context_window >= STANDARD_MIN_WINDOW:
+        raise ConfigError(
+            f"Provider {provider_config.name}：预设 local-small 适用于 {LOCAL_MIN_WINDOW}–{STANDARD_MIN_WINDOW - 1} "
+            f"上下文窗口，当前 context_window（{provider_config.context_window}）请改用 standard 预设。"
+        )
     has_window = (
         provider_config.context_window is not None
         and "context_window" not in provider_config.from_catalog
@@ -397,11 +402,6 @@ def validate_runtime_preset(
     problem = provider_config.budget().problem()
     if problem:
         raise ConfigError(f"Provider {provider_config.name}：{problem}")
-    if provider_config.context_window is not None and provider_config.context_window >= STANDARD_MIN_WINDOW:
-        raise ConfigError(
-            f"Provider {provider_config.name}：预设 local-small 适用于 {LOCAL_MIN_WINDOW}–{STANDARD_MIN_WINDOW - 1} "
-            f"上下文窗口，当前 context_window（{provider_config.context_window}）请改用 standard 预设。"
-        )
     return checked
 
 

@@ -1,9 +1,12 @@
 {
-  "source": "https://platform.openai.com/docs/pricing",
-  "date": "2026-12-10",
+  "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+  "date": "2026-12-23",
   "model": "gpt-6.1-terra",
+  "tier": "standard",
+  "context": "short",
+  "cache_write_retention": "30m",
   "input": 1.0,
-  "cache_write": 1.0,
+  "cache_write": 1.25,
   "cached_input": 0.05,
   "output": 5.0
 }

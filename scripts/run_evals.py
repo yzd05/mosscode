@@ -1130,52 +1130,85 @@ async def _rescue(
     )
     handoff = advice_handoff(consultation.question, advice.text)
     registry = conversation.registry
-    if advice.patch.ok:
-        _remaining(deadline)
-        applied = None
+    applied = None
+
+    def patch_failure(exc: ToolFailure) -> None:
+        out["patch_code"] = exc.code
+        for key in ("dirty_files", "recovery_files"):
+            if files := exc.details.get(key):
+                out[key] = tuple(dict.fromkeys((*out.get(key, ()), *(redact(path) for path in files))))
+        if exc.details.get("rolled_back"):
+            out.update(patch_applied=True, rolled_back=True)
+
+    async def revert_unconfirmed() -> None:
+        if applied is None or out["rolled_back"]:
+            return
         try:
-            applied = await apply_patch(registry, advice.patch, checkpoint_label="eval-expert")
-        except ToolFailure as exc:
-            out["patch_code"] = exc.code
-            if exc.code == "partial_write_unrecovered":
-                out.update(final_stop="error", final_error=exc.code)
-                return
+            await rollback_patch(registry, applied, interrupted=True)
+        except ToolFailure as failure:
+            patch_failure(failure)
         except OSError:
-            out["patch_code"] = "write_failed"
+            out["patch_code"] = "rollback_failed"
+        else:
+            out["rolled_back"] = True
+
+    try:
+        if advice.patch.ok:
+            _remaining(deadline)
+            try:
+                applied = await apply_patch(registry, advice.patch, checkpoint_label="eval-expert")
+            except TimeoutError:
+                raise
+            except ToolFailure as exc:
+                patch_failure(exc)
+                if exc.details.get("dirty_files") or exc.code == "partial_write_unrecovered":
+                    out.update(final_stop="error", final_error=exc.code)
+                    return
+            except OSError:
+                out["patch_code"] = "write_failed"
         if applied is not None:
             out["patch_applied"] = True
+            await asyncio.sleep(0)
+            _remaining(deadline)
             if not verify_command:
                 handoff = applied_handoff(consultation.question, applied.diff, None)
             else:
-                try:
-                    verification = await _confined_check(registry, verify_command, deadline=deadline)
-                    _remaining(deadline)
-                except (TimeoutError, asyncio.CancelledError):
-                    try:
-                        await rollback_patch(registry, applied)
-                    except (ToolFailure, OSError) as exc:
-                        out["patch_code"] = getattr(exc, "code", "rollback_failed")
-                    else:
-                        out["rolled_back"] = True
-                    raise
+                verification = await _confined_check(registry, verify_command, deadline=deadline)
+                await asyncio.sleep(0)
+                _remaining(deadline)
                 out["verify_exit"] = verification.exit_code
                 if verification.exit_code == 0 and not verification.problem:
                     out["final_stop"] = "completed"
                     return
                 try:
                     await rollback_patch(registry, applied)
+                except TimeoutError:
+                    raise
                 except (ToolFailure, OSError) as exc:
-                    if isinstance(exc, ToolFailure) and exc.code == "partial_rollback_unrecovered":
-                        out.update(patch_code=exc.code, final_stop="error", final_error=exc.code)
-                        return
+                    if isinstance(exc, ToolFailure):
+                        patch_failure(exc)
+                        if exc.details.get("dirty_files") or exc.code == "partial_rollback_unrecovered":
+                            out.update(final_stop="error", final_error=exc.code)
+                            return
                     handoff = applied_handoff(consultation.question, applied.diff, verification)
                 else:
                     out["rolled_back"] = True
                     handoff += (
                         f"\n本机已试用建议中的补丁，复验未通过（退出码 {verification.exit_code}），文件已恢复原状。"
                     )
-    stop, error = await _handback(conversation, handoff, limit=handback_requests, timeout=_remaining(deadline), out=out)
-    out.update(final_stop=stop, final_error=error)
+        stop, error = await _handback(
+            conversation, handoff, limit=handback_requests, timeout=_remaining(deadline), out=out
+        )
+        await asyncio.sleep(0)
+        _remaining(deadline)
+        if stop in ("timeout", "cancelled"):
+            await revert_unconfirmed()
+        out.update(final_stop=stop, final_error=error)
+    except (TimeoutError, asyncio.CancelledError) as interruption:
+        if isinstance(interruption.__cause__, ToolFailure):
+            patch_failure(interruption.__cause__)
+        await revert_unconfirmed()
+        raise
 
 
 async def run_task(
@@ -1376,6 +1409,7 @@ async def run_task(
         "missing_output": usage.missing_output,
         "missing_cached": usage.missing_cached,
         "missing_cache_write": usage.missing_cache_write,
+        "cache_write_tokens": usage.cache_write_tokens if not usage.missing_cache_write else None,
         "missing_cost": usage.missing_cost,
         "compactions": conversation.compactions,
         "finish_checks": len(hooks.recent) if hooks else 0,

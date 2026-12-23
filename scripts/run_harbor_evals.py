@@ -28,6 +28,8 @@ from evals.harbor.results import (  # noqa: E402
     normalize_trial,
     read_json,
     text_sha256,
+    valid_cost,
+    validate_prices,
     write_json,
 )
 
@@ -240,24 +242,8 @@ def prepare(args):
     if not model_settings[0]["max_output_tokens"] or not model_settings[0]["context_window"]:
         raise ValueError("需要为双方显式指定输出和上下文上限")
     prices = read_json(args.prices) if args.prices else None
-    if prices:
-        import math
-
-        fields = ("input", "cached_input", "output")
-        if "cache_write" in prices:
-            fields += ("cache_write",)
-        if (
-            any(
-                isinstance(prices.get(k), bool)
-                or not isinstance(prices.get(k), (int, float))
-                or not math.isfinite(prices[k])
-                or prices[k] < 0
-                for k in fields
-            )
-            or not prices.get("source")
-            or not prices.get("date")
-        ):
-            raise ValueError("价格快照需记录来源、日期及每百万 Token 的非负 USD 价格")
+    if args.prices:
+        validate_prices(prices)
         for agent in agents:
             if "wheel" in agent.get("kwargs", {}):
                 agent.setdefault("kwargs", {})["prices"] = prices
@@ -293,7 +279,11 @@ def prepare(args):
         "mode": "install-only" if args.install_only else "evaluation",
         "budget": None
         if args.install_only
-        else {"limit_usd": args.budget_usd, "estimated_attempt_usd": args.estimate_usd},
+        else {
+            "limit_usd": args.budget_usd,
+            "estimated_attempt_usd": args.estimate_usd,
+            "allow_native_cost": args.allow_native_cost,
+        },
     }
     for agent in agents:
         label = agent_label(agent)
@@ -316,11 +306,9 @@ class BatchBudget:
         self.reason = None
 
     def may_start(self):
-        costs = [r["cost_usd"] for r in self.rows.values()]
-        import math
-
-        if any(c is None or not math.isfinite(c) or c < 0 for c in costs):
-            self.reason = "存在未知费用，需先核对原始用量"
+        costs = [r.get("budget_cost_usd", r.get("cost_usd")) for r in self.rows.values()]
+        if not all(valid_cost(c) for c in costs):
+            self.reason = "存在未知费用或缓存拆分不完整，需先核对原始用量"
         elif sum(costs) + (len(self.active) + 1) * self.estimate > self.limit:
             self.reason = "剩余预算不足下一次预计开销"
         return self.reason is None
@@ -381,6 +369,8 @@ async def execute(data, manifest, args):
             raise ValueError("运行已存在或恢复配置变化；请明确 --resume 或换一个 run-id")
         if old.get("prices") != manifest["prices"]:
             raise ValueError("恢复运行不能更换价格口径")
+        if (old.get("budget") or {}).get("allow_native_cost", False) != args.allow_native_cost:
+            raise ValueError("恢复运行不能更换原生估算回退策略")
     elif args.resume:
         raise ValueError("恢复目标不存在")
     write_json(manifest_path, manifest)
@@ -474,6 +464,11 @@ def main(argv=None):
     run.add_argument("--budget-usd", type=float)
     run.add_argument("--estimate-usd", type=float, help="按试跑估算的单次开销；首次试跑可保守预估")
     run.add_argument("--prices", type=Path)
+    run.add_argument(
+        "--allow-native-cost",
+        action="store_true",
+        help="外部 Agent 缺少缓存拆分时，允许预算使用原生估算并额外预留写缓存溢价，仅与 --prices 合用",
+    )
     run.add_argument("--account-tier", help="核实的账号/计费层级；不保存账号凭据")
     run.add_argument("--backend-version", help="已核实的服务后端版本；省略时报告滚动别名限制")
     run.add_argument("--baseline-lock", type=Path, help="核对任务、模型、Agent wheel 与适配器的冻结基线")
@@ -494,6 +489,8 @@ def main(argv=None):
         else:
             import math
 
+            if args.allow_native_cost and not args.prices:
+                raise ValueError("--allow-native-cost 需要 --prices 以计算写缓存预留")
             if (
                 args.repeat < 1
                 or args.concurrency < 1
@@ -525,6 +522,7 @@ def main(argv=None):
                         "mode": manifest["mode"],
                         "estimated_usd": 0 if args.install_only else len(manifest["plan"]) * args.estimate_usd,
                         "budget_usd": args.budget_usd,
+                        "allow_native_cost": args.allow_native_cost,
                         "retries": 0,
                     },
                     ensure_ascii=False,

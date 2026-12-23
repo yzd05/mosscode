@@ -257,6 +257,7 @@ class Tool(ABC):
     prompt_guidelines: tuple[str, ...] = ()
     timeout = 30.0
     read_only = False
+    finish_write_on_cancel = False
     plan_only = False
     plan_commands = False
     plan_allowed = False
@@ -304,8 +305,17 @@ async def file_io(function, *args):
     worker = asyncio.create_task(asyncio.to_thread(function, *args))
     try:
         return await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        return await asyncio.shield(worker)
+    except asyncio.CancelledError as cancelled:
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception as error:
+                raise cancelled from error
+        if not worker.cancelled() and (failure := worker.exception()) is not None:
+            raise cancelled from failure
+        raise
 
 
 class ToolRegistry:
@@ -608,7 +618,8 @@ class ToolRegistry:
         try:
             return await asyncio.wait_for(asyncio.shield(task), timeout=limit)
         except (TimeoutError, asyncio.CancelledError) as exc:
-            task.cancel()
+            if not tool.finish_write_on_cancel:
+                task.cancel()
             try:
                 outcome = await task
             except asyncio.CancelledError:

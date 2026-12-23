@@ -22,7 +22,50 @@ def test_openai_input_total_includes_cached_tokens():
     usage = parse_usage(
         {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 800}, "output_tokens": 10}, "openai-responses"
     )
-    assert request_cost(usage, info()) == pytest.approx(200 * 3e-6 + 800 * 3e-7 + 10 * 15e-6)
+    assert usage.cache_write_tokens is None
+    assert request_cost(usage, info(write=None)) == pytest.approx(200 * 3e-6 + 800 * 3e-7 + 10 * 15e-6)
+    assert request_cost(usage, info()) is None
+
+
+@pytest.mark.parametrize("chat", [False, True])
+def test_openai_omitted_writes_only_prevent_pricing_when_the_rate_differs(chat):
+    protocol = "openai-chat-completions" if chat else "openai-responses"
+    details = {"cached_tokens": 20_000}
+    raw = (
+        {"prompt_tokens": 100_000, "completion_tokens": 1_000, "prompt_tokens_details": details}
+        if chat
+        else {"input_tokens": 100_000, "output_tokens": 1_000, "input_tokens_details": details}
+    )
+    terra = ModelInfo("gpt-6.1-terra", "openai", None, None, 1e-6, 5e-6, 5e-8, 1.25e-6, False)
+    usage = parse_usage(raw, protocol)
+    assert usage.cache_write_tokens is None
+    assert request_cost(usage, terra) is None
+    totals = add_usage(UsageTotals(), usage, terra)
+    assert totals.missing_cost == totals.missing_cache_write == 1
+    for write in (None, terra.input_price):
+        ordinary = info(input_price=1e-6, output_price=5e-6, read=5e-8, write=write)
+        assert request_cost(usage, ordinary) == pytest.approx(0.086)
+    details["cache_write_tokens"] = 0
+    assert request_cost(parse_usage(raw, protocol), terra) == pytest.approx(0.086)
+    details["cache_write_tokens"] = 60_000
+    assert request_cost(parse_usage(raw, protocol), terra) == pytest.approx(0.101)
+    details["cache_write_tokens"] = 80_001
+    assert request_cost(parse_usage(raw, protocol), terra) is None
+
+
+def test_vendor_hit_and_miss_partition_prices_all_input_without_inventing_cache_writes():
+    raw = {"prompt_tokens": 100, "completion_tokens": 10, "prompt_cache_hit_tokens": 80, "prompt_cache_miss_tokens": 20}
+    usage = parse_usage(raw, "openai-chat-completions")
+    assert usage.cache_write_tokens is None
+    assert request_cost(usage, info(write=0)) == pytest.approx(20 * 3e-6 + 80 * 3e-7 + 10 * 15e-6)
+    raw["prompt_cache_miss_tokens"] = 19
+    assert request_cost(parse_usage(raw, "openai-chat-completions"), info(write=0)) is None
+
+
+@pytest.mark.parametrize("details", [{}, {"cache_read_input_tokens": 0}, {"cache_creation_input_tokens": 0}])
+def test_anthropic_incomplete_cache_accounting_never_reports_a_full_charge(details):
+    usage = parse_usage({"input_tokens": 100, "output_tokens": 10, **details}, "anthropic-messages")
+    assert request_cost(usage, info()) is None
 
 
 def test_missing_cache_prices_charge_cached_tokens_as_input():
@@ -39,13 +82,13 @@ def test_no_cost_without_a_price_or_counts(usage, price):
 
 
 def test_totals_and_their_text_say_when_the_cost_is_partial_or_unknown():
-    total = add_usage(UsageTotals(), Usage(1000, 100), info(input_price=1e-6, output_price=2e-6))
+    total = add_usage(UsageTotals(), Usage(1000, 100, 0, 0), info(input_price=1e-6, output_price=2e-6))
     assert total.cost_usd == pytest.approx(0.0012) and total.missing_cost == 0
     assert cost_text(total) == "约 $0.0012"
     partial = add_usage(total, Usage(10, 10), None)
     assert partial.missing_cost == 1 and cost_text(partial) == "≥ $0.0012"
     assert cost_text(add_usage(UsageTotals(), Usage(10, 10))) == "无价格信息"
-    big = add_usage(UsageTotals(), Usage(1_000_000, 0), info(input_price=3e-6))
+    big = add_usage(UsageTotals(), Usage(1_000_000, 0, 0, 0), info(input_price=3e-6))
     assert cost_text(big) == "约 $3.00"
 
 

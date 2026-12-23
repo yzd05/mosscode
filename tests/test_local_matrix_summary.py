@@ -65,6 +65,7 @@ def test_checked_in_618_trial_bundle_reproduces_published_tables_and_p_values(ca
         "verify_zero": 24,
         "verify_and_strict": 23,
         "patch_and_strict": 24,
+        "direct_no_handback_strict": 23,
         "rolled_back": 0,
         "rescued_strict": 24,
     }
@@ -75,6 +76,9 @@ def test_checked_in_618_trial_bundle_reproduces_published_tables_and_p_values(ca
     assert summaries["L2_8b"]["majority_all"] == 11
     assert summaries["L2_8b"]["majority_t14"] == 10
     assert summaries["L2_8b"]["strict_passes"] == 32
+    assert summaries["L2_8b"]["rescue"]["triggered"] == 28
+    assert summaries["L2_8b"]["rescue"]["patch_and_strict"] == 21
+    assert summaries["L2_8b"]["rescue"]["direct_no_handback_strict"] == 20
 
     pairs = {item["pair"]: item for item in report["paired_tests"]}
     assert pairs["L1_4b vs L0_4b"]["attempt_exact_p"] == 1.0
