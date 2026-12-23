@@ -119,6 +119,10 @@ async def _connect_agent(agent: MossCodeAcpAgent, client: RecordingClient):
     return client_conn, cleanup
 
 
+@pytest.mark.skipif(
+    not (Path(__file__).resolve().parents[1] / "registry").is_dir(),
+    reason="source repository check",
+)
 def test_registry_manifest_and_monochrome_icon():
     from importlib.metadata import version
 

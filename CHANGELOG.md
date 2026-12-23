@@ -4,17 +4,17 @@
 
 ## [Unreleased]
 
-## [0.4.2] - 2026-12-22
+## [0.4.2] - 2026-12-23
 
 ### 新增
 
-- **随仓 618 次脱敏实验数据包、离线统计复算脚本与英文评测复现摘要**：新增 [evals/results/local_matrix_v041.json.gz](evals/results/local_matrix_v041.json.gz)（收录 9 组 × 3 随机种子共 618 次试验的脱敏原始记录与显存采样）及零外部依赖复算脚本 [scripts/summarize_local_matrix.py](scripts/summarize_local_matrix.py)，无需 API 密钥或 GPU 即可离线重算全部多数表决、分层通过率、Bootstrap 95% 置信区间、精确配对 McNemar/符号检验 `p` 值与 `no_progress` 消融统计；新增英文评测与复现说明 [docs/evaluations.en.md](docs/evaluations.en.md)，并补齐 Harbor 同模型对照配置 `evals/harbor/job.openai-responses.yaml` 与含写缓存四字段单价快照 `evals/harbor/prices.gpt-6.1-terra.json`。
+- **随仓 618 次脱敏实验数据包、离线统计复算脚本与英文评测复现摘要**：新增 [evals/results/local_matrix_v041.json.gz](evals/results/local_matrix_v041.json.gz)（收录 9 组 × 3 随机种子共 618 次试验的脱敏原始记录与显存采样）及零外部依赖复算脚本 [scripts/summarize_local_matrix.py](scripts/summarize_local_matrix.py)，无需 API 密钥或 GPU 即可离线重算全部多数表决、分层通过率、Bootstrap 95% 置信区间、精确配对 McNemar/符号检验 `p` 值与 `no_progress` 消融统计；新增英文评测与复现说明 [docs/evaluations.en.md](docs/evaluations.en.md)，并补齐 Harbor 同模型对照配置 `evals/harbor/job.openai-responses.yaml` 与兼容 `Terminus 2` 预算门控的价格快照 `evals/harbor/prices.gpt-6.1-terra.json`。
 - **核心协议与运行时静态类型门禁（`mypy`）**：将 `L0`（12 个基础协议/消息/上下文模块）与 `L1`（5 个纯运行时核心模块）共 17 个核心源码文件纳入 `mypy` 静态类型检查并接入本地与 GitHub Actions CI `lint` 门禁。
 
 ### 修复
 
-- **多文件 `/expert` 补丁二次回滚故障提示与 JSON 严格类型比对**：`apply_patch` 与 `rollback_patch` 在跨文件改写或回滚发生异常且逆序补偿恢复再次遇到 `OSError` 时，不再静默忽略补偿错误，而是返回 `partial_write_unrecovered` / `partial_rollback_unrecovered` 及未恢复的脏文件列表并在 `ExpertScreen` 中显式提示；修复 JSON 补丁语义校验中 Python `True == 1` / `False == 0` 导致布尔与数值类型修改被误判为 `no_change` 的问题。
-- **本机回环窗口 `48,999 → 49,000` 阈值断崖与 `local-small` 上界校验**：本机回环模型（`local=True`）的输出预留与压缩余量改为跨 `49,000` 单调平滑过渡直至收敛到云端标准常量，消除跨过 `49,000` 时 `auto_threshold` 骤降近 22K Token 的断崖；`validate_runtime_preset` 对 `context_window ≥ 49,000` 的 `local-small` 配置给出改用 `standard` 预设的明确错误提示。
+- **多文件 `/expert` 补丁二次回滚故障提示、并发编辑保护与 JSON 严格类型比对**：`apply_patch` 与 `rollback_patch` 在跨文件改写或回滚发生异常执行逆序补偿前校验磁盘快照（避免覆盖并发外部编辑），且在补偿遇到异常或外部改动时返回 `partial_write_unrecovered` / `partial_rollback_unrecovered` 及脏文件列表并在 `ExpertScreen` 中显式提示；修复 JSON 补丁语义校验中 Python `True == 1` / `False == 0` 导致布尔与数值类型修改被误判为 `no_change` 的问题。
+- **本机回环窗口 `48,999 → 49,000` 阈值断崖、`32K` 向后兼容与 `local-small` 上界校验**：本机回环模型（`local=True`）的输出预留、默认输出上限与压缩余量改为跨 `49,000` 单调平滑过渡直至收敛到云端标准常量，同时完整保留 `≤ 49,000` 本机配置 `6,000` 最低压缩阈值的向后兼容；`validate_runtime_preset` 对 `context_window ≥ 49,000` 的 `local-small` 配置给出改用 `standard` 预设的明确错误提示。
 - **离线评测器 `scripts/run_evals.py` 复验隔离、统一超时与统计口径加固**：自动 `visible_check` 与专家补丁复验改为通过受限 `confined=True` 子进程环境执行，完整继承隔离 `HOME`/`TMP` 与离线 `sitecustomize.py` 套接字守卫；整次尝试（主循环、公开复验、单次救援与交回阶段）共享同一单调 `deadline`；交回阶段通过 `RunBudget` 与底层 HTTP 钩子双重强制请求数硬上限；`_snippet_mentions` 默认关闭 `task.allowed_paths` 任务元数据提示（改为从栈帧、本地导入与会话工具历史定位，需元数据提示时显式传 `--use-allowed-paths-hint`）；`summarize()` 的 `outbound_bytes` 过滤本机回环自顾问流量、对未知云端专家费用保持缺失状态（不静默归零），且默认 Markdown 报告主展示 `strict_passed`。
 - **Harbor 公开适配器与发版 CI 全矩阵触发条件同步**：`evals/harbor/mosscode_agent.py` 同步支持 `OPENAI_RESPONSES` 协议、宿主机静态 `uv` 二进制与 CA 证书包离线上传，`evals/harbor/results.py` 支持四字段 `cache_write` 计费与 `strict_passed` 统计并将适配器离线单测纳入默认 CI；修复 `.github/workflows/ci.yml` 与 `release.yml` 在 Tag 推送触发 `workflow_call` 时误入分支精简矩阵的问题，确保发版前强制跑满三平台 × 双 Python 版本及无 `ripgrep` 回退测试；修正双语 README 首页架构图与 `tests/test_layers.py` 的 `L1`/`L2` 模块归属。
 

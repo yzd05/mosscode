@@ -1351,3 +1351,33 @@ def test_local_budget_thresholds_scale_monotonically_across_49k_boundary():
     assert b_160k.auto_threshold == cloud_160k.auto_threshold
     assert b_160k.manual_limit == cloud_160k.manual_limit
     assert b_160k.send_input_limit == cloud_160k.send_input_limit
+
+
+def test_local_32k_min_threshold_compatibility_and_omitted_output_continuity(tmp_path):
+    import yaml
+
+    from mosscode.config import load_settings
+
+    def load_loopback(window: int, **extra):
+        path = tmp_path / f"local-{window}.yaml"
+        provider = {
+            "name": "local",
+            "protocol": "openai-chat-completions",
+            "model": "local-qwen3-4b",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "auth_type": "none",
+            "context_window": window,
+            **extra,
+        }
+        path.write_text(yaml.safe_dump({"providers": [provider]}), encoding="utf-8")
+        return load_settings(path, tmp_path).select("local")
+
+    legacy_32k = load_loopback(32_768, max_output_tokens=2_048, compact_threshold=6_500)
+    assert legacy_32k.budget().min_threshold == 6_000
+    assert legacy_32k.budget().auto_threshold == 6_500
+
+    cfg_48999 = load_loopback(48_999)
+    cfg_49000 = load_loopback(49_000)
+    assert (cfg_48999.max_output_tokens, cfg_49000.max_output_tokens) == (6_124, 6_125)
+    assert 0 <= cfg_49000.budget().auto_threshold - cfg_48999.budget().auto_threshold <= 2
+    assert load_loopback(131_072).max_output_tokens == 16_384

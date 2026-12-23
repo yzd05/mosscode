@@ -485,6 +485,43 @@ async def test_partial_patch_failure_reports_unrecovered_files(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize(
+    "undo, code, touched",
+    [(False, "partial_write_unrecovered", "a.py"), (True, "partial_rollback_unrecovered", "b.py")],
+)
+async def test_partial_patch_compensation_does_not_clobber_concurrent_external_edit(
+    tmp_path, monkeypatch, undo, code, touched
+):
+    from mosscode import expert
+
+    registry = create_default_registry(tmp_path, permission_mode="acceptEdits", load_permissions=False)
+    names = ("a.py", "b.py")
+    for name in names:
+        (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+    plan = inspect_patch(registry, "\n".join(_patch_block(name, "x = 1", "x = 2") for name in names))
+    assert plan.ok
+    applied = await apply_patch(registry, plan) if undo else None
+    write = expert.atomic_write
+    attempts = []
+
+    def fail_second_after_external_edit(path, content):
+        attempts.append(path.name)
+        if len(attempts) == 2:
+            (tmp_path / touched).write_text("x = 99\n", encoding="utf-8")
+            raise OSError("disk full")
+        write(path, content)
+
+    monkeypatch.setattr(expert, "atomic_write", fail_second_after_external_edit)
+    with pytest.raises(ToolFailure, match="disk full") as error:
+        if applied is None:
+            await apply_patch(registry, plan)
+        else:
+            await rollback_patch(registry, applied)
+    assert error.value.code == code
+    assert error.value.details["dirty_files"] == (touched,)
+    assert (tmp_path / touched).read_text(encoding="utf-8") == "x = 99\n"
+
+
+@pytest.mark.parametrize(
     "before, after, changed",
     [
         ('{"enabled": true}', '{"enabled": 1}', True),

@@ -83,6 +83,10 @@ def test_cache_writes_are_part_of_total_input_and_priced_once():
     assert estimate_cost(counters, prices) == 45 / 1_000_000
     prices.pop("cache_write")
     assert estimate_cost(counters, prices) == 45 / 1_000_000
+    terra_path = Path(__file__).parents[1] / "evals/harbor/prices.gpt-6.1-terra.json"
+    terra_prices = json.loads(terra_path.read_text(encoding="utf-8"))
+    assert estimate_cost({**counters, "cache_write_tokens": 2}, terra_prices) is not None
+    assert estimate_cost({**counters, "cache_write_tokens": None}, terra_prices) is not None
 
 
 @pytest.mark.parametrize("price", [None, True, -1, float("inf"), float("nan"), "1"])

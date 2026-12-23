@@ -695,9 +695,13 @@ async def apply_patch(
             dirty_files: list[str] = []
             for prev in reversed(written):
                 try:
+                    resolved = edit_tool.path(prev.display)
+                    if resolved != prev.path or not prev.path.is_file() or read_text(prev.path) != prev.after:
+                        dirty_files.append(prev.display)
+                        continue
                     atomic_write(prev.path, prev.before)
                     edit_tool.state.record(prev.path)
-                except OSError:
+                except (OSError, ToolFailure):
                     dirty_files.append(prev.display)
             if dirty_files:
                 raise ToolFailure(
@@ -768,9 +772,13 @@ async def rollback_patch(registry: ToolRegistry | None, applied: AppliedPatch) -
             dirty_files: list[str] = []
             for prev in reversed(restored):
                 try:
+                    resolved = edit_tool.path(prev.display)
+                    if resolved != prev.path or not prev.path.is_file() or read_text(prev.path) != prev.before:
+                        dirty_files.append(prev.display)
+                        continue
                     atomic_write(prev.path, prev.after)
                     edit_tool.state.record(prev.path)
-                except OSError:
+                except (OSError, ToolFailure):
                     dirty_files.append(prev.display)
             if dirty_files:
                 raise ToolFailure(

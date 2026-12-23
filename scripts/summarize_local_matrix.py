@@ -161,10 +161,8 @@ def summarize_group(group_name: str, runs: list[dict[str, Any]]) -> dict[str, An
         "max_input_ratio": round(max(ratios), 4) if ratios else None,
         "mean_seconds": round(sum(float(r["seconds"]) for r in all_rows) / attempts, 1),
         "median_seconds": round(median(float(r["seconds"]) for r in all_rows), 1),
-        "mean_requests": round(
-            sum(int(r.get("requests") or 0) + int(r.get("side_requests") or 0) for r in all_rows) / attempts,
-            1,
-        ),
+        "mean_requests": round(sum(int(r.get("requests") or 0) for r in all_rows) / attempts, 1),
+        "mean_main_input_tokens": round(sum(int(r.get("input_tokens") or 0) for r in all_rows) / attempts),
         "mean_input_tokens": round(total_in / attempts),
         "mean_output_tokens": round(sum(int(r.get("output_tokens") or 0) for r in all_rows) / attempts),
         "cache_hit_pct": round(total_cached / total_in * 100.0, 1) if total_in else 0.0,
@@ -181,6 +179,12 @@ def summarize_group(group_name: str, runs: list[dict[str, Any]]) -> dict[str, An
             "patch_ok": sum(1 for r in all_rows if r.get("patch_ok") is True),
             "patch_applied": sum(1 for r in all_rows if r.get("patch_applied") is True),
             "verify_zero": sum(1 for r in all_rows if r.get("verify_exit") == 0),
+            "verify_and_strict": sum(1 for r in all_rows if r.get("verify_exit") == 0 and r.get("strict_passed")),
+            "patch_and_strict": sum(
+                1
+                for r in all_rows
+                if r.get("patch_applied") is True and not r.get("rolled_back") and r.get("strict_passed")
+            ),
             "rolled_back": sum(1 for r in all_rows if r.get("rolled_back") is True),
             "rescued_strict": sum(
                 1 for r in all_rows if r.get("rescue_trigger") is not None and r.get("strict_passed")

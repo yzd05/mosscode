@@ -6,25 +6,24 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+HAS_REPO_DOCS = (ROOT / "docs" / "reference").is_dir()
+REQUIRED_REPO_DOCS = (
+    "README.md",
+    "README.en.md",
+    "ROADMAP.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "AGENTS.md",
+    "SECURITY.md",
+    "docs/pypi.md",
+    "docs/claude-code-patterns.md",
+    "docs/evaluations.en.md",
+    "docs/usage.md",
+    "docs/usage.en.md",
+)
 DOCS = [
-    *(
-        ROOT / name
-        for name in (
-            "README.md",
-            "README.en.md",
-            "ROADMAP.md",
-            "CHANGELOG.md",
-            "CONTRIBUTING.md",
-            "AGENTS.md",
-            "SECURITY.md",
-            "docs/pypi.md",
-            "docs/claude-code-patterns.md",
-            "docs/evaluations.en.md",
-            "docs/usage.md",
-            "docs/usage.en.md",
-        )
-    ),
-    *sorted((ROOT / "docs/reference").glob("*.md")),
+    *(ROOT / name for name in REQUIRED_REPO_DOCS if (ROOT / name).is_file()),
+    *(sorted((ROOT / "docs/reference").glob("*.md")) if HAS_REPO_DOCS else ()),
 ]
 
 
@@ -40,6 +39,13 @@ def test_readme_has_install_configure_use_architecture():
     assert re.findall(r"^## (.+)$", text, re.M) == ["主要功能", "功能演示", "安装", "配置", "使用", "架构"]
 
 
+@pytest.mark.skipif(not HAS_REPO_DOCS, reason="source repository check")
+def test_required_repo_docs_exist():
+    for name in REQUIRED_REPO_DOCS:
+        assert (ROOT / name).is_file(), name
+
+
+@pytest.mark.skipif(not HAS_REPO_DOCS, reason="source repository check")
 @pytest.mark.parametrize("name", ["README.md", "README.en.md"])
 def test_readme_media_assets_exist(name):
     path = ROOT / name
@@ -50,6 +56,7 @@ def test_readme_media_assets_exist(name):
         assert (path.parent / target).resolve().exists(), target
 
 
+@pytest.mark.skipif(not HAS_REPO_DOCS, reason="source repository check")
 @pytest.mark.parametrize("path", DOCS, ids=lambda p: p.name)
 def test_relative_links_resolve(path):
     for target in re.findall(r"\]\(([^)\s]+)\)", path.read_text(encoding="utf-8")):

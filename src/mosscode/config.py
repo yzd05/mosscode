@@ -710,7 +710,7 @@ def _catalog_defaults(data: dict, *, catalog: Catalog | None = None) -> None:
             data["max_output_tokens"] = min(info.max_output_tokens, OUTPUT_CAP)
             filled.append("max_output_tokens")
         output = data.get("max_output_tokens", ProviderConfig.max_output_tokens)
-        if local and not explicit_output and info.context_window and info.context_window < STANDARD_MIN_WINDOW:
+        if local and not explicit_output and info.context_window:
             output = min(output, max(1_024, info.context_window // 8))
         if data.get("context_window") is None and (window := catalog_window(info, output, local=local)):
             data["context_window"] = window
@@ -718,7 +718,7 @@ def _catalog_defaults(data: dict, *, catalog: Catalog | None = None) -> None:
         if data.get("images") is None and info.vision is not None:
             data["images"] = info.vision
             filled.append("images")
-    if local and not explicit_output and data.get("context_window") and data["context_window"] < STANDARD_MIN_WINDOW:
+    if local and not explicit_output and data.get("context_window"):
         data["max_output_tokens"] = min(
             data.get("max_output_tokens", ProviderConfig.max_output_tokens),
             max(1_024, data["context_window"] // 8),

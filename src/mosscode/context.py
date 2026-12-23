@@ -114,7 +114,9 @@ class ContextBudget:
     @property
     def min_threshold(self) -> int:
         if self._scaled_local:
-            return min(MIN_THRESHOLD, max(LOCAL_MIN_THRESHOLD, self.window // 4))
+            if self.window <= STANDARD_MIN_WINDOW:
+                return LOCAL_MIN_THRESHOLD
+            return min(MIN_THRESHOLD, LOCAL_MIN_THRESHOLD + (self.window - STANDARD_MIN_WINDOW) // 4)
         return MIN_THRESHOLD
 
     @property
